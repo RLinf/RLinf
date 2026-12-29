@@ -40,6 +40,9 @@ from rlinf.utils.placement import (
     PlacementMode,
 )
 from rlinf.utils.precision import (
+    normalize_fp32_modules,
+)
+from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
 
@@ -408,6 +411,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
 
         cfg.disable_log_stats = cfg.get("disable_log_stats", False)
         cfg.detokenize = cfg.get("detokenize", False)
+        normalize_fp32_modules(
+            cfg.get("sync_fp32_modules", None),
+            field_name="rollout.sync_fp32_modules",
+        )
         cfg.rollout_backend = cfg.get("rollout_backend", "sglang")
         assert cfg.rollout_backend in SUPPORTED_ROLLOUT_BACKENDS, (
             f"rollout_backend must be one of {SUPPORTED_ROLLOUT_BACKENDS}."
@@ -934,15 +941,10 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
-        fp32_modules = mixed_precision_config.get("fp32_modules", None)
-        if fp32_modules is not None and (
-            isinstance(fp32_modules, (str, bytes))
-            or not isinstance(fp32_modules, (list, tuple, ListConfig))
-        ):
-            raise ValueError(
-                "fsdp_config.mixed_precision.fp32_modules must be a sequence of "
-                f"module names, got {type(fp32_modules).__name__}."
-            )
+        fp32_modules = normalize_fp32_modules(
+            mixed_precision_config.get("fp32_modules", None),
+            field_name="fsdp_config.mixed_precision.fp32_modules",
+        )
         fp32_residual = bool(mixed_precision_config.get("fp32_residual", False))
         if (fp32_modules or fp32_residual) and cfg.fsdp_config.strategy != "fsdp2":
             raise ValueError(

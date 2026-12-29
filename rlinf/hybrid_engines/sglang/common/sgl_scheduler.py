@@ -41,6 +41,7 @@ from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     RolloutSyncMode,
 )
+from rlinf.utils.precision import matches_fp32_module, normalize_fp32_modules
 from rlinf.workers.rollout.utils import (
     RankMapper,
 )
@@ -166,6 +167,8 @@ def patch_sglang_presharded_weights(model: torch.nn.Module) -> None:
 class Scheduler(_Scheduler):
     """Extend the SRT scheduler with RLinf weight synchronization and offload."""
 
+    _sync_fp32_modules: tuple[str, ...] = ()
+
     def __init__(self, *args, **kwargs):
         # Must run before super().__init__, which builds the model.
         patch_glm4_moe_lite_shared_expert_tp1()
@@ -206,6 +209,7 @@ class Scheduler(_Scheduler):
         self.weight_norm_dict = None
         self._sync_draft_model = None
         self._draft_static_state = None
+        self._sync_fp32_modules = ()
 
         try:
             sglang_version = parse(version("sglang"))
@@ -385,25 +389,7 @@ class Scheduler(_Scheduler):
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
-        raw_fp32_modules = (
-            self.cfg.rollout.get("sync_fp32_modules", None)
-            if self.cfg is not None and self.cfg.get("rollout", None) is not None
-            else None
-        )
-        fp32_modules = tuple(raw_fp32_modules or ())
-
-        def _is_fp32_param(param_name: str) -> bool:
-            return any(
-                param_name == target
-                or param_name.startswith(f"{target}.")
-                or (
-                    f".{target}" in param_name
-                    and (
-                        param_name.endswith(f".{target}") or f".{target}." in param_name
-                    )
-                )
-                for target in fp32_modules
-            )
+        fp32_modules = self._sync_fp32_modules
 
         batch_weight = []
         if rollout_sync_mode_collocated:
@@ -417,7 +403,10 @@ class Scheduler(_Scheduler):
                 mapped_name = rename(name)
                 if (
                     fp32_modules
-                    and (_is_fp32_param(mapped_name) or _is_fp32_param(name))
+                    and (
+                        matches_fp32_module(mapped_name, fp32_modules)
+                        or matches_fp32_module(name, fp32_modules)
+                    )
                     and new_weight.is_floating_point()
                     and new_weight.dtype != torch.float32
                 ):
@@ -429,7 +418,10 @@ class Scheduler(_Scheduler):
                 mapped_name = rename(name)
                 if (
                     fp32_modules
-                    and (_is_fp32_param(mapped_name) or _is_fp32_param(name))
+                    and (
+                        matches_fp32_module(mapped_name, fp32_modules)
+                        or matches_fp32_module(name, fp32_modules)
+                    )
                     and tensor.is_floating_point()
                     and tensor.dtype != torch.float32
                 ):
@@ -631,6 +623,10 @@ class Scheduler(_Scheduler):
         if weight_reload == "sync":
             self.cfg = config
             self._actor_group_name = self.cfg.actor.group_name
+            self._sync_fp32_modules = normalize_fp32_modules(
+                self.cfg.rollout.get("sync_fp32_modules", None),
+                field_name="rollout.sync_fp32_modules",
+            )
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode
             rollout_rank_map = RankMapper.get_rollout_rank_to_actor_rank_map(placement)

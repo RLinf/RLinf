@@ -371,6 +371,17 @@ def compute_grpo_advantages(
     Returns:
         Tuple of ``(advantages, None)``.
     """
+    if "grpo_std_floor" in kwargs:
+        raw_floor = kwargs["grpo_std_floor"]
+    else:
+        algorithm_cfg = kwargs.get("algorithm_cfg")
+        raw_floor = (
+            algorithm_cfg.get("grpo_std_floor") if algorithm_cfg is not None else None
+        )
+    std_floor = 0.0 if raw_floor is None else float(raw_floor)
+    if std_floor < 0.0:
+        raise ValueError(f"grpo_std_floor must be non-negative, got {std_floor}")
+
     if isinstance(loss_mask, list):
         if not loss_mask:
             return [], None
@@ -379,7 +390,11 @@ def compute_grpo_advantages(
             idx_to_traj = list(range(len(loss_mask)))
         advantage_mode = kwargs.get("advantage_mode", "turn")
         turn_advantages = compute_grpo_turn_advantages(
-            rewards, group_size, idx_to_traj, advantage_mode
+            rewards,
+            group_size,
+            idx_to_traj,
+            advantage_mode,
+            grpo_std_floor=std_floor,
         )
         return [
             mask.to(rewards.dtype) * value
@@ -395,8 +410,13 @@ def compute_grpo_advantages(
         grouped_rewards
     )
 
+    denom = (
+        grouped_reward_std.clamp_min(std_floor)
+        if std_floor > 0.0
+        else grouped_reward_std
+    )
     advantages = grouped_rewards - grouped_reward_mean
-    advantages = advantages / (grouped_reward_std + 1e-6)
+    advantages = advantages / (denom + 1e-6)
 
     advantages = (torch.zeros_like(loss_mask) + advantages.view(1, -1)) * loss_mask
 
@@ -454,7 +474,7 @@ def compute_grpo_turn_advantages(
     grpo_std_floor: float = 0.0,
 ) -> torch.Tensor:
     """Normalize turn rewards within complete question groups."""
-    std_floor = float(grpo_std_floor)
+    std_floor = 0.0 if grpo_std_floor is None else float(grpo_std_floor)
     if std_floor < 0.0:
         raise ValueError(f"grpo_std_floor must be non-negative, got {std_floor}")
     num_sequence = len(idx_to_traj)

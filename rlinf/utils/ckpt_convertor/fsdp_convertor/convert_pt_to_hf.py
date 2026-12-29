@@ -347,24 +347,29 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     from transformers import AutoConfig, AutoModelForCausalLM
 
     try:
-        from transformers import AutoModelForImageTextToText as AutoVLMModel
+        from transformers import AutoModelForImageTextToText
     except ImportError:
-        try:
-            from transformers import AutoModelForVision2Seq as AutoVLMModel
-        except ImportError:
-            AutoVLMModel = None
+        AutoModelForImageTextToText = None
+    try:
+        from transformers import AutoModelForVision2Seq
+    except ImportError:
+        AutoModelForVision2Seq = None
 
     trust_remote_code = bool(model_cfg.get("trust_remote_code", True))
     hf_config = AutoConfig.from_pretrained(
         model_cfg.model_path, trust_remote_code=trust_remote_code
     )
     auto_map = getattr(hf_config, "auto_map", None) or {}
-    if AutoVLMModel is not None and (
-        type(hf_config) in AutoVLMModel._model_mapping.keys()
+    if AutoModelForImageTextToText is not None and (
+        type(hf_config) in AutoModelForImageTextToText._model_mapping.keys()
         or "AutoModelForImageTextToText" in auto_map
+    ):
+        auto_model_cls = AutoModelForImageTextToText
+    elif AutoModelForVision2Seq is not None and (
+        type(hf_config) in AutoModelForVision2Seq._model_mapping.keys()
         or "AutoModelForVision2Seq" in auto_map
     ):
-        auto_model_cls = AutoVLMModel
+        auto_model_cls = AutoModelForVision2Seq
     else:
         auto_model_cls = AutoModelForCausalLM
 

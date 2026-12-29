@@ -119,6 +119,7 @@ class FSDPActor(FSDPModelManager, Worker):
     """
 
     _use_fp32_head: bool = False
+    cfg: Optional[DictConfig] = None
 
     def __init__(
         self,
@@ -309,7 +310,8 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_dtype = None
         if self._cfg.get("sync_precision", None) is not None:
             rollout_dtype = torch_dtype_from_precision(self._cfg.sync_precision)
-        fp32_modules = self._resolve_sync_fp32_modules(self.cfg.get("rollout", None))
+        rollout_cfg = self.cfg.get("rollout", None) if self.cfg is not None else None
+        fp32_modules = self._resolve_sync_fp32_modules(rollout_cfg)
 
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False

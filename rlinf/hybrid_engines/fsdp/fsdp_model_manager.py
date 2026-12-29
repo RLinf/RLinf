@@ -74,6 +74,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import normalize_fp32_modules
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(
@@ -210,15 +211,13 @@ class FSDPModelManager:
     def _resolve_sync_fp32_modules(
         self, rollout_cfg: Optional[DictConfig] = None
     ) -> tuple[str, ...]:
-        """Resolve module names kept in FP32 during actor-to-rollout weight sync."""
+        """Resolve ``rollout.sync_fp32_modules`` kept in FP32 during weight sync."""
         raw = (
             rollout_cfg.get("sync_fp32_modules", None)
             if rollout_cfg is not None
             else None
         )
-        if not raw and self._cfg is not None:
-            raw = self._cfg.get("sync_fp32_modules", None)
-        return tuple(str(name) for name in (raw or ()))
+        return normalize_fp32_modules(raw, field_name="rollout.sync_fp32_modules")
 
     def _create_amp_context(self) -> ContextManager:
         """
