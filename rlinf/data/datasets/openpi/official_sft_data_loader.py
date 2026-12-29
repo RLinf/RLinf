@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Adapters for the official OpenPI PyTorch SFT data loader."""
+"""Adapters for RLinf's built-in OpenPI PyTorch SFT data loader."""
 
 from __future__ import annotations
 
@@ -30,68 +30,6 @@ from rlinf.models.embodiment.openpi.transforms.pipeline import (
 )
 
 
-def _to_tensor_tree(obj: Any) -> Any:
-    import torch
-
-    if isinstance(obj, dict):
-        return {k: _to_tensor_tree(v) for k, v in obj.items()}
-    if isinstance(obj, tuple):
-        return tuple(_to_tensor_tree(v) for v in obj)
-    if isinstance(obj, list):
-        return [_to_tensor_tree(v) for v in obj]
-    return torch.as_tensor(obj)
-
-
-class _EpochAwareOpenPIDataLoader:
-    """Wrap OpenPI's PyTorch DataLoader so multi-GPU epochs advance ``DistributedSampler``.
-
-    Upstream ``openpi.training.data_loader.TorchDataLoader.__iter__`` loops over
-    ``self._data_loader`` infinitely without ever calling ``sampler.set_epoch()``,
-    causing multi-GPU training to repeat epoch 0's permutation on every epoch.
-    Yielding one epoch per ``__iter__`` lets ``FSDPSftWorker`` advance
-    ``_data_epoch`` and invoke ``forward_set_epoch`` cleanly.
-    """
-
-    def __init__(self, openpi_data_loader: Any) -> None:
-        self._wrapped = openpi_data_loader
-        self._data_loader = getattr(openpi_data_loader, "_data_loader", None)
-        self._torch_loader = getattr(
-            self._data_loader, "_data_loader", None
-        ) or getattr(self._data_loader, "torch_loader", None)
-
-    @property
-    def sampler(self) -> Any:
-        return getattr(self._torch_loader, "sampler", None)
-
-    @property
-    def dataset(self) -> Any:
-        return getattr(self._torch_loader, "dataset", None)
-
-    def data_config(self) -> Any:
-        return self._wrapped.data_config()
-
-    def set_epoch(self, epoch: int) -> None:
-        if self.sampler is not None and hasattr(self.sampler, "set_epoch"):
-            self.sampler.set_epoch(epoch)
-
-    def __len__(self) -> int:
-        if self._torch_loader is None:
-            raise TypeError(
-                "Wrapped OpenPI dataloader does not expose an inner torch DataLoader."
-            )
-        return len(self._torch_loader)
-
-    def __iter__(self):
-        if self._torch_loader is None:
-            yield from self._wrapped
-            return
-        import openpi.models.model as openpi_model
-
-        for batch in self._torch_loader:
-            batch = _to_tensor_tree(batch)
-            yield openpi_model.Observation.from_dict(batch), batch["actions"]
-
-
 def build_official_openpi_sft_dataloader(
     cfg: Any,
     world_size: int,
@@ -99,15 +37,14 @@ def build_official_openpi_sft_dataloader(
     data_paths: Any,
     eval_dataset: bool = False,
 ) -> tuple[Any, Any]:
-    """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
+    """Build a single-epoch OpenPI PyTorch SFT loader for a LeRobot dataset."""
     del rank
-    import openpi.training.data_loader as openpi_data_loader
+    from rlinf.data.datasets.openpi import torch_data_loader as openpi_data_loader
 
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
-    raw_loader = openpi_data_loader.create_data_loader(
-        config, framework="pytorch", shuffle=not eval_dataset
+    data_loader = openpi_data_loader.create_data_loader(
+        config, shuffle=not eval_dataset, infinite=False
     )
-    data_loader = _EpochAwareOpenPIDataLoader(raw_loader)
     return data_loader, data_loader.data_config()
 
 
@@ -164,22 +101,15 @@ def build_official_openpi_sft_config(
 
 
 def get_official_openpi_sft_num_batches(data_loader: Any) -> int:
-    """Return the inner PyTorch ``DataLoader`` length used by OpenPI."""
-    openpi_loader = getattr(data_loader, "_data_loader", None)
-    torch_loader = getattr(openpi_loader, "_data_loader", None) or getattr(
-        openpi_loader, "torch_loader", None
-    )
-    if torch_loader is None:
-        raise TypeError(
-            "OpenPI dataloader does not expose an inner torch DataLoader; "
-            "cannot infer steps per epoch from len()."
-        )
-    return len(torch_loader)
+    """Return the per-epoch batch count for an OpenPI SFT data loader."""
+    return len(data_loader)
 
 
 def is_official_openpi_sft_dataloader(data_loader: Any) -> bool:
-    """Return whether ``data_loader`` has OpenPI's loader wrapper layout."""
-    return getattr(data_loader, "_data_loader", None) is not None
+    """Return whether ``data_loader`` is RLinf's OpenPI SFT loader wrapper."""
+    from rlinf.data.datasets.openpi.torch_data_loader import DataLoaderImpl
+
+    return isinstance(data_loader, DataLoaderImpl)
 
 
 def _validate_openpi_model_shape(model_cfg: Any, openpi_config: Any) -> None:
