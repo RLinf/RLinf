@@ -7510,7 +7510,7 @@ class _FakeGR00TActionServer:
         self.bump_pixel = bump_pixel
 
     def _fingerprints(self, images):
-        from rlinf.models.embodiment.gr00t.simulation_io import eagle_frames
+        from rlinf.models.embodiment.gr00t.eagle_replay import eagle_frames
 
         frames = eagle_frames(
             torch.stack(
@@ -7795,7 +7795,7 @@ def test_gr00t_sglang_eagle_frames_follow_the_gr00t_video_transforms():
     # there: the resize runs on a channels-last view of the frames.
     import torchvision.transforms.v2 as T
 
-    from rlinf.models.embodiment.gr00t.simulation_io import eagle_frames
+    from rlinf.models.embodiment.gr00t.eagle_replay import eagle_frames
 
     gen = torch.Generator().manual_seed(0)
     noise = torch.randint(0, 256, (3, 256, 256, 3), dtype=torch.uint8, generator=gen)
@@ -7813,7 +7813,7 @@ def test_gr00t_sglang_eagle_frames_follow_the_gr00t_video_transforms():
 def test_gr00t_sglang_eagle_frames_map_to_the_hf_rollout_pixels():
     # The HF rollout stores the Eagle processor's fp32 (x - 127.5) / 127.5
     # pixels cast to bf16; the actor rebuilds exactly those from the frames.
-    from rlinf.models.embodiment.gr00t.simulation_io import (
+    from rlinf.models.embodiment.gr00t.eagle_replay import (
         eagle_pixel_values_from_frames,
     )
 
@@ -7825,7 +7825,7 @@ def test_gr00t_sglang_eagle_frames_map_to_the_hf_rollout_pixels():
 
 def test_gr00t_sglang_pixel_fingerprint_matches_the_server():
     # The same frames and values as SGLang's GR00T N1.5 fingerprint test.
-    from rlinf.models.embodiment.gr00t.sglang_adapter import pixel_fingerprint
+    from rlinf.models.embodiment.gr00t.eagle_replay import pixel_fingerprint
 
     count = 2 * 2 * 3 * 224 * 224
     frames = (

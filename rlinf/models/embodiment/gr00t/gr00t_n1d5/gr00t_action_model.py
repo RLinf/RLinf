@@ -32,10 +32,10 @@ from torch.distributions import Normal
 from transformers.feature_extraction_utils import BatchFeature
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.models.embodiment.gr00t.eagle_replay import eagle_pixel_values_from_frames
 from rlinf.models.embodiment.gr00t.simulation_io import (
     ACTION_CONVERSION_N1D5,
     OBS_CONVERSION,
-    eagle_pixel_values_from_frames,
 )
 from rlinf.models.embodiment.gr00t.utils import (
     backbone_graph_call,

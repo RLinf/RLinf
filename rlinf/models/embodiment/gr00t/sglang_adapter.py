@@ -46,10 +46,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import torch
 
-from rlinf.models.embodiment.gr00t.simulation_io import (
-    eagle_frames,
-    eagle_pixel_table,
-)
+from rlinf.models.embodiment.gr00t.eagle_replay import rebuild_eagle_frames
 from rlinf.models.embodiment.sglang_adapter import RequestContext, SGLangEmbodiedAdapter
 
 if TYPE_CHECKING:
@@ -68,8 +65,6 @@ _WRAPPER_NAMES = ("_fsdp_wrapped_module.", "_checkpoint_wrapped_module.", "_orig
 _VALUE_HEAD_PREFIX = "action_head.value_head."
 _SERVER_MAX_SEQ_LEN = 570
 _PRECISIONS = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
-# Same weights as SGLang's GR00T N1.5 `pixel_fingerprint`.
-_FINGERPRINT_PERIOD = 4093
 # A Ray actor runs torch ops on one thread, so a train request's envs are rebuilt
 # in jobs of _REBUILD_ENVS_PER_JOB on _REBUILD_THREADS threads; small jobs also stay
 # in cache (measured: B=64 in about 50 ms, under the server's time for the request).
@@ -415,54 +410,6 @@ class GR00TSGLangAdapter(SGLangEmbodiedAdapter):
                 f"got {actions.shape[1:]}"
             )
         return torch.from_numpy(actions)
-
-
-def rebuild_eagle_frames(
-    main_images: np.ndarray, wrist_images: np.ndarray
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rebuild the Eagle frames of one request and fingerprint their pixel values.
-
-    Args:
-        main_images: uint8 ``[N, H, W, 3]`` main camera frames as sent.
-        wrist_images: uint8 ``[N, H, W, 3]`` wrist camera frames as sent.
-
-    Returns:
-        uint8 frames ``[N, 2, 3, 224, 224]`` and the int64 ``[N, 2]``
-        fingerprint SGLang's GR00T N1.5 ``pixel_fingerprint`` gives for their
-        fp32 pixel values.
-    """
-    images = torch.stack(
-        [torch.from_numpy(main_images), torch.from_numpy(wrist_images)], dim=1
-    )
-    batch, cameras = images.shape[:2]
-    frames = eagle_frames(images.flatten(0, 1))
-    frames = frames.reshape(batch, cameras, *frames.shape[1:])
-    return frames, pixel_fingerprint(frames)
-
-
-def pixel_fingerprint(frames: torch.Tensor) -> torch.Tensor:
-    """Per sample ``[sum(bits), sum(bits * w)]`` of the frames' fp32 pixel values.
-
-    ``bits`` is the int32 view of each pixel value and ``w_i = i % 4093 + 1``
-    over the sample's flattened values; per-level counts give both sums
-    exactly without materializing the pixels.
-    """
-    bits = eagle_pixel_table(torch.float32).view(torch.int32).to(torch.int64)
-    flat = frames.reshape(frames.shape[0], -1)
-    weights = _fingerprint_weights(flat.shape[1])
-    out = torch.empty(flat.shape[0], 2, dtype=torch.int64)
-    for row, levels in enumerate(flat):
-        counts = torch.bincount(levels, minlength=256)
-        # Per-level weight sums stay below 2**53, so float64 adds them exactly.
-        weighted = torch.bincount(levels, weights=weights, minlength=256)
-        out[row, 0] = (counts * bits).sum()
-        out[row, 1] = (weighted.to(torch.int64) * bits).sum()
-    return out
-
-
-@functools.cache
-def _fingerprint_weights(count: int) -> torch.Tensor:
-    return (torch.arange(count) % _FINGERPRINT_PERIOD + 1).double()
 
 
 def _check_pixel_fingerprint(
