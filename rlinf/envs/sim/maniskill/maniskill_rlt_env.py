@@ -42,7 +42,10 @@ from rlinf.envs.sim.maniskill.peg_insertion_side_variants import (
     validate_eef_gpu_controller,
     wrap_rlt_openpi_joint_obs,
 )
-from rlinf.envs.sim.maniskill.utils import allow_pci_render_backend
+from rlinf.envs.sim.maniskill.utils import (
+    allow_pci_render_backend,
+    configure_software_render,
+)
 
 __all__ = ["ManiskillRLTEnv"]
 
@@ -177,6 +180,13 @@ class ManiskillRLTEnv(ManiskillEnv):
 
         import_all_tasks()
         allow_pci_render_backend()
+        configure_software_render(
+            env_args,
+            save_video=bool(self.video_cfg.save_video),
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+        )
         self._eef_action_normalizer = None
         stats_path = cfg.get("normalized_actions_stats_path")
         if stats_path:

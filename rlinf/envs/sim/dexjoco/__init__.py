@@ -18,13 +18,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
 
 
-@register_env("dexjoco", batched=True, lazy=True)
+@register_env(
+    "dexjoco",
+    batched=True,
+    lazy=True,
+    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+)
 def load_dexjoco(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`DexJoCoEnv`."""
     from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv

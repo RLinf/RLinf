@@ -26,6 +26,11 @@ import torch
 import torch.distributed as dist
 from omegaconf import DictConfig, OmegaConf, open_dict
 
+from rlinf.algorithms.utils import (
+    align_valid_action_mask,
+    normalize_valid_action_mask,
+)
+
 KL_CLIP_TRANSITION_MEAN = "kl_clip_transition_mean"
 KL_CLIP_TRANSITION_STD = "kl_clip_transition_std"
 MIN_CLIP_SCALE = 0.25
@@ -350,6 +355,8 @@ def gaussian_transition_kl(
     old_std: torch.Tensor,
     new_mean: torch.Tensor,
     new_std: torch.Tensor,
+    *,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Return per-sample Gaussian KL over stochastic OpenPI transition dims.
 
@@ -380,6 +387,11 @@ def gaussian_transition_kl(
     kl = kl.masked_fill(old_det & new_det, 0.0)
     kl = kl.masked_fill(old_det ^ new_det, torch.inf)
     kl = kl.masked_fill(invalid, torch.nan)
+    if valid_action_mask is not None:
+        action_mask = align_valid_action_mask(
+            valid_action_mask, kl.shape, device=kl.device
+        )
+        kl = torch.where(action_mask, kl, 0.0)
     return kl.flatten(1).sum(dim=1)
 
 
@@ -414,6 +426,7 @@ class _ProbeBatch:
     mean: torch.Tensor
     std: torch.Tensor
     valid: torch.Tensor
+    valid_action_mask: torch.Tensor | None = None
 
 
 class OpenPIUpdateKLProbe:
@@ -462,14 +475,30 @@ class OpenPIUpdateKLProbe:
         return self._remaining > 0
 
     def capture_reference(
-        self, stats: dict[str, Any], loss_mask: torch.Tensor | None
+        self,
+        stats: dict[str, Any],
+        loss_mask: torch.Tensor | None,
+        *,
+        valid_action_mask: torch.Tensor | None = None,
     ) -> None:
         """Record reference statistics from a microbatch in the first update."""
         count = min(self._remaining, stats["mean"].size(0))
         self._remaining -= count
         mean = stats["mean"][:count]
         std = stats["std"][:count]
-        valid = (std > 0).flatten(1).any(dim=1)
+        stochastic = std > 0
+        probe_action_mask: torch.Tensor | None = None
+        if valid_action_mask is not None:
+            probe_action_mask = normalize_valid_action_mask(
+                valid_action_mask[:count],
+                batch_size=count,
+                chunk_count=stochastic.shape[1],
+                device=stochastic.device,
+            )
+            stochastic = stochastic & align_valid_action_mask(
+                probe_action_mask, stochastic.shape, device=stochastic.device
+            )
+        valid = stochastic.flatten(1).any(dim=1)
         if loss_mask is not None:
             valid &= loss_mask[:count].reshape(count).to(valid)
         self._captured.append(
@@ -478,6 +507,7 @@ class OpenPIUpdateKLProbe:
                 mean=mean,
                 std=std,
                 valid=valid,
+                valid_action_mask=probe_action_mask,
             )
         )
 
@@ -509,6 +539,7 @@ class OpenPIUpdateKLProbe:
                 entry.std,
                 scored["mean"][:count],
                 scored["std"][:count],
+                valid_action_mask=entry.valid_action_mask,
             )
             batch_kl = chunk_kl.masked_fill(~entry.valid, 0.0).sum()
             kl_sum = batch_kl if kl_sum is None else kl_sum + batch_kl
@@ -638,9 +669,12 @@ class OpenPIKLController:
         state: _MicroBatchKLState,
     ) -> None:
         """Record probe references and tighten per-chunk PPO clip bounds in ``loss_kwargs``."""
+        valid_action_mask = loss_kwargs.get("valid_action_mask")
         if state.captured_probe and self._probe is not None:
             self._probe.capture_reference(
-                output_dict.pop("denoise_probe"), loss_kwargs.get("loss_mask")
+                output_dict.pop("denoise_probe"),
+                loss_kwargs.get("loss_mask"),
+                valid_action_mask=valid_action_mask,
             )
 
         if self._kl_clip_target is None:
@@ -653,6 +687,7 @@ class OpenPIKLController:
             state.behavior_stats["std"],
             current_stats["mean"],
             current_stats["std"],
+            valid_action_mask=valid_action_mask,
         )
         self._apply_kl_clip(conditional_kl, loss_kwargs)
 
@@ -670,6 +705,24 @@ class OpenPIKLController:
             loss_mask = torch.ones(bsz, device=logprobs.device, dtype=torch.bool)
         else:
             loss_mask = raw_mask.detach()
+        valid_action_mask = loss_kwargs.get("valid_action_mask")
+        if valid_action_mask is not None:
+            chunk_count = valid_action_mask.shape[1]
+            action_mask = normalize_valid_action_mask(
+                valid_action_mask,
+                batch_size=bsz,
+                chunk_count=chunk_count,
+                device=logprobs.device,
+            )
+            loss_mask = loss_mask.to(device=logprobs.device, dtype=torch.bool).reshape(
+                bsz
+            ) & action_mask.any(dim=1)
+            logprobs = logprobs.reshape(bsz, chunk_count, -1).masked_fill(
+                ~action_mask.unsqueeze(-1), 0.0
+            )
+            old_logprobs = old_logprobs.reshape(bsz, chunk_count, -1).masked_fill(
+                ~action_mask.unsqueeze(-1), 0.0
+            )
 
         scale, kl, valid_mask = compute_kl_clip_scale(
             conditional_kl.to(device=logprobs.device),

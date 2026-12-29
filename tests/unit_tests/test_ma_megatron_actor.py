@@ -320,6 +320,7 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -353,6 +354,7 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -1884,6 +1886,10 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     from omegaconf import OmegaConf
     from transformers import DeepseekV3Config, Glm4MoeLiteConfig, Qwen3_5Config
 
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+        _CpuOffloadStaging,
+    )
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 
     model_type, load_mtp, loss_scale = request.param
@@ -1921,6 +1927,8 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     actor.mbridge = True
     actor.is_dedicated_critic_model = False
     actor.lm_head_chunk_size = 0
+    actor._cpu_staging = _CpuOffloadStaging()
+    actor._checkpoint_task = MegatronCheckpointTask()
 
     class ProviderReady(Exception):
         pass
@@ -4553,6 +4561,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
         actor.model = model_list
         actor._mm_processor = None
         actor._mm_image_cache = {}
+        actor._blob_client_pool = None
         actor._payload_channels = [_StubPayloadChannel("Payload", {9: mm_payload})]
         with pytest.raises(NotImplementedError, match="Megatron-Bridge Qwen3VLModel"):
             actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
@@ -4738,6 +4747,7 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     actor._payload_channels = [payload_channel]
     actor._mm_processor = None
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
 
     assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
     assert isinstance(assembled, DynamicRolloutResult)
@@ -5191,6 +5201,8 @@ def test_offload_megatron_optimizer_skips_ddp_aliased_master_param(monkeypatch):
 
     mgr = MegatronModelManager.__new__(MegatronModelManager)
     mgr.model = [ddp_chunk]
+    mgr._cpu_staging = mmm_mod._CpuOffloadStaging()
+    mgr._checkpoint_task = mmm_mod.MegatronCheckpointTask()
     mgr.is_optimizer_offloaded = False
     mgr.offload_megatron_copy_params = lambda opt: None
     mgr.load_megatron_copy_params = lambda opt: None

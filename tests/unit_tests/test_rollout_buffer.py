@@ -238,9 +238,14 @@ def _make_worker(
     worker.task_name = task_name
     worker.log_warning = mock.MagicMock()
     worker.log_info = mock.MagicMock()
+    from rlinf.workers.rollout.session_server.payload_disk_store import (
+        AsyncPayloadBlobCleaner,
+    )
+
     worker._resident_task = None
     worker._data_iter = None
     worker._rollout_channel = None
+    worker._blob_cleaner = AsyncPayloadBlobCleaner()
     worker._pending_fetch = None
     return worker
 
