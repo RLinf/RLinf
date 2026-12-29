@@ -3,6 +3,10 @@ White-Box Agent
 
 A **white-box agent** implements its multi-turn interaction and tool execution directly inside RLinf, giving you full control over prompts, tool parsing, and token loss masks (for example Search-R1 or custom tag-based tool agents). Using a ``<calc>...</calc>`` calculator example, this guide walks through writing a tool parser, ``ToolWorker``, ``AgentLoopWorker``, and wiring them into training.
 
+.. note::
+
+   For sandboxed or MCP-based agent environments, you can implement an ``AgentEnv`` with ``@tool`` methods and connect via ``self.open_env()`` instead of writing a separate ``ToolWorker`` (see :doc:`new_env`).
+
 At a Glance
 -----------
 

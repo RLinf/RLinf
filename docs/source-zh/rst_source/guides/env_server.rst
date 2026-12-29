@@ -120,19 +120,15 @@
           warm_background: true
           sandbox: osworld_vm
 
-在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
+.. dropdown:: 进阶 YAML 选项（多卡隔离、进程调优、wrapper 与压缩）
 
-像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --config my_config.yaml --split eval`` 启动并通过 Python 客户端连接。
+   - **单机多卡子进程**：在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
+   - **自带进程池的 CPU 模拟器**：LIBERO、CALVIN、RoboCasa 等已自带工作进程池，无需再套一层 ``process`` 沙箱；直接在该环境块下配置 ``process`` 选项即可调整线程上限、绑核或 RPC 超时。
+   - **启动期与子进程环境变量**：解释器启动前生效的变量（如 ``PYTHONUTF8``）写在 manifest 的 ``env_vars`` 中；子进程内生效的变量写在 ``process.env_vars`` 与 ``process.cwd`` 中。
+   - **服务端 wrapper**：在环境块下通过 ``wrappers`` 列表挂载有状态 wrapper（位于 ``process`` 沙箱外侧，卸载重启可保留状态；具身配置里的录像、数据采集与延迟采样块会自动转换，启用的 wrapper 会显示在启动日志与 ``client.wrappers`` 中）。
+   - **跨集群带宽与受限端口**：低带宽链路可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``；跨集群仅开放单个 HTTP 端口时，客户端会自动降级为同端口的二进制 WebSocket 流。
 
-内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa）无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
-
-解释器启动期生效的环境变量（如 ``PYTHONUTF8`` 或 ``LD_LIBRARY_PATH``）需写在 manifest 的 ``env_vars`` 字段中，以便在启动独立解释器前注入；``process.env_vars`` 与 ``process.cwd`` 在子进程启动后、环境构造前生效。
-
-如需挂载自定义服务端 wrapper（位于 ``process`` 沙箱外侧，卸载重启子进程时可保留状态），可在环境块下通过 ``wrappers`` 列表声明目标类与参数，或在 Python 中传给 ``EnvClient.launch``。
-
-具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。启用的 wrapper 会打印在 ``rlinf env serve`` 的启动日志并暴露在 ``client.wrappers`` 中。
-
-如需接入已启动的常驻环境服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``）设为对应 HTTP 地址。跨节点带宽受限时，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``。
+批量模拟器配置（如 ``maniskill``）可直接用 ``rlinf train`` 启动；单实例 Agent 配置（如 ``shell``）可用 ``rlinf env serve --config my_config.yaml --split eval`` 启动，再通过 ``env.train.endpoint`` 或 Python 客户端连接。
 
 运行常驻环境服务
 ----------------
@@ -224,5 +220,5 @@
 
 - :doc:`../concepts/env_server`：客户端与托管实例模型、并行模式及统一沙箱边界。
 - :doc:`../concepts/http_transport`：传输协商机制与跨节点性能基准。
-- :doc:`../extending/new_env`：开发自定义 Python 任务、注入沙箱任务、多进程 CPU 模拟器、批量 GPU 模拟器或接入 OpenEnv。
+- :doc:`../extending/new_env`：开发 Agent 环境（工具、沙箱、MCP）或批量模拟器。
 - :doc:`../extending/new_sandbox`：实现自定义沙箱隔离后端。

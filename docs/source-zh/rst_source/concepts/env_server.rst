@@ -122,5 +122,5 @@ RLinf 将包依赖隔离与运行时隔离拆成服务端上两个正交开关�
 
 - 阅读 :doc:`http_transport`，了解传输协议协商以及共享内存、IPC 与 CCL 自动升级机制。
 - 阅读 :doc:`../guides/env_server`，学习如何安装隔离环境、在 YAML 中配置虚拟环境与沙箱，以及运行常驻服务。
-- 阅读 :doc:`../extending/new_env`，了解如何开发单实例任务、注入沙箱的代码任务、多进程 CPU 模拟器、原生批量模拟器或接入 OpenEnv。
+- 阅读 :doc:`../extending/new_env`，了解如何开发 Agent 环境（工具、沙箱、MCP）或批量模拟器。
 - 阅读 :doc:`../extending/new_sandbox`，学习如何实现自定义沙箱隔离后端。

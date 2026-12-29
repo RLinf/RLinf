@@ -120,19 +120,15 @@ Published ports bind host loopback by default; set ``publish_host`` to a contain
           warm_background: true
           sandbox: osworld_vm
 
-Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
+.. dropdown:: Advanced YAML options (multi-GPU, process tuning, wrappers, and compression)
 
-Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with the Python client.
+   - **Multi-GPU child processes:** Set ``isolate_device: true`` on a ``process`` sandbox (or under the environment's ``process`` block) so each child process sees only its assigned GPU and EGL device.
+   - **Simulators with their own worker pool:** Single-scene CPU engines such as LIBERO, CALVIN, and RoboCasa manage their own workers and need no outer ``process`` sandbox; set ``process`` options directly under the environment block to tune thread caps, core affinity, or RPC timeouts.
+   - **Startup vs. child env vars:** Put interpreter-startup variables (such as ``PYTHONUTF8``) under ``env_vars`` in the manifest; put child-only variables under ``process.env_vars`` and ``process.cwd``.
+   - **Server-side wrappers:** Add a ``wrappers`` list under the environment block to run stateful wrappers outside any ``process`` sandbox (standard video, data-collection, and delay-sampler blocks convert automatically, and active wrappers appear in the startup banner and ``client.wrappers``).
+   - **Cross-cluster bandwidth:** Set ``env.train.transport_compression`` to ``lz4`` or ``zstd`` on low-bandwidth links; when only a single HTTP port is open across clusters, clients automatically fall back to single-port binary WebSocket streaming.
 
-Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
-
-Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` under ``env_vars`` in the manifest so they take effect before launching an isolated interpreter; ``process.env_vars`` and ``process.cwd`` apply inside the child process before environment construction.
-
-To attach custom server-side wrappers (outside any ``process`` sandbox so stateful wrappers survive offload respawns), add a ``wrappers`` list under the environment block with each wrapper's ``target`` and keyword arguments, or pass them directly to ``EnvClient.launch``.
-
-Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Active wrappers appear in the ``rlinf env serve`` startup banner and ``client.wrappers``.
-
-To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
+Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with ``env.train.endpoint`` or the Python client.
 
 Run a Resident Environment Server
 ---------------------------------
@@ -224,5 +220,5 @@ See Also
 
 - :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and unified sandbox boundary.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
-- :doc:`../extending/new_env` to add a custom Python task, injected-sandbox task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
+- :doc:`../extending/new_env` to build an agent environment (tools, sandboxes, MCP) or a batched simulator.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

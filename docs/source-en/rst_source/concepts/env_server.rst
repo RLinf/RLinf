@@ -122,5 +122,5 @@ Where to Go Next
 
 - Read :doc:`http_transport` for transport negotiation and automatic shared-memory, IPC, and CCL upgrades.
 - Follow :doc:`../guides/env_server` to install isolated environments, configure virtual environments and sandboxes in YAML, and run resident servers.
-- Follow :doc:`../extending/new_env` to build a single-instance task, an injected-sandbox coding task, a multi-process CPU simulator, a native batched simulator, or an OpenEnv integration.
+- Follow :doc:`../extending/new_env` to build an agent environment (tools, sandboxes, MCP) or a batched simulator.
 - Follow :doc:`../extending/new_sandbox` to implement a custom sandbox isolation backend.

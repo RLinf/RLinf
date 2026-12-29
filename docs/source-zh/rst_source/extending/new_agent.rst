@@ -3,6 +3,10 @@
 
 **白盒 Agent** 指把多轮交互与工具调用逻辑直接写在 RLinf 内，可精确控制每轮提示词、工具解析与 token 损失掩码（例如 Search-R1 或自定义标签工具 Agent）。本指南以计算器（``<calc>...</calc>``）为例，依次实现工具解析器、``ToolWorker``、``AgentLoopWorker`` 并接入训练。
 
+.. note::
+
+   如果任务需要沙箱隔离或 MCP 工具服务，可以直接编写带 ``@tool`` 的 ``AgentEnv`` 并在 rollout 中调用 ``self.open_env()``，无需单独实现 ``ToolWorker``\ （参见 :doc:`new_env`）。
+
 接入速览
 --------
 
