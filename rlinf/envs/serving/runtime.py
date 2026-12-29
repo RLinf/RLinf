@@ -350,14 +350,18 @@ class EnvRuntimeManager:
         target: int,
         *,
         include_waiters: bool = False,
-        excluding_entry: _HostedEnv | None = None,
+        count_releasing: bool = True,
     ) -> int:
         """Cap standby warm count so occupied + standby sandboxes stay within pool capacity."""
         occupied = sum(
             1
             for entry in self.pool.envs
-            if entry is not excluding_entry
-            and (entry.state is not _EnvState.FREE or role in entry.sandboxes)
+            if (
+                entry.state is not _EnvState.FREE
+                if count_releasing
+                else entry.state is _EnvState.ALLOCATED
+            )
+            or role in entry.sandboxes
         )
         headroom = len(self.pool.envs) - occupied
         if include_waiters:
@@ -1379,6 +1383,10 @@ class EnvRuntimeManager:
                     deferred_env = env_to_close
 
             can_recycle = td.can_recycle and not self.sandbox_requires_task_start
+            can_refill = (
+                td.sandbox_mode is SandboxMode.INJECT
+                and not self.sandbox_requires_task_start
+            )
             if not drained:
                 keep_releasing_until_idle = True
                 deferred_sbs = (*retired_host_sbs, *td.sandboxes.values())
@@ -1388,7 +1396,7 @@ class EnvRuntimeManager:
                     env_layers=env_layers if deferred_env is not None else (),
                     sandboxes=deferred_sbs,
                     refill_warm=bool(
-                        td.sandboxes and can_recycle and self.warm_size > 0
+                        td.sandboxes and can_refill and self.warm_size > 0
                     ),
                 )
                 retired_host_sbs.clear()
@@ -1404,7 +1412,7 @@ class EnvRuntimeManager:
                     async with self.pool.lock:
                         role_pool = self.warm_sandboxes_by_role.get(role)
                         max_standby = self._max_standby_for_role_locked(
-                            role, self.warm_size, excluding_entry=td.entry
+                            role, self.warm_size, count_releasing=False
                         )
                         has_room = (
                             len(role_pool) if role_pool is not None else 0
@@ -1417,7 +1425,7 @@ class EnvRuntimeManager:
                                     role, []
                                 )
                                 max_standby = self._max_standby_for_role_locked(
-                                    role, self.warm_size, excluding_entry=td.entry
+                                    role, self.warm_size, count_releasing=False
                                 )
                                 if not self.closed and len(role_pool) < max_standby:
                                     role_pool.append(sb)
@@ -1429,7 +1437,7 @@ class EnvRuntimeManager:
                         await sb.close()
                     except BaseException as exc:
                         _record_close_error(exc)
-                    if can_recycle and not self.closed and self.warm_size > 0:
+                    if can_refill and not self.closed and self.warm_size > 0:
                         needs_refill = True
         finally:
             if not keep_releasing_until_idle:

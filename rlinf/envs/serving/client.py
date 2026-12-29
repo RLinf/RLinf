@@ -1720,6 +1720,31 @@ class EnvClient(Generic[EnvT]):
                 raise KeyboardInterrupt(str(exc)) from None
             raise
 
+    @staticmethod
+    def _decode_step_reply(reply: Mapping[str, Any]) -> Any:
+        """Reconstruct ``ToolResult`` observations encoded by ``EnvServer``."""
+        result = reply["result"]
+        obs_kind = reply.get("obs_kind")
+        if not (obs_kind and isinstance(result, (tuple, list)) and result):
+            return result
+        if obs_kind == "tool_result" and isinstance(result[0], Mapping):
+            return (ToolResult.from_dict(result[0]), *result[1:])
+        if obs_kind == "tool_result_list" and isinstance(result[0], list):
+            raw_indices = reply.get("obs_tool_result_indices")
+            indices = (
+                set(raw_indices)
+                if isinstance(raw_indices, (list, tuple))
+                else set(range(len(result[0])))
+            )
+            obs_list = [
+                ToolResult.from_dict(item)
+                if idx in indices and isinstance(item, Mapping)
+                else item
+                for idx, item in enumerate(result[0])
+            ]
+            return (obs_list, *result[1:])
+        return result
+
     async def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
         """Step the allocated environment with ``action``."""
         reply = await self._post_op(
@@ -1727,15 +1752,7 @@ class EnvClient(Generic[EnvT]):
             {"action": action},
             timeout_s=self._resolve_call_timeout(timeout_s),
         )
-        result = reply["result"]
-        if (
-            reply.get("obs_kind") == "tool_result"
-            and isinstance(result, (tuple, list))
-            and result
-            and isinstance(result[0], Mapping)
-        ):
-            return (ToolResult.from_dict(result[0]), *result[1:])
-        return result
+        return self._decode_step_reply(reply)
 
     async def prepare_actions(
         self, raw_chunk_actions: Any, context: ActionContext
@@ -1770,7 +1787,7 @@ class EnvClient(Generic[EnvT]):
             payload,
             timeout_s=self._resolve_call_timeout(timeout_s),
         )
-        return reply["result"]
+        return self._decode_step_reply(reply)
 
     async def exec(
         self,

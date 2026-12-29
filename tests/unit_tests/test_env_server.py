@@ -15327,6 +15327,26 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                     assert rew == 0.5 and term is True and trunc is False
                     assert info["tool"] == "move" and info["progress_score"] == 0.5
 
+                    (
+                        chunk_obs,
+                        chunk_rews,
+                        chunk_terms,
+                        chunk_truncs,
+                        chunk_infos,
+                    ) = await rc.chunk_step(
+                        [{"tool": "move", "arguments": {"dx": 0.25}}]
+                    )
+                    assert len(chunk_obs) == 1
+                    assert isinstance(chunk_obs[0], ToolResult)
+                    assert chunk_obs[0].raw_images() == [b"cam_left", b"cam_right"]
+                    assert chunk_rews == [0.5]
+                    assert chunk_terms == [True]
+                    assert chunk_truncs == [False]
+                    assert (
+                        chunk_infos[0]["tool"] == "move"
+                        and chunk_infos[0]["progress_score"] == 0.5
+                    )
+
             # Factory-wrapped gymnasium.Wrapper exposes inner tools via walk_chain (F4).
             import gymnasium
 
@@ -16283,3 +16303,210 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     await c.step({}, timeout_s=0.0)
 
     asyncio.run(_run())
+
+
+def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
+    async def _run():
+        counts = {"starts": 0, "closes": 0}
+
+        class _CountingLocalSandbox(LocalSandbox):
+            def __init__(self, *, reset_delay_s: float = 0.0) -> None:
+                super().__init__()
+                self._reset_delay_s = reset_delay_s
+
+            def clone(self):
+                return _CountingLocalSandbox(reset_delay_s=self._reset_delay_s)
+
+            async def start(self, manifest=None, spec=None):
+                counts["starts"] += 1
+                return await super().start(manifest, spec)
+
+            async def reset(self):
+                if self._reset_delay_s > 0:
+                    await asyncio.sleep(self._reset_delay_s)
+                await super().reset()
+
+            async def close(self):
+                counts["closes"] += 1
+                await super().close()
+
+        class _MultiRoleEnv(AgentEnv):
+            required_sandboxes = ("a", "b", "c")
+
+            async def setup(self, sample=None):
+                del sample
+                return {"roles": sorted(self.sandboxes)}, {}
+
+            async def evaluate(self, sample=None):
+                del sample
+                return EvalResult(reward=1.0, success=True)
+
+        # 1. Concurrent multi-role teardown (cancel_group) recycles all healthy sandboxes
+        # instead of destroying peers that are also RELEASING.
+        async with EnvServer(
+            _MultiRoleEnv,
+            num_envs=4,
+            warm_size=4,
+            sandbox={
+                "a": _CountingLocalSandbox(reset_delay_s=0.02),
+                "b": _CountingLocalSandbox(reset_delay_s=0.02),
+                "c": _CountingLocalSandbox(reset_delay_s=0.02),
+            },
+        ) as multi_srv:
+            assert counts["starts"] == 12
+            assert multi_srv.warm_count == 4
+            async with EnvClient(multi_srv.url) as root:
+                sessions = [root.new_session() for _ in range(4)]
+                try:
+                    await asyncio.gather(*(s.reset(group_id="g1") for s in sessions))
+                    assert multi_srv.warm_count == 0
+                    cancelled = await root.cancel_group("g1")
+                    assert cancelled == 4
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if (
+                            multi_srv.warm_count == 4
+                            and not multi_srv._runtime.pending_teardowns
+                        ):
+                            break
+                        await asyncio.sleep(0.02)
+                    assert multi_srv.warm_count == 4
+                    assert counts["starts"] == 12
+                    assert counts["closes"] == 0
+                finally:
+                    await asyncio.gather(*(s.close() for s in sessions))
+
+        # 2. Non-recyclable teardowns (close_env and forked branch release) still
+        # replenish the warm pool once their slot returns to FREE.
+        counts["starts"] = 0
+        counts["closes"] = 0
+        async with EnvServer(
+            ShellEnv,
+            num_envs=3,
+            warm_size=2,
+            sandbox=_CountingLocalSandbox(),
+        ) as refill_srv:
+            assert counts["starts"] == 2
+            assert refill_srv.warm_count == 2
+            async with EnvClient(refill_srv.url) as root:
+                s1 = root.new_session()
+                try:
+                    await s1.reset()
+                    assert refill_srv.warm_count == 1
+                    await s1.close_env()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if refill_srv.warm_count == 2:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert refill_srv.warm_count == 2
+                    assert counts["closes"] == 1
+                    assert counts["starts"] == 3
+                finally:
+                    await s1.close()
+
+                # Forked branch cannot be recycled in place, yet releasing it refills.
+                s2 = root.new_session()
+                s3 = root.new_session()
+                try:
+                    await s2.reset()
+                    await s3.reset()
+                    assert refill_srv.warm_count == 0
+                    (branch,) = await s2.fork(1)
+                    try:
+                        assert refill_srv.warm_count == 0
+                        closes_before_branch = counts["closes"]
+                        await branch.release()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            if refill_srv.warm_count == 1:
+                                break
+                            await asyncio.sleep(0.02)
+                        assert refill_srv.warm_count == 1
+                        assert counts["closes"] == closes_before_branch + 1
+                    finally:
+                        await branch.close()
+                finally:
+                    await s3.close()
+                    await s2.close()
+
+    asyncio.run(_run())
+
+    # 3. Top-level env.device propagates through EnvServer.from_cfg for both OmegaConf
+    # and plain mappings, while an explicit split-level device=0 is preserved.
+    local_sb_block = {"local_sb": {"type": "local"}}
+    base_plain: dict[str, Any] = {
+        "sandboxes": local_sb_block,
+        "env": {
+            "device": "cpu",
+            "sandbox": "local_sb",
+            "train": {"env_type": "shell", "num_envs": 1},
+        },
+    }
+    srv_plain = EnvServer.from_cfg(base_plain)
+    assert srv_plain._device == "cpu"
+
+    srv_oc = EnvServer.from_cfg(OmegaConf.create(base_plain))
+    assert srv_oc._device == "cpu"
+
+    srv_list = EnvServer.from_cfg(
+        OmegaConf.create(
+            {
+                "sandboxes": {"proc_sb": {"type": "process"}},
+                "env": {
+                    "device": ["cpu", "cpu"],
+                    "sandbox": "proc_sb",
+                    "train": {"env_type": "simple", "num_envs": [1, 1]},
+                },
+            }
+        )
+    )
+    assert srv_list._env_devices == ["cpu", "cpu"]
+
+    srv_override = EnvServer.from_cfg(
+        {
+            "sandboxes": local_sb_block,
+            "env": {
+                "device": "cpu",
+                "sandbox": "local_sb",
+                "train": {"env_type": "shell", "num_envs": 1, "device": "cuda:0"},
+            },
+        }
+    )
+    assert srv_override._device == "cuda:0"
+
+    from rlinf.scheduler.worker.worker import Worker
+
+    zero_cfg = {
+        "sandboxes": local_sb_block,
+        "env": {
+            "device": "cpu",
+            "sandbox": "local_sb",
+            "train": {"env_type": "shell", "num_envs": 1, "device": 0},
+        },
+    }
+    if Worker.torch_platform is not None and Worker.torch_platform.is_available():
+        assert EnvServer.from_cfg(zero_cfg)._device == f"{Worker.torch_device_type}:0"
+    else:
+        with pytest.raises(ValueError, match="integer device index 0"):
+            EnvServer.from_cfg(zero_cfg)
+
+    # 4. idle_timeout_s rejects bool, non-finite floats, and non-positive values.
+    for bad_timeout in (True, False, float("nan"), float("inf"), float("-inf"), 0, -1):
+        with pytest.raises(ValueError, match="idle_timeout_s"):
+            EnvServer(
+                ShellEnv,
+                sandbox=LocalSandbox(),
+                idle_timeout_s=bad_timeout,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="idle_timeout_s"):
+            EnvServer.from_cfg(
+                {
+                    "sandboxes": local_sb_block,
+                    "env": {
+                        "sandbox": "local_sb",
+                        "idle_timeout_s": bad_timeout,
+                        "train": {"env_type": "shell", "num_envs": 1},
+                    },
+                }
+            )

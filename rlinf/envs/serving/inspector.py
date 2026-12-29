@@ -1025,41 +1025,14 @@ class _YamlConfigLoader:
         if not isinstance(split_dict, dict):
             raise ValueError(f"Expected mapping at {config_path} in {source}.")
 
-        sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
-        sandboxes = (
-            OmegaConf.to_container(sandboxes_node, resolve=True)
-            if sandboxes_node is not None
-            else None
-        )
-        delay_node = OmegaConf.select(cfg, "env.delay_sampler", default=None)
-        delay_sampler = (
-            OmegaConf.to_container(delay_node, resolve=True)
-            if delay_node is not None
-            else None
-        )
-        env_dir = OmegaConf.select(cfg, "env.dir", default=None)
-        env_python = OmegaConf.select(cfg, "env.python", default=None)
-        env_process_node = OmegaConf.select(cfg, "env.process", default=None)
-        env_process = (
-            OmegaConf.to_container(env_process_node, resolve=True)
-            if OmegaConf.is_config(env_process_node)
-            else env_process_node
-        )
-        env_sandbox_node = OmegaConf.select(cfg, "env.sandbox", default=None)
-        env_sandbox = (
-            OmegaConf.to_container(env_sandbox_node, resolve=True)
-            if OmegaConf.is_config(env_sandbox_node)
-            else env_sandbox_node
-        )
-        env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
-        env_warm_background = OmegaConf.select(cfg, "env.warm_background", default=None)
-        env_warm_concurrency = OmegaConf.select(
-            cfg, "env.warm_concurrency", default=None
-        )
-        env_idle_timeout_s = OmegaConf.select(cfg, "env.idle_timeout_s", default=None)
-        env_compression = OmegaConf.select(
-            cfg, "env.transport_compression", default=None
-        )
+        def _select_resolved(path: str) -> Any:
+            node = OmegaConf.select(cfg, path, default=None)
+            return (
+                OmegaConf.to_container(node, resolve=True)
+                if OmegaConf.is_config(node)
+                else node
+            )
+
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
@@ -1072,21 +1045,45 @@ class _YamlConfigLoader:
             if OmegaConf.is_dict(placement_node)
             else None
         )
+        return cls._build_slices_dict(
+            cfg=cfg,
+            config_path=config_path,
+            split_dict=split_dict,
+            sandboxes=_select_resolved("sandboxes"),
+            get_env=lambda key: _select_resolved(f"env.{key}"),
+            stage_num_raw=stage_num_raw,
+            policy_setup=policy_setup,
+            placement_component=placement_component,
+        )
+
+    @staticmethod
+    def _build_slices_dict(
+        *,
+        cfg: Any,
+        config_path: str,
+        split_dict: dict[Any, Any],
+        sandboxes: Any,
+        get_env: Callable[[str], Any],
+        stage_num_raw: Any,
+        policy_setup: Any,
+        placement_component: str | None,
+    ) -> dict[str, Any]:
         return {
             "cfg": cfg,
             "config_path": config_path,
             "split_dict": split_dict,
             "sandboxes": sandboxes,
-            "env_dir": env_dir,
-            "env_python": env_python,
-            "env_process": env_process,
-            "env_sandbox": env_sandbox,
-            "env_warm_size": env_warm_size,
-            "env_warm_background": env_warm_background,
-            "env_warm_concurrency": env_warm_concurrency,
-            "env_idle_timeout_s": env_idle_timeout_s,
-            "env_compression": env_compression,
-            "delay_sampler": delay_sampler,
+            "env_dir": get_env("dir"),
+            "env_python": get_env("python"),
+            "env_process": get_env("process"),
+            "env_sandbox": get_env("sandbox"),
+            "env_device": get_env("device"),
+            "env_warm_size": get_env("warm_size"),
+            "env_warm_background": get_env("warm_background"),
+            "env_warm_concurrency": get_env("warm_concurrency"),
+            "env_idle_timeout_s": get_env("idle_timeout_s"),
+            "env_compression": get_env("transport_compression"),
+            "delay_sampler": get_env("delay_sampler"),
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
             "placement_component": placement_component,
@@ -1171,22 +1168,13 @@ class _YamlConfigLoader:
             else None
         )
         placement_component = cls._resolve_placement_component(placement_cfg, env_name)
-        return {
-            "cfg": raw_dict,
-            "config_path": config_path,
-            "split_dict": split_dict,
-            "sandboxes": raw_dict.get("sandboxes"),
-            "env_dir": env_root.get("dir"),
-            "env_python": env_root.get("python"),
-            "env_process": env_root.get("process"),
-            "env_sandbox": env_root.get("sandbox"),
-            "env_warm_size": env_root.get("warm_size"),
-            "env_warm_background": env_root.get("warm_background"),
-            "env_warm_concurrency": env_root.get("warm_concurrency"),
-            "env_idle_timeout_s": env_root.get("idle_timeout_s"),
-            "env_compression": env_root.get("transport_compression"),
-            "delay_sampler": env_root.get("delay_sampler"),
-            "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
-            "policy_setup": policy_setup,
-            "placement_component": placement_component,
-        }
+        return cls._build_slices_dict(
+            cfg=raw_dict,
+            config_path=config_path,
+            split_dict=split_dict,
+            sandboxes=raw_dict.get("sandboxes"),
+            get_env=env_root.get,
+            stage_num_raw=stage_raw,
+            policy_setup=policy_setup,
+            placement_component=placement_component,
+        )

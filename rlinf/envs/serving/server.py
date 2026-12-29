@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import copy
 import json
+import math
 import os
 import signal
 import sys
@@ -341,10 +342,7 @@ class EnvServer(Generic[EnvT]):
             raise ValueError(
                 f"Expected positive int or None for warm_concurrency, got {warm_concurrency!r}."
             )
-        if idle_timeout_s is not None and idle_timeout_s <= 0:
-            raise ValueError(
-                f"Expected idle_timeout_s > 0 or None, got {idle_timeout_s}."
-            )
+        validated_idle_timeout = self._validate_idle_timeout_s(idle_timeout_s)
         resolved_python: str | None = None
         if python is not None:
             if not isinstance(python, (str, Path)) or not str(python).strip():
@@ -368,9 +366,7 @@ class EnvServer(Generic[EnvT]):
         self._compression: CompressionCodec = compression
         self._env_devices: list[Any] = env_devices
         self._device: Any = env_devices[0]
-        self._idle_timeout_s: float | None = (
-            float(idle_timeout_s) if idle_timeout_s is not None else None
-        )
+        self._idle_timeout_s: float | None = validated_idle_timeout
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
         self._worker_info = shard_cfg.worker_info
@@ -497,6 +493,21 @@ class EnvServer(Generic[EnvT]):
         self._bg_loop: asyncio.AbstractEventLoop | None = None
         self._bg_thread: threading.Thread | None = None
         self._started = False
+
+    @staticmethod
+    def _validate_idle_timeout_s(value: Any) -> float | None:
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(
+                f"Expected finite positive idle_timeout_s or None, got {value!r}."
+            )
+        return float(value)
 
     @staticmethod
     def normalize_env_sizes(
@@ -856,13 +867,7 @@ class EnvServer(Generic[EnvT]):
         )
         if raw_idle_timeout is None:
             raw_idle_timeout = slices.get("env_idle_timeout_s")
-        effective_idle_timeout = (
-            float(raw_idle_timeout) if raw_idle_timeout is not None else None
-        )
-        if effective_idle_timeout is not None and effective_idle_timeout <= 0:
-            raise ValueError(
-                f"Expected positive idle_timeout_s, got {effective_idle_timeout!r}."
-            )
+        effective_idle_timeout = cls._validate_idle_timeout_s(raw_idle_timeout)
         resolved_compression: CompressionCodec = (
             compression
             if compression is not None
@@ -875,6 +880,8 @@ class EnvServer(Generic[EnvT]):
         resolved_device = (
             device if device is not None else split_dict_mutable.get("device")
         )
+        if resolved_device is None:
+            resolved_device = slices.get("env_device")
         split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
         return cls.from_name(
             env_name,
@@ -1333,6 +1340,35 @@ class EnvServer(Generic[EnvT]):
             **runtime_info,
         }
 
+    @staticmethod
+    def _encode_step_reply(result: Any, *, chunk: bool = False) -> dict[str, Any]:
+        """Serialize ``ToolResult`` observations so JSON/msgpack codecs preserve them."""
+        if not (isinstance(result, tuple) and result):
+            return {"result": result}
+        obs = result[0]
+        if not chunk:
+            if isinstance(obs, ToolResult):
+                return {
+                    "result": (obs.to_dict(), *result[1:]),
+                    "obs_kind": "tool_result",
+                }
+            return {"result": result}
+        if isinstance(obs, list) and any(isinstance(item, ToolResult) for item in obs):
+            indices: list[int] = []
+            encoded: list[Any] = []
+            for idx, item in enumerate(obs):
+                if isinstance(item, ToolResult):
+                    indices.append(idx)
+                    encoded.append(item.to_dict())
+                else:
+                    encoded.append(item)
+            return {
+                "result": (encoded, *result[1:]),
+                "obs_kind": "tool_result_list",
+                "obs_tool_result_indices": indices,
+            }
+        return {"result": result}
+
     async def _handle_step(self, payload: Any) -> dict[str, Any]:
         body, client_id, env_index = self._pool.parse_client_request(payload)
         if "action" not in body:
@@ -1341,16 +1377,7 @@ class EnvServer(Generic[EnvT]):
 
         async def _op(snap: _EnvOpSnapshot) -> dict[str, Any]:
             result = await self._runtime.call_env_step(snap.entry, snap.env, action)
-            if (
-                isinstance(result, tuple)
-                and result
-                and isinstance(result[0], ToolResult)
-            ):
-                return {
-                    "result": (result[0].to_dict(), *result[1:]),
-                    "obs_kind": "tool_result",
-                }
-            return {"result": result}
+            return self._encode_step_reply(result)
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
 
@@ -1406,7 +1433,7 @@ class EnvServer(Generic[EnvT]):
             result = await snap.entry.call(chunk_fn, step_actions)
             snap.entry.step_count += 1
             snap.entry.paused = False
-            return {"result": result}
+            return self._encode_step_reply(result, chunk=True)
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
 
