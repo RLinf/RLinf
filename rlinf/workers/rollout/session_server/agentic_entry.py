@@ -654,7 +654,7 @@ class AgenticEntry:
                 group_id=group_id,
                 task_name=task_name,
                 group_size=group_size,
-                payload_shard=self._take_payload_shard(),
+                payload_shard=self.take_payload_shard(),
                 rewards=[None] * group_size,
             )
             self._groups[group_id] = group
@@ -1885,7 +1885,7 @@ class AgenticEntry:
                 group_id=group_id,
                 task_name="",
                 group_size=0,
-                payload_shard=self._take_payload_shard(),
+                payload_shard=self.take_payload_shard(),
                 finalized=True,
             )
             group.discard_reason = reason
@@ -1967,19 +1967,6 @@ class AgenticEntry:
             }
             for traj_index, session in group.sessions.items()
         }
-        try:
-            sealed_offload = await self._payload_writer.seal_group(group_id)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:
-            logger.error(
-                f"Failed to seal offloaded blobs for group {group_id} ({exc!r})."
-            )
-            group.write_failed = True
-            await self._void_group(group_id, _WRITE_FAILED)
-            return False
-        blob_locator = sealed_offload[0] if sealed_offload is not None else None
-        blob_shared = sealed_offload[1] if sealed_offload is not None else False
         finalize_part = PayloadPart(
             group_id=group_id,
             traj_index=-1,
@@ -1994,9 +1981,50 @@ class AgenticEntry:
             rewards=list(group.rewards),
             verdicts=verdicts,
             verify=verify,
-            blob_locator=blob_locator,
-            blob_shared=blob_shared,
         )
+        try:
+            if self._payload_writer.persist_enabled:
+                sealed_offload = await self._payload_writer.seal_group(
+                    group_id,
+                    finalize_part=finalize_part,
+                    task_name=group.task_name,
+                    group_size=group.group_size,
+                    num_gen_tokens=group.num_gen_tokens,
+                    num_generate_calls=group.num_generate_calls,
+                )
+            else:
+                sealed_offload = await self._payload_writer.seal_group(group_id)
+        except asyncio.CancelledError:
+            await self._payload_writer.abort_group(group_id)
+            raise
+        except BaseException as exc:
+            logger.error(
+                f"Failed to seal offloaded files for group {group_id} ({exc!r})."
+            )
+            group.write_failed = True
+            await self._payload_writer.abort_group(group_id)
+            await self._void_group(group_id, _WRITE_FAILED)
+            return False
+        persisted_files = (
+            sealed_offload.persisted_files if sealed_offload is not None else None
+        )
+        if (
+            group.write_failed
+            or group.discard_reason is not None
+            or (self._payload_writer.persist_enabled and persisted_files is None)
+        ):
+            await self._payload_writer.abort_group(group_id)
+            if group.discard_reason is None:
+                await self._void_group(group_id, _WRITE_FAILED)
+            return False
+        blob_locator = (
+            sealed_offload.blob_locator if sealed_offload is not None else None
+        )
+        blob_shared = (
+            sealed_offload.blob_shared if sealed_offload is not None else False
+        )
+        finalize_part.blob_locator = blob_locator
+        finalize_part.blob_shared = blob_shared
         if not await self._payload_writer.put(
             group.payload_shard,
             group_id,
@@ -2024,6 +2052,16 @@ class AgenticEntry:
                 locator=payload_locator_for(payload_channel),
                 key=payload_key_for(group_id),
                 blob_locator=blob_locator,
+                skeleton_relative_path=(
+                    persisted_files.skeleton_relative_path
+                    if persisted_files is not None
+                    else None
+                ),
+                blob_relative_path=(
+                    persisted_files.blob_relative_path
+                    if persisted_files is not None
+                    else None
+                ),
             ),
         )
         try:
@@ -2118,7 +2156,7 @@ class AgenticEntry:
             # so will every later group's: the agent_output_channel is dead.
             self._fail_serving(f"DiscardedGroup put for group {group_id}", exc)
 
-    def _take_payload_shard(self) -> int:
+    def take_payload_shard(self) -> int:
         """The shard for the next group, taken in creation order."""
         shard = self._next_payload_shard
         self._next_payload_shard = (shard + 1) % self._payload_writer.num_shards

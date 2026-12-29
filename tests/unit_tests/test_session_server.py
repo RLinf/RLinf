@@ -11872,7 +11872,7 @@ class TestTieredPayloadOffload:
             }
 
     def test_disk_offload_config_defaults_and_validation(self, tmp_path, monkeypatch):
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
         )
@@ -11999,14 +11999,14 @@ class TestTieredPayloadOffload:
     ):
         import math
 
-        from rlinf.workers.rollout.session_server.payload import payload_key_for
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
             load_offloaded_blobs,
             parse_file_locator,
         )
+        from rlinf.workers.rollout.session_server.payload import payload_key_for
 
         img_bytes = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 16
         experts = torch.arange(64 * 4 * 2, dtype=torch.uint8).reshape(64, 4, 2)
@@ -12062,7 +12062,9 @@ class TestTieredPayloadOffload:
 
                 sealed = await writer.seal_group(10)
                 assert sealed is not None
-                blob_locator, blob_shared = sealed
+                blob_locator = sealed.blob_locator
+                blob_shared = sealed.blob_shared
+                assert blob_locator is not None
                 assert blob_shared is True and blob_locator.startswith("file://")
                 blob_path = parse_file_locator(blob_locator)
                 assert os.path.isfile(blob_path)
@@ -12166,16 +12168,16 @@ class TestTieredPayloadOffload:
         self, tmp_path
     ):
         from rlinf.scheduler import HTTPServer
-        from rlinf.workers.rollout.session_server.http_server import (
-            register_blob_routes,
-        )
-        from rlinf.workers.rollout.session_server.payload import payload_key_for
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
             load_offloaded_blobs,
         )
+        from rlinf.workers.rollout.session_server.http_server import (
+            register_blob_routes,
+        )
+        from rlinf.workers.rollout.session_server.payload import payload_key_for
 
         img_bytes = b"RAWIMAGE" + os.urandom(32 * 1024)
         experts = torch.randint(0, 64, (128, 4, 2), dtype=torch.uint8)
@@ -12222,7 +12224,9 @@ class TestTieredPayloadOffload:
                     await task
                 sealed = await writer.seal_group(21)
                 assert sealed is not None
-                locator, shared = sealed
+                locator = sealed.blob_locator
+                shared = sealed.blob_shared
+                assert locator is not None
                 assert shared is False
                 assert locator.startswith(
                     f"http://127.0.0.1:{server.port}/payload-blobs/"
@@ -12283,12 +12287,12 @@ class TestTieredPayloadOffload:
         asyncio.run(_run())
 
     def test_watermark_mid_group_offload_hot_recovery_and_throttling(self, tmp_path):
-        from rlinf.workers.rollout.session_server.payload import payload_key_for
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
             load_offloaded_blobs,
         )
+        from rlinf.workers.rollout.session_server.payload import payload_key_for
 
         async def _run():
             ch = self._make_async_payload_channel(
@@ -12350,7 +12354,9 @@ class TestTieredPayloadOffload:
                     0,
                     2,
                     self._make_finalize_part(
-                        2, blob_locator=sealed2[0], blob_shared=sealed2[1]
+                        2,
+                        blob_locator=sealed2.blob_locator,
+                        blob_shared=sealed2.blob_shared,
                     ),
                     await_completion=True,
                     weight=n2_0 + n2_1,
@@ -12409,7 +12415,7 @@ class TestTieredPayloadOffload:
         asyncio.run(_run())
 
     def test_concurrent_group_writes_and_abort_cleanup(self, tmp_path):
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             OffloadedBlobManifest,
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
@@ -12448,9 +12454,12 @@ class TestTieredPayloadOffload:
                     assert refs is not None
                     merged.update(refs)
                 sealed = await store.seal_group(100)
-                assert sealed is not None
+                assert sealed is not None and sealed.blob_locator is not None
                 manifest = OffloadedBlobManifest(
-                    group_id=100, locator=sealed[0], shared=True, entries=merged
+                    group_id=100,
+                    locator=sealed.blob_locator,
+                    shared=True,
+                    entries=merged,
                 )
                 pool = PayloadBlobClientPool()
                 try:
@@ -12485,17 +12494,17 @@ class TestTieredPayloadOffload:
     ):
         from rlinf.data.schema.reasoning_results import GroupMetadata, PayloadRef
         from rlinf.scheduler import HTTPServer
+        from rlinf.workers.rollout.session_server.disk_store import (
+            AsyncPayloadBlobCleaner,
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+        )
         from rlinf.workers.rollout.session_server.http_server import (
             register_blob_routes,
         )
         from rlinf.workers.rollout.session_server.payload import (
             payload_key_for,
             payload_locator_for,
-        )
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
-            AsyncPayloadBlobCleaner,
-            PayloadDiskOffloadConfig,
-            PayloadDiskStore,
         )
         from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
             RolloutBufferWorker,
@@ -12508,6 +12517,7 @@ class TestTieredPayloadOffload:
             worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
             worker._payload_channels = [ch]
             worker._blob_cleaner = AsyncPayloadBlobCleaner(timeout_s=10.0)
+            worker._disk_coordinator = None
 
             shared_store = PayloadDiskStore(
                 PayloadDiskOffloadConfig(
@@ -12553,7 +12563,7 @@ class TestTieredPayloadOffload:
                         payload_ref=PayloadRef(
                             locator=payload_locator_for(ch),
                             key=payload_key_for(gid),
-                            blob_locator=sealed[0],
+                            blob_locator=sealed.blob_locator,
                         ),
                     )
                     await worker._release_payload(meta)
@@ -12561,20 +12571,20 @@ class TestTieredPayloadOffload:
                 assert local_store.stats()["offloaded_disk_bytes"] == 0
 
                 # Releasing a file:// under an unmounted/missing directory logs a warning.
-                from rlinf.workers.rollout.session_server import (
-                    payload_disk_store as pds_mod,
+                from rlinf.workers.rollout.session_server.disk_store import (
+                    reader as reader_mod,
                 )
 
                 warnings_logged: list[str] = []
-                orig_warn = pds_mod.logger.warning
-                pds_mod.logger.warning = lambda msg, *a, **kw: warnings_logged.append(
-                    str(msg)
+                orig_warn = reader_mod.logger.warning
+                reader_mod.logger.warning = lambda msg, *a, **kw: (
+                    warnings_logged.append(str(msg))
                 )
                 try:
                     missing_uri = (tmp_path / "unmounted_dir" / "g_999.rblob").as_uri()
                     await worker._blob_cleaner.release_locator(missing_uri)
                 finally:
-                    pds_mod.logger.warning = orig_warn
+                    reader_mod.logger.warning = orig_warn
                 assert any("not visible on this node" in msg for msg in warnings_logged)
             finally:
                 await worker._blob_cleaner.aclose()
@@ -12587,10 +12597,10 @@ class TestTieredPayloadOffload:
     def test_disk_quota_enforcement_backpressure_and_concurrency(
         self, tmp_path, monkeypatch
     ):
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
+            BlobCodec,
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
-            _BlobCodecHelper,
             parse_file_locator,
             unlink_offload_file,
         )
@@ -12630,7 +12640,8 @@ class TestTieredPayloadOffload:
 
             def _free_later() -> None:
                 assert wait_entered.wait(timeout=5.0)
-                unlink_offload_file(parse_file_locator(sealed1[0]))
+                assert sealed1.blob_locator is not None
+                unlink_offload_file(parse_file_locator(sealed1.blob_locator))
 
             freer = threading.Thread(target=_free_later)
             freer.start()
@@ -12711,7 +12722,7 @@ class TestTieredPayloadOffload:
         asyncio.run(_run_oversized_writer())
 
         # 3. Concurrent pwrite_all() + _reserve_disk_quota() accounts in-flight bytes cleanly.
-        orig_pwrite = _BlobCodecHelper.pwrite_all
+        orig_pwrite = BlobCodec.pwrite_all
         for shared_mode in (False, True):
             wrote_event = threading.Event()
             resume_event = threading.Event()
@@ -12725,7 +12736,7 @@ class TestTieredPayloadOffload:
                     wrote_event.set()
                     resume_event.wait(timeout=5.0)
 
-            monkeypatch.setattr(_BlobCodecHelper, "pwrite_all", _pausing_pwrite)
+            monkeypatch.setattr(BlobCodec, "pwrite_all", _pausing_pwrite)
             store_conc = PayloadDiskStore(
                 PayloadDiskOffloadConfig(
                     offload_dir=str(tmp_path / f"conc_{shared_mode}"),
@@ -12770,7 +12781,7 @@ class TestTieredPayloadOffload:
                 assert store_conc.stats()["offloaded_groups_active"] == 0
             finally:
                 resume_event.set()
-                monkeypatch.setattr(_BlobCodecHelper, "pwrite_all", orig_pwrite)
+                monkeypatch.setattr(BlobCodec, "pwrite_all", orig_pwrite)
                 store_conc.close()
 
         # 4. Async backpressure must never deadlock HTTP consume/delete, seal,
@@ -12793,8 +12804,8 @@ class TestTieredPayloadOffload:
                     await local_store.write_blobs(1, {"img:a": b"A" * 4000}) is not None
                 )
                 sealed1 = await local_store.seal_group(1)
-                assert sealed1 is not None
-                token1 = sealed1[0].rsplit("/", 1)[-1]
+                assert sealed1 is not None and sealed1.blob_locator is not None
+                token1 = sealed1.blob_locator.rsplit("/", 1)[-1]
 
                 w2_entered = _hook_quota_wait(local_store)
                 blocked_w2 = asyncio.create_task(
@@ -12812,8 +12823,8 @@ class TestTieredPayloadOffload:
                 assert refs2 is not None and "img:b" in refs2
 
                 sealed2 = await local_store.seal_group(2)
-                assert sealed2 is not None
-                token2 = sealed2[0].rsplit("/", 1)[-1]
+                assert sealed2 is not None and sealed2.blob_locator is not None
+                token2 = sealed2.blob_locator.rsplit("/", 1)[-1]
                 w3_entered = _hook_quota_wait(local_store)
                 blocked_w3 = asyncio.create_task(
                     local_store.write_blobs(
@@ -12914,11 +12925,11 @@ class TestTieredPayloadOffload:
             # Same check for sealed shared_path unlinked while a reconcile runs.
             assert store_race.seal_group_sync(2) is not None
             assert store_race.write_blobs_sync(4, {"img:d": b"D" * 1500}) is not None
-            from rlinf.workers.rollout.session_server import (
-                payload_disk_store as pds_mod,
+            from rlinf.workers.rollout.session_server.disk_store import (
+                writer as writer_mod,
             )
 
-            orig_unlink_fn = pds_mod.unlink_offload_file
+            orig_unlink_fn = writer_mod.unlink_offload_file
 
             def _reconciling_shared_unlink(path):
                 res = orig_unlink_fn(path)
@@ -12926,7 +12937,7 @@ class TestTieredPayloadOffload:
                 return res
 
             monkeypatch.setattr(
-                pds_mod, "unlink_offload_file", _reconciling_shared_unlink
+                writer_mod, "unlink_offload_file", _reconciling_shared_unlink
             )
             store_race.abort_group_sync(2)
             assert store_race._approx_disk_bytes == 1500
@@ -12935,7 +12946,7 @@ class TestTieredPayloadOffload:
 
     def test_compression_codecs_roundtrip_and_slice_read(self, tmp_path):
         from rlinf.scheduler.transport.compression import TensorCodec
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             OffloadedBlobManifest,
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
@@ -12975,9 +12986,12 @@ class TestTieredPayloadOffload:
                 assert refs["img:random"].nbytes == len(incompressible)
 
                 sealed = comp_store.seal_group_sync(55)
-                assert sealed is not None
+                assert sealed is not None and sealed.blob_locator is not None
                 manifest = OffloadedBlobManifest(
-                    group_id=55, locator=sealed[0], shared=True, entries=refs
+                    group_id=55,
+                    locator=sealed.blob_locator,
+                    shared=True,
+                    entries=refs,
                 )
                 sliced = pool.read_manifest(
                     manifest,
@@ -13005,7 +13019,7 @@ class TestTieredPayloadOffload:
         from rlinf.workers.rollout.session_server.assembly import (
             receive_rollout_result,
         )
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
@@ -13178,7 +13192,7 @@ class TestTieredPayloadOffload:
 
     def test_watermark_refresh_timeout_and_peer_error_isolation(self, tmp_path):
         from rlinf.scheduler import PeerCommunicationError
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             PayloadDiskOffloadConfig,
             PayloadDiskStore,
         )
@@ -13302,7 +13316,7 @@ class TestTieredPayloadOffload:
     def test_disk_offload_locator_encoding_and_blob_edge_cases(self, tmp_path):
         import array
 
-        from rlinf.workers.rollout.session_server.payload_disk_store import (
+        from rlinf.workers.rollout.session_server.disk_store import (
             OffloadedBlobManifest,
             PayloadBlobClientPool,
             PayloadDiskOffloadConfig,
@@ -13335,8 +13349,9 @@ class TestTieredPayloadOffload:
                 store_special.write_blobs_sync(1, {"extra:ints": b"dup"})
 
             sealed = store_special.seal_group_sync(1)
-            assert sealed is not None
-            locator, shared = sealed
+            assert sealed is not None and sealed.blob_locator is not None
+            locator = sealed.blob_locator
+            shared = sealed.blob_shared
             assert shared is True and parse_file_locator(locator).endswith(".rblob")
             with pytest.raises(ValueError, match="local"):
                 parse_file_locator("file://remote-host/etc/passwd")
@@ -13371,12 +13386,19 @@ class TestTieredPayloadOffload:
             # Empty-key consume=True still deletes the backing file cleanly.
             refs_empty = store_special.write_blobs_sync(2, {"img:e": b"EMPTY"})
             sealed_empty = store_special.seal_group_sync(2)
-            assert refs_empty is not None and sealed_empty is not None
+            assert (
+                refs_empty is not None
+                and sealed_empty is not None
+                and sealed_empty.blob_locator is not None
+            )
             empty_manifest = OffloadedBlobManifest(
-                group_id=2, locator=sealed_empty[0], shared=True, entries=refs_empty
+                group_id=2,
+                locator=sealed_empty.blob_locator,
+                shared=True,
+                entries=refs_empty,
             )
             assert pool.read_manifest(empty_manifest, keys=[], consume=True) == {}
-            assert not os.path.exists(parse_file_locator(sealed_empty[0]))
+            assert not os.path.exists(parse_file_locator(sealed_empty.blob_locator))
         finally:
             pool.close()
             store_special.close()
@@ -13569,6 +13591,11 @@ class TestTieredPayloadOffload:
             events: list[str] = []
             runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
             runner._checkpoint_manager = CheckpointManager()
+            runner._persist_completed_groups = False
+            runner._run_id = "test-run"
+            runner._auto_resume_requested = False
+            runner._resumed_from_checkpoint = False
+            runner._pending_cleanup_handles = []
             runner.global_steps = 0
             runner.max_steps = 1
             runner.run_timer = SimpleNamespace(
@@ -13647,3 +13674,1464 @@ class TestTieredPayloadOffload:
                 with pytest.raises(RuntimeError, match="boom"):
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
+
+    def test_persist_completed_groups_config_validation(self, tmp_path, monkeypatch):
+        import rlinf.config as cfg_mod
+        from rlinf.config import validate_session_server_cfg
+
+        placement = SimpleNamespace(rollout_num_model_instances=2)
+        monkeypatch.setitem(sys.modules, "sglang_router", SimpleNamespace())
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            cfg_mod, "ModelParallelComponentPlacement", lambda *a, **kw: placement
+        )
+        rollout_block = {
+            "rollout_backend": "sglang",
+            "sglang": {"backend_type": "server"},
+            "pause_mode": "retract",
+        }
+        actor_block = {"training_backend": "fsdp"}
+        # Default is False even when disk_offload block is omitted.
+        base_cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "reasoning",
+                    "async_mode": True,
+                    "enable_per_step_save": False,
+                },
+                "cluster": {"num_nodes": 1},
+                "actor": actor_block,
+                "rollout": rollout_block,
+                "session_server": {"enable": True},
+            }
+        )
+        validated = validate_session_server_cfg(base_cfg)
+        assert validated.session_server.disk_offload.persist_completed_groups is False
+
+        # Non-boolean value rejected.
+        with pytest.raises(ValueError, match="persist_completed_groups must be a bool"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": {"task_type": "reasoning"},
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": False,
+                            "disk_offload": {"persist_completed_groups": "yes"},
+                        },
+                    }
+                )
+            )
+
+        # Requires session_server.enable=True.
+        with pytest.raises(ValueError, match="requires session_server.enable=True"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": {
+                            "task_type": "reasoning",
+                            "enable_per_step_save": True,
+                        },
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": False,
+                            "disk_offload": {
+                                "dir": str(tmp_path),
+                                "persist_completed_groups": True,
+                            },
+                        },
+                    }
+                )
+            )
+
+        # Requires non-empty disk_offload.dir.
+        with pytest.raises(ValueError, match="requires a non-empty"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": {
+                            "task_type": "reasoning",
+                            "enable_per_step_save": True,
+                        },
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": True,
+                            "disk_offload": {"persist_completed_groups": True},
+                        },
+                    }
+                )
+            )
+
+        # Requires runner.enable_per_step_save=True or runner.save_interval=1.
+        with pytest.raises(ValueError, match="enable_per_step_save=True"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": {
+                            "task_type": "reasoning",
+                            "enable_per_step_save": False,
+                            "save_interval": 10,
+                        },
+                        "cluster": {"num_nodes": 1},
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": True,
+                            "disk_offload": {
+                                "dir": str(tmp_path),
+                                "persist_completed_groups": True,
+                            },
+                        },
+                    }
+                )
+            )
+
+        # Valid with enable_per_step_save=True or save_interval=1.
+        for runner_block in (
+            {
+                "task_type": "reasoning",
+                "async_mode": True,
+                "enable_per_step_save": True,
+                "save_interval": 10,
+            },
+            {
+                "task_type": "reasoning",
+                "async_mode": True,
+                "enable_per_step_save": False,
+                "save_interval": 1,
+            },
+        ):
+            ok_cfg = validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": runner_block,
+                        "cluster": {"num_nodes": 1},
+                        "actor": actor_block,
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": True,
+                            "disk_offload": {
+                                "dir": str(tmp_path),
+                                "shared_storage": False,
+                                "persist_completed_groups": True,
+                            },
+                        },
+                    }
+                )
+            )
+            assert ok_cfg.session_server.disk_offload.persist_completed_groups is True
+
+        # Multi-node with shared_storage=False fails fast.
+        with pytest.raises(ValueError, match="shared_storage=True"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "runner": {
+                            "task_type": "reasoning",
+                            "enable_per_step_save": True,
+                        },
+                        "cluster": {"num_nodes": 2},
+                        "rollout": rollout_block,
+                        "session_server": {
+                            "enable": True,
+                            "disk_offload": {
+                                "dir": str(tmp_path),
+                                "shared_storage": False,
+                                "persist_completed_groups": True,
+                            },
+                        },
+                    }
+                )
+            )
+
+    def test_skeleton_codec_roundtrip_and_corruption_handling(self, tmp_path):
+        from rlinf.workers.rollout.session_server.disk_store import (
+            BlobRef,
+            PersistedGroupHeader,
+            SkeletonCodec,
+        )
+
+        # Reject un-detached bulk fields before encoding.
+        dirty = self._make_part(1, new_images={"h": b"abc"})
+        with pytest.raises(ValueError, match="bulk fields to be detached"):
+            SkeletonCodec.encode_part_frame(dirty)
+
+        ref_img = BlobRef(
+            key="img:deadbeef",
+            offset=0,
+            nbytes=512,
+            kind="bytes",
+            codec="raw",
+        )
+        ref_r3 = BlobRef(
+            key="extra:routed_experts",
+            offset=512,
+            nbytes=256,
+            kind="tensor",
+            dtype="i32",
+            shape=(8, 8),
+            codec="raw",
+        )
+        part0 = PayloadPart(
+            group_id=7,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[1, 2, 3],
+            output_ids=[4, 5],
+            logprobs=[-0.1, -0.2],
+            version_start=2,
+            weight_version=2,
+            finish_reason={"type": "stop"},
+            image_hashes=["deadbeef"],
+            prompt_tokens=10,
+            offloaded_blobs={"img:deadbeef": ref_img, "extra:routed_experts": ref_r3},
+        )
+        part1 = PayloadPart(
+            group_id=7,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[6],
+            output_ids=[7, 8],
+            logprobs=[-0.3, -0.4],
+            version_start=2,
+            weight_version=3,
+            finish_reason={"type": "stop"},
+            prefix_len=5,
+        )
+        finalize = self._make_finalize_part(
+            7,
+            rewards=[1.0],
+            verdicts={
+                0: {
+                    "kept_lens": {0: 2, 1: 2},
+                    "continues_prev": [False, True],
+                    "is_end": {0: False, 1: True},
+                    "not_training": {},
+                    "extra_fields_train": {"score": [0.5, 1.0]},
+                    "fold_trajectory": False,
+                }
+            },
+        )
+        header = PersistedGroupHeader(
+            format_version=SkeletonCodec.FORMAT_VERSION,
+            group_id=7,
+            task_name="osworld",
+            group_size=1,
+            earliest_version=2,
+            completion_version=3,
+            rewards=[1.0],
+            num_gen_tokens=4,
+            num_generate_calls=2,
+            blob_filename="g_7_test.rblob",
+            blob_nbytes=768,
+            num_parts=3,
+        )
+        skel_path = str(tmp_path / "g_7_test.rskel")
+        SkeletonCodec.write_skeleton_file(skel_path, [part0, part1, finalize], header)
+
+        assert SkeletonCodec.read_header(skel_path) == header
+        decoded_header, decoded_parts = SkeletonCodec.read_parts(skel_path)
+        assert decoded_header == header
+        assert len(decoded_parts) == 3
+        assert decoded_parts[0].offloaded_blobs == part0.offloaded_blobs
+        assert decoded_parts[1].prefix_len == 5
+        # Verify int dict keys inside verdicts survive zero-pickle roundtrip.
+        assert 0 in decoded_parts[2].verdicts
+        assert 0 in decoded_parts[2].verdicts[0]["kept_lens"]
+        assert decoded_parts[2].verdicts[0]["kept_lens"][1] == 2
+        assert decoded_parts[2].verdicts[0]["is_end"][1] is True
+
+        # Corrupt magic and truncated file raise ValueError without unlinking.
+        bad_magic = tmp_path / "bad_magic.rskel"
+        raw = bytearray(open(skel_path, "rb").read())
+        raw[-24:-16] = b"BADMAGIC"
+        bad_magic.write_bytes(raw)
+        with pytest.raises(ValueError, match="Invalid .rskel footer magic"):
+            SkeletonCodec.read_header(str(bad_magic))
+        assert bad_magic.is_file()
+
+        truncated = tmp_path / "truncated.rskel"
+        truncated.write_bytes(b"short")
+        with pytest.raises(ValueError, match="Truncated .rskel"):
+            SkeletonCodec.read_parts(str(truncated))
+        assert truncated.is_file()
+
+    def test_disk_offload_coordinator_locks_ownership_and_recovery_filters(
+        self, tmp_path
+    ):
+        from rlinf.workers.rollout.session_server.disk_store import (
+            DiskOffloadCoordinator,
+            PersistedGroupHeader,
+            SkeletonCodec,
+        )
+
+        offload_dir = str(tmp_path / "exp_store")
+
+        # 1. Active lock blocks concurrent second writer; close releases it.
+        store_a = DiskOffloadCoordinator(offload_dir, run_id="run_a")
+        store_a.acquire("exp_1", "task_a", is_resume=False)
+        try:
+            store_b = DiskOffloadCoordinator(offload_dir, run_id="run_b")
+            with pytest.raises(RuntimeError, match="already locked"):
+                store_b.acquire("exp_1", "task_a", is_resume=True)
+
+            # Create a set of committed groups covering every filter & priority case.
+            server_dir = os.path.join(store_a.committed_dir, "server_0")
+            os.makedirs(server_dir, exist_ok=True)
+            stale_inflight = os.path.join(
+                store_a.inflight_dir, "old_crash_run", "server_0"
+            )
+            os.makedirs(stale_inflight, exist_ok=True)
+            (
+                tmp_path
+                / "exp_store"
+                / "inflight"
+                / "old_crash_run"
+                / "server_0"
+                / "half.rskel.tmp"
+            ).write_bytes(b"tmp")
+
+            def _emit_committed(
+                gid: int,
+                *,
+                task_name: str = "task_a",
+                group_size: int = 2,
+                earliest: int = 4,
+                completion: int = 5,
+                rewards: list[float] | None = None,
+                blob_bytes: bytes | None = None,
+                corrupt_skel: bool = False,
+                missing_blob: bool = False,
+                wrong_blob_size: bool = False,
+                sample_idx: int = 0,
+                fetch_seq: int = 0,
+                consumed_step: int | None = None,
+                release_order: int | None = None,
+            ) -> None:
+                rewards_val = [1.0, 0.0] if rewards is None else rewards
+                blob_name = f"g_{gid}.rblob" if blob_bytes is not None else None
+                blob_rel = f"server_0/{blob_name}" if blob_name is not None else None
+                if blob_bytes is not None and not missing_blob:
+                    actual = blob_bytes[:-4] if wrong_blob_size else blob_bytes
+                    open(os.path.join(server_dir, blob_name), "wb").write(actual)
+                skel_name = f"g_{gid}.rskel"
+                skel_path = os.path.join(server_dir, skel_name)
+                if corrupt_skel:
+                    open(skel_path, "wb").write(b"corrupt")
+                else:
+                    part = self._make_part(gid, traj_index=0, turn_index=0)
+                    fin = self._make_finalize_part(gid, rewards=rewards_val)
+                    header = PersistedGroupHeader(
+                        format_version=SkeletonCodec.FORMAT_VERSION,
+                        group_id=gid,
+                        task_name=task_name,
+                        group_size=group_size,
+                        earliest_version=earliest,
+                        completion_version=completion,
+                        rewards=rewards_val,
+                        num_gen_tokens=4,
+                        num_generate_calls=1,
+                        blob_filename=blob_name,
+                        blob_nbytes=len(blob_bytes) if blob_bytes is not None else 0,
+                        num_parts=2,
+                    )
+                    SkeletonCodec.write_skeleton_file(skel_path, [part, fin], header)
+                store_a.record_buffered(
+                    gid,
+                    sample_idx=sample_idx,
+                    fetch_seq=fetch_seq,
+                    issue_version=earliest,
+                    skeleton_relative_path=f"server_0/{skel_name}",
+                    blob_relative_path=blob_rel,
+                )
+                if consumed_step is not None:
+                    # Preserve release_order via mark_released on ordered batches below.
+                    pass
+
+            # Valid unreleased buffered group (lower gid=10, consumed_step=None).
+            _emit_committed(
+                10,
+                earliest=4,
+                completion=5,
+                blob_bytes=b"B" * 64,
+                sample_idx=10,
+                fetch_seq=10,
+            )
+            # Valid interrupted step K+1=6 batch (higher gids=12, 11 released in order [12, 11]).
+            _emit_committed(11, earliest=5, completion=5, sample_idx=11, fetch_seq=11)
+            _emit_committed(
+                12,
+                earliest=5,
+                completion=5,
+                blob_bytes=b"C" * 32,
+                sample_idx=12,
+                fetch_seq=12,
+            )
+            store_a.mark_released([12, 11], consumed_step=6)
+            # Already committed step <= K=5 -> must be GC'd on scan.
+            _emit_committed(13, earliest=3, completion=4, sample_idx=13, fetch_seq=13)
+            store_a.mark_released([13], consumed_step=5)
+            # Future version (completion_version=6 > K=5) -> must be rejected & deleted!
+            _emit_committed(14, earliest=5, completion=6, sample_idx=14, fetch_seq=14)
+            # Too stale (K - earliest = 5 - 1 = 4 > max_staleness=2) -> deleted.
+            _emit_committed(15, earliest=1, completion=2, sample_idx=15, fetch_seq=15)
+            # Equal reward when reject_equal_reward=True -> deleted.
+            _emit_committed(
+                16,
+                earliest=4,
+                completion=5,
+                rewards=[1.0, 1.0],
+                sample_idx=16,
+                fetch_seq=16,
+            )
+            # Wrong group_size -> deleted.
+            _emit_committed(
+                17, earliest=4, completion=5, group_size=4, sample_idx=17, fetch_seq=17
+            )
+            # Wrong task_name -> deleted.
+            _emit_committed(
+                18,
+                earliest=4,
+                completion=5,
+                task_name="other_task",
+                sample_idx=18,
+                fetch_seq=18,
+            )
+            # Corrupt skeleton, missing blob, size-mismatched blob -> all deleted.
+            _emit_committed(19, corrupt_skel=True, sample_idx=19, fetch_seq=19)
+            _emit_committed(
+                20, blob_bytes=b"M" * 32, missing_blob=True, sample_idx=20, fetch_seq=20
+            )
+            _emit_committed(
+                21,
+                blob_bytes=b"S" * 32,
+                wrong_blob_size=True,
+                sample_idx=21,
+                fetch_seq=21,
+            )
+            # Orphan file not in buffer_state.json -> swept.
+            orphan = os.path.join(server_dir, "g_999_orphan.rskel")
+            open(orphan, "wb").write(b"orphan")
+        finally:
+            store_a.close()
+
+        # 2. Different experiment_name or fresh run on non-empty committed dir fails fast.
+        wrong_exp = DiskOffloadCoordinator(offload_dir, run_id="run_wrong_exp")
+        with pytest.raises(ValueError, match="belongs to experiment 'exp_1'"):
+            wrong_exp.acquire("exp_2", "task_a", is_resume=True)
+
+        fresh_run = DiskOffloadCoordinator(offload_dir, run_id="run_fresh")
+        with pytest.raises(ValueError, match="Fresh run cannot start with non-empty"):
+            fresh_run.acquire("exp_1", "task_a", is_resume=False)
+
+        # 3. Valid resume cleans stale inflight/, filters strictly, and prioritizes step K+1.
+        resumed = DiskOffloadCoordinator(offload_dir, run_id="run_resume")
+        resumed.acquire("exp_1", "task_a", is_resume=True)
+        try:
+            assert not os.path.exists(
+                os.path.join(resumed.inflight_dir, "old_crash_run")
+            )
+            entries = resumed.scan_recoverable_groups(
+                resume_step=5,
+                expected_task_name="task_a",
+                expected_group_size=2,
+                max_actor_accept_staleness=2,
+                reject_equal_reward=True,
+            )
+            # Step K+1 interrupted batch [12, 11] comes first in release order, then buffered [10].
+            assert [e.group_id for e in entries] == [12, 11, 10]
+            assert entries[0].blob_nbytes == 32
+            assert entries[1].blob_path is None
+            assert entries[2].blob_nbytes == 64
+            # Rejected, corrupt, committed, and orphan files are all removed.
+            remaining = sorted(
+                os.listdir(os.path.join(resumed.committed_dir, "server_0"))
+            )
+            assert remaining == [
+                "g_10.rblob",
+                "g_10.rskel",
+                "g_11.rskel",
+                "g_12.rblob",
+                "g_12.rskel",
+            ]
+        finally:
+            resumed.close()
+
+    def test_hot_ram_and_offload_async_persist_and_split_field_restore_shared(
+        self, tmp_path, monkeypatch
+    ):
+        from rlinf.data.schema.reasoning_results import GroupDelivery, PayloadRef
+        from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+        from rlinf.workers.rollout.session_server.disk_store import (
+            DiskOffloadCoordinator,
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+        )
+        from rlinf.workers.rollout.session_server.payload import (
+            payload_key_for,
+            payload_locator_for,
+        )
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+
+        offload_dir = str(tmp_path / "shared_persist")
+        img_hot = b"HOT_IMAGE_BYTES_" * 64
+        r3_hot = torch.arange(64, dtype=torch.int32).reshape(8, 8)
+        img_cold = b"COLD_IMAGE_BYTES" * 128
+        r3_cold = torch.linspace(0, 1, 64, dtype=torch.bfloat16).reshape(8, 8)
+
+        async def _run():
+            # Phase 1: Live run produces a hot-RAM group (gid=10) AND a high-watermark group (gid=11).
+            ch1 = self._make_async_payload_channel(f"persist-p1-{uuid.uuid4().hex[:8]}")
+            store1 = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    max_memory_bytes=10 * 1024**2,
+                    min_offload_bytes=128,
+                    max_disk_bytes=10 * 1024**2,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="run1",
+            )
+            writer1 = PayloadWriter(
+                [ch1],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store1,
+            )
+            ready_store = DiskOffloadCoordinator(offload_dir, run_id="run1")
+            ready_store.acquire("exp_shared", "math", is_resume=False)
+
+            verdict_single = {
+                0: {
+                    "kept_lens": {0: 2},
+                    "continues_prev": [False],
+                    "is_end": {0: True},
+                    "not_training": {},
+                    "extra_fields_train": {},
+                    "fold_trajectory": False,
+                }
+            }
+            try:
+                # Group 10: below watermark -> stays hot in RAM, async backup writes .rskel + .rblob.
+                part10 = PayloadPart(
+                    group_id=10,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[10, 11],
+                    output_ids=[12, 13],
+                    logprobs=[-0.1, -0.2],
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    new_images={"h_hot": img_hot},
+                    extra_blobs={"routed_experts": r3_hot},
+                    topk_ids=[[12, 99], [13, 98]],
+                    topk_logprobs=[[-0.1, -2.0], [-0.2, -3.0]],
+                )
+                n10, t10 = await writer1.emit_part(0, part10, in_flight_inline_bytes=0)
+                if t10 is not None:
+                    await t10
+                fin10 = self._make_finalize_part(
+                    10, rewards=[1.0], verdicts=verdict_single
+                )
+                sealed10 = await writer1.seal_group(
+                    10,
+                    finalize_part=fin10,
+                    task_name="math",
+                    group_size=1,
+                    num_gen_tokens=2,
+                    num_generate_calls=1,
+                )
+                # Hot RAM group must NOT expose blob_locator on the hot path!
+                assert sealed10 is not None
+                assert sealed10.blob_locator is None
+                assert sealed10.blob_shared is False
+                files10 = sealed10.persisted_files
+                assert files10 is not None and files10.blob_relative_path is not None
+                assert await writer1.put(
+                    0, 10, fin10, await_completion=True, weight=n10
+                )
+                ready_store.record_buffered(
+                    10,
+                    sample_idx=100,
+                    fetch_seq=0,
+                    issue_version=1,
+                    skeleton_relative_path=files10.skeleton_relative_path,
+                    blob_relative_path=files10.blob_relative_path,
+                )
+
+                # Verify hot RAM delivery needs ZERO disk reads.
+                gp10_hot = ch1.get(key=payload_key_for(10))
+                assert gp10_hot.offloaded_blobs is None
+                assert gp10_hot.image_blobs == {"h_hot": img_hot}
+                assert torch.equal(gp10_hot.extra_blobs["routed_experts"], r3_hot)
+
+                # Group 11: force high-watermark offload -> reuses .rblob with ZERO duplicate blob writes!
+                blobs_before_11 = store1.stats()["offloaded_blobs_count"]
+                part11 = PayloadPart(
+                    group_id=11,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[20, 21],
+                    output_ids=[22, 23],
+                    logprobs=[-0.3, -0.4],
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    new_images={"h_cold": img_cold},
+                    extra_blobs={"routed_experts": r3_cold},
+                    topk_ids=[[22, 88], [23, 87]],
+                    topk_logprobs=[[-0.3, -1.5], [-0.4, -1.6]],
+                )
+                n11, t11 = await writer1.emit_part(
+                    0, part11, in_flight_inline_bytes=20 * 1024**2
+                )
+                if t11 is not None:
+                    await t11
+                fin11 = self._make_finalize_part(
+                    11, rewards=[0.5], verdicts=verdict_single
+                )
+                sealed11 = await writer1.seal_group(
+                    11,
+                    finalize_part=fin11,
+                    task_name="math",
+                    group_size=1,
+                    num_gen_tokens=2,
+                    num_generate_calls=1,
+                )
+                assert sealed11 is not None and sealed11.blob_shared is True
+                assert sealed11.blob_locator is not None
+                files11 = sealed11.persisted_files
+                assert files11 is not None and files11.blob_relative_path is not None
+                fin11.blob_locator = sealed11.blob_locator
+                fin11.blob_shared = sealed11.blob_shared
+                assert await writer1.put(
+                    0, 11, fin11, await_completion=True, weight=n11
+                )
+                # Exactly 4 blobs (img + extra + topk_ids + topk_logprobs), zero duplicate writes!
+                assert store1.stats()["offloaded_blobs_count"] - blobs_before_11 == 4
+                ready_store.record_buffered(
+                    11,
+                    sample_idx=101,
+                    fetch_seq=1,
+                    issue_version=1,
+                    skeleton_relative_path=files11.skeleton_relative_path,
+                    blob_relative_path=files11.blob_relative_path,
+                )
+                ready_store.mark_released([11], consumed_step=2)
+            finally:
+                await writer1.aclose()
+                await store1.aclose()
+                ready_store.close()
+
+            # Closing store1 cleaned inflight/run1 but preserved committed/!
+            assert not os.path.exists(os.path.join(offload_dir, "inflight", "run1"))
+            assert os.path.isdir(os.path.join(offload_dir, "committed", "server_0"))
+
+            # Phase 2: Crash & resume on a brand-new SessionServer rank (server_index=1!).
+            ready_store2 = DiskOffloadCoordinator(offload_dir, run_id="run2")
+            ready_store2.acquire("exp_shared", "math", is_resume=True)
+            entries = ready_store2.scan_recoverable_groups(
+                resume_step=1,
+                expected_task_name="math",
+                expected_group_size=1,
+                max_actor_accept_staleness=2,
+                reject_equal_reward=False,
+            )
+            assert [e.group_id for e in entries] == [11, 10]
+
+            ch2 = self._make_async_payload_channel(f"persist-p2-{uuid.uuid4().hex[:8]}")
+            store2 = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    max_memory_bytes=10 * 1024**2,
+                    min_offload_bytes=128,
+                    max_disk_bytes=10 * 1024**2,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=1,
+                run_id="run2",
+            )
+            writer2 = PayloadWriter(
+                [ch2],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store2,
+            )
+            server = SessionServerWorker.__new__(SessionServerWorker)
+            server._payload_writer = writer2
+            server._disk_store = store2
+            server._agentic_entry = SimpleNamespace(take_payload_shard=lambda: 0)
+
+            try:
+                # Guard os.open to PROVE .rblob files are NEVER opened during restore!
+                real_os_open = os.open
+
+                def _forbid_rblob_open(path, *args, **kwargs):
+                    if str(path).endswith(".rblob"):
+                        raise AssertionError(
+                            f"Restore must not read .rblob file {path!r} into RAM!"
+                        )
+                    return real_os_open(path, *args, **kwargs)
+
+                monkeypatch.setattr(os, "open", _forbid_rblob_open)
+                try:
+                    restored_refs = await server.restore_persisted_groups(entries)
+                finally:
+                    monkeypatch.setattr(os, "open", real_os_open)
+
+                assert set(restored_refs) == {10, 11}
+                # Disk quota reflects restored .rblob bytes on server 1!
+                expected_disk = sum(e.blob_nbytes for e in entries)
+                assert store2.stats()["offloaded_disk_bytes"] == expected_disk
+
+                # Verify split-field restore in PayloadChannel: heavy blobs are NOT in RAM.
+                cfg_actor = OmegaConf.create(
+                    {
+                        "rollout": {"return_logprobs": True},
+                        "algorithm": {"recompute_logprobs": False},
+                        "data": {"pixel_dtype": None, "image_processor_device": None},
+                        "session_server": {
+                            "topk_log_probs": 2,
+                            "merge_continuous_turns": False,
+                            "disk_offload": {"persist_completed_groups": True},
+                        },
+                    }
+                )
+                for gid, expected_img, expected_r3, expected_topk in (
+                    (10, img_hot, r3_hot, [[[12, 99], [13, 98]]]),
+                    (11, img_cold, r3_cold, [[[22, 88], [23, 87]]]),
+                ):
+                    gp_peek = ch2._queues[payload_key_for(gid)][0][0]
+                    assert gp_peek.image_blobs is None
+                    assert gp_peek.extra_blobs is None
+                    assert gp_peek.offloaded_blobs is not None
+                    assert gp_peek.offloaded_blobs.shared is True
+                    saved_manifest = gp_peek.offloaded_blobs
+
+                    # Actor receive_rollout_result with persist_completed_groups=True
+                    # reads with consume=False so .rblob survives repeated crashes!
+                    delivery = GroupDelivery(
+                        group_id=gid,
+                        task_name="math",
+                        payload_ref=PayloadRef(
+                            locator=payload_locator_for(ch2),
+                            key=payload_key_for(gid),
+                            blob_locator=restored_refs[gid].blob_locator,
+                        ),
+                    )
+                    delivery_ch = SimpleNamespace(get=lambda d=delivery: d)
+                    result = receive_rollout_result(
+                        delivery_ch, [ch2], cfg_actor, processor=object()
+                    )
+                    assert result.group_id == gid
+                    assert result.rollout_topk_ids == expected_topk
+                    # Re-reading the same .rblob directly proves consume=False kept it intact.
+                    entry_obj = next(e for e in entries if e.group_id == gid)
+                    assert entry_obj.blob_path is not None
+                    assert os.path.isfile(entry_obj.blob_path)
+                    from rlinf.workers.rollout.session_server.disk_store import (
+                        PayloadBlobClientPool,
+                    )
+
+                    pool = PayloadBlobClientPool()
+                    try:
+                        raw_blobs = pool.read_manifest(saved_manifest, consume=False)
+                    finally:
+                        pool.close()
+                    img_key = next(k for k in raw_blobs if k.startswith("img:"))
+                    assert raw_blobs[img_key] == expected_img
+                    assert torch.equal(raw_blobs["extra:routed_experts"], expected_r3)
+            finally:
+                await writer2.aclose()
+                await store2.aclose()
+                ready_store2.close()
+
+        asyncio.run(_run())
+
+    def test_single_node_nvme_restore_port_change_and_http_cleanup(self, tmp_path):
+        from rlinf.scheduler import HTTPServer
+        from rlinf.workers.rollout.session_server.disk_store import (
+            AsyncPayloadBlobCleaner,
+            DiskOffloadCoordinator,
+            PayloadBlobClientPool,
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+            load_offloaded_blobs,
+        )
+        from rlinf.workers.rollout.session_server.http_server import (
+            register_blob_routes,
+        )
+        from rlinf.workers.rollout.session_server.payload import payload_key_for
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+
+        offload_dir = str(tmp_path / "nvme_persist")
+        img_bytes = b"NVME_IMG" * 128
+        r3_tensor = torch.arange(32, dtype=torch.int32).reshape(4, 8)
+
+        async def _run():
+            # Server A on port A writes and commits a group on local NVMe (shared_storage=False).
+            url_a = [""]
+            store_a = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=False,
+                    max_memory_bytes=0,
+                    min_offload_bytes=0,
+                    max_disk_bytes=10 * 1024**2,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="nvme_run_a",
+                get_base_url=lambda: url_a[0],
+            )
+            http_a = HTTPServer(host="127.0.0.1", port=0)
+            register_blob_routes(http_a, store_a)
+            await http_a.start()
+            port_a = http_a.port
+            url_a[0] = f"http://127.0.0.1:{port_a}"
+
+            ch_a = self._make_async_payload_channel(f"nvme-a-{uuid.uuid4().hex[:8]}")
+            writer_a = PayloadWriter(
+                [ch_a],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store_a,
+            )
+            ready_a = DiskOffloadCoordinator(offload_dir, run_id="nvme_run_a")
+            ready_a.acquire("exp_nvme", "osworld", is_resume=False)
+            try:
+                part = self._make_part(
+                    42,
+                    new_images={"nvme_h": img_bytes},
+                    extra_blobs={"r3": r3_tensor},
+                )
+                n, task = await writer_a.emit_part(0, part, in_flight_inline_bytes=0)
+                if task is not None:
+                    await task
+                fin = self._make_finalize_part(42, rewards=[1.0])
+                sealed = await writer_a.seal_group(
+                    42,
+                    finalize_part=fin,
+                    task_name="osworld",
+                    group_size=1,
+                    num_gen_tokens=2,
+                    num_generate_calls=1,
+                )
+                assert sealed is not None and sealed.blob_shared is False
+                assert sealed.blob_locator is not None
+                assert f":{port_a}/payload-blobs/" in sealed.blob_locator
+                files = sealed.persisted_files
+                assert files is not None and files.blob_relative_path is not None
+                fin.blob_locator = sealed.blob_locator
+                fin.blob_shared = False
+                assert await writer_a.put(0, 42, fin, await_completion=True, weight=n)
+                ready_a.record_buffered(
+                    42,
+                    sample_idx=7,
+                    fetch_seq=0,
+                    issue_version=1,
+                    skeleton_relative_path=files.skeleton_relative_path,
+                    blob_relative_path=files.blob_relative_path,
+                )
+            finally:
+                await writer_a.aclose()
+                await http_a.close()
+                await store_a.aclose()
+                ready_a.close()
+
+            # Server B restarts on a new port B and re-registers the committed .rblob!
+            url_b = [""]
+            store_b = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=False,
+                    max_memory_bytes=0,
+                    min_offload_bytes=0,
+                    max_disk_bytes=10 * 1024**2,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="nvme_run_b",
+                get_base_url=lambda: url_b[0],
+            )
+            http_b = HTTPServer(host="127.0.0.1", port=0)
+            register_blob_routes(http_b, store_b)
+            await http_b.start()
+            port_b = http_b.port
+            url_b[0] = f"http://127.0.0.1:{port_b}"
+
+            ch_b = self._make_async_payload_channel(f"nvme-b-{uuid.uuid4().hex[:8]}")
+            writer_b = PayloadWriter(
+                [ch_b],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store_b,
+            )
+            ready_b = DiskOffloadCoordinator(offload_dir, run_id="nvme_run_b")
+            ready_b.acquire("exp_nvme", "osworld", is_resume=True)
+            pool = PayloadBlobClientPool()
+            cleaner = AsyncPayloadBlobCleaner()
+            try:
+                entries = ready_b.scan_recoverable_groups(
+                    resume_step=1,
+                    expected_task_name="osworld",
+                    expected_group_size=1,
+                    max_actor_accept_staleness=None,
+                    reject_equal_reward=False,
+                )
+                assert [e.group_id for e in entries] == [42]
+
+                server_b = SessionServerWorker.__new__(SessionServerWorker)
+                server_b._payload_writer = writer_b
+                server_b._disk_store = store_b
+                server_b._agentic_entry = SimpleNamespace(take_payload_shard=lambda: 0)
+
+                refs = await server_b.restore_persisted_groups(entries)
+                new_locator = refs[42].blob_locator
+                assert new_locator is not None
+                assert f":{port_b}/payload-blobs/" in new_locator
+                assert store_b.stats()["offloaded_disk_bytes"] == entries[0].blob_nbytes
+
+                # Actor reads with consume=False twice (idempotent across repeated crash!).
+                gp_b = ch_b.get(key=payload_key_for(42))
+                assert gp_b.offloaded_blobs is not None
+                assert gp_b.offloaded_blobs.shared is False
+                manifest = gp_b.offloaded_blobs
+                first_load = await asyncio.to_thread(
+                    pool.read_manifest, manifest, consume=False
+                )
+                assert first_load["img:nvme_h"] == img_bytes
+                assert torch.equal(first_load["extra:r3"], r3_tensor)
+                second_load = await asyncio.to_thread(
+                    load_offloaded_blobs, gp_b, client_pool=pool, consume=False
+                )
+                assert second_load.image_blobs == {"nvme_h": img_bytes}
+                assert torch.equal(second_load.extra_blobs["r3"], r3_tensor)
+                assert os.path.isfile(entries[0].blob_path)
+
+                # Commit-gated cleanup deletes via HTTP DELETE + unlinks .rskel and frees quota.
+                await cleaner.release_locator(new_locator)
+                ready_b.unlink_group_files(
+                    entries[0].skeleton_relative_path,
+                    entries[0].blob_relative_path,
+                    skip_blob=True,
+                )
+                assert not os.path.exists(entries[0].blob_path)
+                assert not os.path.exists(entries[0].skeleton_path)
+                assert store_b.stats()["offloaded_disk_bytes"] == 0
+            finally:
+                await cleaner.aclose()
+                await asyncio.to_thread(pool.close)
+                await writer_b.aclose()
+                await http_b.close()
+                await store_b.aclose()
+                ready_b.close()
+
+        asyncio.run(_run())
+
+    def test_agentic_entry_emits_persisted_payload_ref_and_runner_handshake(
+        self, tmp_path
+    ):
+        """AgenticEntry publishes .rskel with PayloadRef relative paths and AsyncAgentRunner wires restore + cleanup."""
+        from rlinf.data.schema.reasoning_results import GroupMetadata, PayloadRef
+        from rlinf.utils.runner_utils import CheckpointManager
+        from rlinf.workers.rollout.session_server.disk_store import (
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+            RestorableGroupEntry,
+            SkeletonCodec,
+        )
+
+        offload_dir = str(tmp_path / "entry_persist")
+
+        async def _run():
+            ch = self._make_async_payload_channel(f"entry-p-{uuid.uuid4().hex[:8]}")
+            out_ch = self._make_async_simple_channel(
+                f"entry-out-{uuid.uuid4().hex[:8]}"
+            )
+            store = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    max_memory_bytes=10 * 1024**2,
+                    min_offload_bytes=128,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="entry_run",
+            )
+            entry = AgenticEntry(
+                self._make_agentic_entry_cfg(),
+                rank=0,
+                select_backend_client=lambda _idx=None: self._StubBackend(),
+                get_min_loaded_version=lambda: 1,
+                record_forward=lambda _elapsed, _count=1: None,
+                fail_serving=lambda _ctx, exc: (_ for _ in ()).throw(exc),
+                metrics={
+                    "session_server/prefix_continuous": 0,
+                    "session_server/prefix_rewritten": 0,
+                    "session_server/prefix_underreported": 0,
+                    "session_server/payload_write_failed": 0,
+                },
+                generate_timeout_s=10.0,
+                payload_put_timeout_s=10.0,
+                sampling_params={"max_new_tokens": 4},
+            )
+            writer = PayloadWriter(
+                [ch],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=lambda exc: (_ for _ in ()).throw(exc),
+                disk_store=store,
+            )
+            entry.bind_runtime(agent_output_channel=out_ch, payload_writer=writer)
+            try:
+                sid = (
+                    await entry.create_session(
+                        {
+                            "group_id": 88,
+                            "traj_index": 0,
+                            "group_size": 1,
+                            "task_name": "math",
+                        }
+                    )
+                ).content["session_id"]
+                assert (
+                    await entry.generate(
+                        sid,
+                        {
+                            "input_ids": [1, 2],
+                            "sampling_params": {"max_new_tokens": 4},
+                        },
+                    )
+                ).status_code == 200
+                assert (
+                    await entry.close_session(sid, {"kept_lens": {"0": 2}})
+                ).status_code == 200
+                assert (await entry.reward(sid, {"reward": 1.0})).status_code == 200
+
+                meta = out_ch.get()
+                assert isinstance(meta, GroupMetadata)
+                assert meta.group_id == 88
+                assert meta.payload_ref is not None
+                assert meta.payload_ref.blob_locator is None
+                assert meta.payload_ref.skeleton_relative_path is not None
+                assert meta.payload_ref.blob_relative_path is None
+                skel_abs = os.path.join(
+                    offload_dir, "committed", meta.payload_ref.skeleton_relative_path
+                )
+                assert os.path.isfile(skel_abs)
+                header, parts = SkeletonCodec.read_parts(skel_abs)
+                assert header.group_id == 88
+                assert header.task_name == "math"
+                assert header.rewards == [1.0]
+                assert len(parts) == 2 and parts[-1].last is True
+            finally:
+                await writer.aclose()
+                await store.aclose()
+
+        asyncio.run(_run())
+
+        # Verify AsyncAgentRunner._restore_persisted_groups and commit-gated cleanup wiring.
+        pytest.importorskip("pandas", exc_type=ImportError)
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner._persist_completed_groups = True
+        runner._auto_resume_requested = False
+        runner._resumed_from_checkpoint = True
+        runner._run_id = "runner_test"
+        runner._pending_cleanup_handles = []
+        runner.global_steps = 3
+        runner.cfg = OmegaConf.create({"runner": {"experiment_name": "exp_r"}})
+        runner._session_payload_channels = [["ch0"], ["ch1"]]
+
+        dummy_entry = RestorableGroupEntry(
+            group_id=5,
+            task_name="math",
+            group_size=1,
+            sample_idx=0,
+            fetch_seq=0,
+            issue_version=2,
+            earliest_version=2,
+            completion_version=3,
+            rewards=[1.0],
+            num_gen_tokens=2,
+            num_generate_calls=1,
+            skeleton_path=str(tmp_path / "g_5.rskel"),
+            blob_path=None,
+            blob_nbytes=0,
+            skeleton_relative_path="server_0/g_5.rskel",
+            blob_relative_path=None,
+            priority_rank=(0, 0, 5),
+        )
+        restored_ref = PayloadRef(
+            locator="channel://SessionPayload-1",
+            key=5,
+            skeleton_relative_path="server_0/g_5.rskel",
+        )
+        cleanup_calls: list[int] = []
+        applied_refs: list[dict[int, PayloadRef]] = []
+
+        runner.rollout_buffer = SimpleNamespace(
+            initialize_persisted_store=lambda **kw: SimpleNamespace(
+                wait=lambda: [[[], [dummy_entry]]]
+            ),
+            apply_restored_groups=lambda refs: (
+                applied_refs.append(refs) or SimpleNamespace(wait=lambda: [len(refs)])
+            ),
+            on_checkpoint_committed=lambda step: (
+                cleanup_calls.append(step)
+                or SimpleNamespace(done=lambda: True, wait=lambda: [1])
+            ),
+        )
+        rank_calls: list[tuple[int, list[RestorableGroupEntry]]] = []
+        runner._session_server = SimpleNamespace(
+            execute_on=lambda rank: SimpleNamespace(
+                restore_persisted_groups=lambda entries: (
+                    rank_calls.append((rank, entries))
+                    or SimpleNamespace(wait=lambda: [{5: restored_ref}])
+                )
+            )
+        )
+        assert runner._restore_persisted_groups() == 1
+        assert rank_calls == [(1, [dummy_entry])]
+        assert applied_refs == [{5: restored_ref}]
+
+        # Verify CheckpointManager sync commit invokes _on_checkpoint_committed.
+        ckpt_mgr = CheckpointManager(on_commit=runner._on_checkpoint_committed)
+        ckpt_dir = str(tmp_path / "ckpts" / "global_step_4")
+        fake_actor = SimpleNamespace(
+            save_checkpoint=lambda *a, **kw: SimpleNamespace(wait=lambda: [False])
+        )
+        with ckpt_mgr.begin_save(ckpt_dir, 4, is_temporary=True) as txn:
+            txn.save_worker(fake_actor, "actor")
+        runner._drain_cleanup_handles()
+        assert cleanup_calls == [4]
+
+    def test_persist_shadow_failure_voids_group_without_self_deadlock(self, tmp_path):
+        """A background persist write failure voids the group and emits DiscardedGroup cleanly."""
+        from rlinf.data.schema.reasoning_results import DiscardedGroup
+        from rlinf.workers.rollout.session_server.disk_store import (
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+        )
+
+        offload_dir = str(tmp_path / "shadow_fail")
+
+        async def _run():
+            ch = self._make_async_payload_channel(f"sfail-p-{uuid.uuid4().hex[:8]}")
+            out_ch = self._make_async_simple_channel(
+                f"sfail-out-{uuid.uuid4().hex[:8]}"
+            )
+            store = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    max_memory_bytes=10 * 1024**2,
+                    min_offload_bytes=128,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="sfail_run",
+            )
+            entry = AgenticEntry(
+                self._make_agentic_entry_cfg(),
+                rank=0,
+                select_backend_client=lambda _idx=None: self._StubBackend(),
+                get_min_loaded_version=lambda: 1,
+                record_forward=lambda _elapsed, _count=1: None,
+                fail_serving=lambda _ctx, exc: (_ for _ in ()).throw(exc),
+                metrics={
+                    "session_server/prefix_continuous": 0,
+                    "session_server/prefix_rewritten": 0,
+                    "session_server/prefix_underreported": 0,
+                    "session_server/payload_write_failed": 0,
+                },
+                generate_timeout_s=10.0,
+                payload_put_timeout_s=10.0,
+                sampling_params={"max_new_tokens": 4},
+            )
+            writer = PayloadWriter(
+                [ch],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=lambda exc: (_ for _ in ()).throw(exc),
+                disk_store=store,
+            )
+            entry.bind_runtime(agent_output_channel=out_ch, payload_writer=writer)
+
+            def _failing_append(*args, **kwargs):
+                del args, kwargs
+                raise OSError("simulated disk full")
+
+            store.append_persisted_part_sync = _failing_append
+            try:
+                sid = (
+                    await entry.create_session(
+                        {
+                            "group_id": 77,
+                            "traj_index": 0,
+                            "group_size": 1,
+                            "task_name": "math",
+                        }
+                    )
+                ).content["session_id"]
+                assert (
+                    await entry.generate(
+                        sid,
+                        {
+                            "input_ids": [1, 2],
+                            "sampling_params": {"max_new_tokens": 4},
+                        },
+                    )
+                ).status_code == 200
+                # Drain background persist task; must void group cleanly without RecursionError.
+                await writer._drain_group_persist_tasks(77)
+                discard = out_ch.get()
+                assert isinstance(discard, DiscardedGroup)
+                assert discard.group_id == 77
+                assert entry._metrics["session_server/payload_write_failed"] == 1
+            finally:
+                await writer.aclose()
+                await store.aclose()
+
+        asyncio.run(_run())
+
+    def test_empty_output_topk_zero_tensor_and_corrupt_body_recovery(self, tmp_path):
+        """0-output topk turns and 0-element tensors survive restore; corrupt part bodies are pruned."""
+        from rlinf.workers.rollout.session_server.assembly import assemble_group_payload
+        from rlinf.workers.rollout.session_server.disk_store import (
+            DiskOffloadCoordinator,
+            PayloadDiskOffloadConfig,
+            PayloadDiskStore,
+            load_offloaded_blobs,
+        )
+        from rlinf.workers.rollout.session_server.payload import payload_key_for
+        from rlinf.workers.rollout.session_server.server_worker import (
+            SessionServerWorker,
+        )
+
+        offload_dir = str(tmp_path / "edge_restore")
+
+        async def _run():
+            ch1 = self._make_async_payload_channel(f"edge1-{uuid.uuid4().hex[:8]}")
+            store1 = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    max_memory_bytes=10 * 1024**2,
+                    min_offload_bytes=64,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="edge_run1",
+            )
+            writer1 = PayloadWriter(
+                [ch1],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store1,
+            )
+            ready1 = DiskOffloadCoordinator(offload_dir, run_id="edge_run1")
+            ready1.acquire("exp_edge", "math", is_resume=False)
+            verdicts = {
+                0: {
+                    "kept_lens": {0: 0},
+                    "continues_prev": [False],
+                    "is_end": {0: True},
+                    "not_training": {},
+                    "extra_fields_train": {},
+                    "fold_trajectory": False,
+                }
+            }
+            try:
+                empty_tensor = torch.empty((0, 4), dtype=torch.int32)
+                part_empty = PayloadPart(
+                    group_id=50,
+                    traj_index=0,
+                    turn_index=0,
+                    input_ids=[1, 2, 3],
+                    output_ids=[],
+                    logprobs=[],
+                    version_start=1,
+                    weight_version=1,
+                    finish_reason={"type": "stop"},
+                    topk_ids=[],
+                    topk_logprobs=[],
+                    extra_blobs={"empty_r3": empty_tensor},
+                )
+                n50, t50 = await writer1.emit_part(0, part_empty)
+                if t50 is not None:
+                    await t50
+                with pytest.raises(ValueError, match="requires finalize_part"):
+                    await writer1.seal_group(50)
+                fin50 = self._make_finalize_part(50, rewards=[1.0], verdicts=verdicts)
+                sealed50 = await writer1.seal_group(
+                    50,
+                    finalize_part=fin50,
+                    task_name="math",
+                    group_size=1,
+                    num_gen_tokens=0,
+                    num_generate_calls=1,
+                )
+                assert sealed50 is not None and sealed50.blob_locator is None
+                files50 = sealed50.persisted_files
+                assert files50 is not None and files50.blob_relative_path is not None
+                assert await writer1.put(
+                    0, 50, fin50, await_completion=True, weight=n50
+                )
+                ready1.record_buffered(
+                    50,
+                    sample_idx=0,
+                    fetch_seq=0,
+                    issue_version=1,
+                    skeleton_relative_path=files50.skeleton_relative_path,
+                    blob_relative_path=files50.blob_relative_path,
+                )
+
+                # Group 51: valid header/footer, then corrupt its first part frame body.
+                part51 = self._make_part(51)
+                n51, t51 = await writer1.emit_part(0, part51)
+                if t51 is not None:
+                    await t51
+                fin51 = self._make_finalize_part(51, rewards=[0.0], verdicts=verdicts)
+                sealed51 = await writer1.seal_group(
+                    51,
+                    finalize_part=fin51,
+                    task_name="math",
+                    group_size=1,
+                    num_gen_tokens=1,
+                    num_generate_calls=1,
+                )
+                assert sealed51 is not None and sealed51.persisted_files is not None
+                files51 = sealed51.persisted_files
+                await writer1.put(0, 51, fin51, await_completion=True, weight=n51)
+                skel51_path = os.path.join(
+                    ready1.committed_dir, files51.skeleton_relative_path
+                )
+                raw51 = bytearray(open(skel51_path, "rb").read())
+                raw51[8:16] = (
+                    b"\xff" * 8
+                )  # Corrupt part frame magic while header/footer stay valid.
+                open(skel51_path, "wb").write(raw51)
+                ready1.record_buffered(
+                    51,
+                    sample_idx=1,
+                    fetch_seq=1,
+                    issue_version=1,
+                    skeleton_relative_path=files51.skeleton_relative_path,
+                    blob_relative_path=files51.blob_relative_path,
+                )
+
+                # Group 52: active unsealed inflight files are cleaned up on close()
+                # without touching committed/ groups.
+                part52 = self._make_part(52, new_images={"orphan": b"O" * 256})
+                _, t52 = await writer1.emit_part(0, part52)
+                if t52 is not None:
+                    await t52
+                await writer1._drain_group_persist_tasks(52)
+            finally:
+                await writer1.aclose()
+                await store1.aclose()
+                ready1.close()
+
+            # Verify Group 52's inflight files were cleaned up on close() and never leaked to committed/.
+            assert not os.path.exists(
+                os.path.join(offload_dir, "inflight", "edge_run1")
+            )
+            committed_names = os.listdir(
+                os.path.join(offload_dir, "committed", "server_0")
+            )
+            assert not any(name.startswith("g_52_") for name in committed_names)
+
+            # Resume: Group 50 restores cleanly; Group 51 is skipped cleanly (no crash-loop).
+            ready2 = DiskOffloadCoordinator(offload_dir, run_id="edge_run2")
+            ready2.acquire("exp_edge", "math", is_resume=True)
+            entries = ready2.scan_recoverable_groups(
+                resume_step=1,
+                expected_task_name="math",
+                expected_group_size=1,
+                max_actor_accept_staleness=None,
+                reject_equal_reward=False,
+            )
+            assert [e.group_id for e in entries] == [50, 51]
+
+            ch2 = self._make_async_payload_channel(f"edge2-{uuid.uuid4().hex[:8]}")
+            store2 = PayloadDiskStore(
+                PayloadDiskOffloadConfig(
+                    offload_dir=offload_dir,
+                    shared_storage=True,
+                    io_threads=2,
+                    persist_completed_groups=True,
+                ),
+                server_index=0,
+                run_id="edge_run2",
+            )
+            writer2 = PayloadWriter(
+                [ch2],
+                max_pending_bytes=64 * 1024**2,
+                put_timeout_s=10.0,
+                on_write_failure=lambda k: asyncio.sleep(0),
+                on_peer_failure=lambda exc: None,
+                disk_store=store2,
+            )
+            warnings_logged: list[str] = []
+            server = SessionServerWorker.__new__(SessionServerWorker)
+            server._payload_writer = writer2
+            server._disk_store = store2
+            server._agentic_entry = SimpleNamespace(take_payload_shard=lambda: 0)
+            server.log_warning = warnings_logged.append
+            try:
+                refs = await server.restore_persisted_groups(entries)
+                assert list(refs.keys()) == [50]
+                assert any(
+                    "Skipping corrupt persisted group 51" in msg
+                    for msg in warnings_logged
+                )
+
+                gp50 = ch2.get(key=payload_key_for(50))
+                loaded50 = load_offloaded_blobs(gp50, consume=False)
+                assert loaded50.extra_blobs is not None
+                assert loaded50.extra_blobs["empty_r3"].shape == (0, 4)
+                assert loaded50.extra_blobs["empty_r3"].dtype == torch.int32
+                assembled = assemble_group_payload(
+                    loaded50,
+                    return_logprobs=True,
+                    expect_topk=True,
+                    merge_continuous_turns=False,
+                )
+                assert assembled.rollout_topk_ids == [[]]
+                assert assembled.rollout_topk_logprobs == [[]]
+            finally:
+                await writer2.aclose()
+                await store2.aclose()
+                ready2.close()
+
+        asyncio.run(_run())

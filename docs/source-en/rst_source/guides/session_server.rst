@@ -180,6 +180,34 @@ Choose the storage mode that matches your cluster filesystem:
 
 Set ``disk_offload.compression`` to ``"lz4"`` or ``"zstd"`` to reduce disk usage, and set ``disk_offload.max_disk_bytes`` to cap active offload space per server with backpressure. See the configuration reference below and :ref:`session-server-metrics` to monitor disk usage.
 
+.. _session-server-persist-groups:
+
+Persist Completed Groups for Fast Resume
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+After an interruption in an asynchronous agentic run, reloading only the model checkpoint leaves actors waiting for fresh rollouts. Pair per-step checkpoints with ``session_server.disk_offload.persist_completed_groups`` so the session server backs up completed groups in the background and restores them on restart:
+
+.. code-block:: yaml
+
+   runner:
+     enable_per_step_save: true
+     resume_dir: auto
+   session_server:
+     enable: true
+     disk_offload:
+       dir: /mnt/shared/rlinf_offload
+       persist_completed_groups: true
+
+Below ``max_memory_bytes``, live training still reads payloads from memory while the session server saves completed groups to disk in the background; above the watermark, persistence reuses the existing offload files.
+
+When you restart with ``runner.resume_dir: auto`` or an explicit checkpoint path, RLinf validates each persisted group against the resumed weight version, staleness limit, and task settings, drops invalid or future-version groups, and replays the interrupted batch first without re-sending recovered prompts. On single-node runs with ``shared_storage: false``, the restarted session server continues serving local-disk blobs.
+
+RLinf keeps persisted files on disk until each training step's checkpoint commits, then deletes them. Check ``rollout/buffer/persisted_groups_restored`` and ``rollout/buffer/persisted_groups_cleaned`` to confirm recovery and cleanup, and see :doc:`resume` for checkpoint settings.
+
+.. warning::
+
+   Assign a dedicated ``session_server.disk_offload.dir`` to each experiment. Concurrent jobs targeting the same directory fail fast, and a fresh run rejects leftover persisted files. Multi-node runs (``cluster.num_nodes > 1``) require ``shared_storage: true``.
+
 Choose a Routing Policy
 -----------------------
 
@@ -329,7 +357,7 @@ Configuration and Limits
         - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
       * - ``disk_offload.dir``
         - ``null``
-        - Directory for per-group temporary offload files (agentic HTTP session servers only; ``null`` disables disk offload).
+        - Directory for per-group offload files (agentic HTTP session servers only; ``null`` disables disk offload).
       * - ``disk_offload.shared_storage``
         - ``True``
         - Read and delete offloaded files directly on a shared filesystem mounted across rollout, actor, and buffer worker nodes (``True``), or fetch and delete local-disk files over the session server HTTP port (``False``).
@@ -348,6 +376,9 @@ Configuration and Limits
       * - ``disk_offload.compression``
         - ``"none"``
         - Blob compression codec: ``"none"``, ``"lz4"``, or ``"zstd"`` (incompressible blobs fall back to raw storage).
+      * - ``disk_offload.persist_completed_groups``
+        - ``False``
+        - Persist completed rollout groups asynchronously for fast resume. Requires ``disk_offload.dir``, ``runner.enable_per_step_save: true`` (or ``runner.save_interval: 1``), and ``shared_storage: true`` when ``cluster.num_nodes > 1``.
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -409,7 +440,7 @@ Configuration and Limits
       * - Fault tolerance
         - If a session server exits, the run terminates without automatic restart.
       * - Payload disk offload
-        - ``session_server.disk_offload.dir`` supports agentic HTTP session servers only; offloaded files are temporary and removed on shutdown.
+        - ``session_server.disk_offload.dir`` supports agentic HTTP session servers only. Shutdown removes offloaded files unless you enable ``persist_completed_groups: true``, which keeps completed groups on disk until their step checkpoint commits.
 
 Related Extensions
 ------------------

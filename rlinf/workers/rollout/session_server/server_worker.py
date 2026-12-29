@@ -35,18 +35,24 @@ from typing import Any, Optional, Sequence
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import resolve_session_task_type
+from rlinf.data.schema.reasoning_results import PayloadRef
 from rlinf.scheduler import Channel, Cluster, Worker
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
+from rlinf.workers.rollout.session_server.disk_store import (
+    BlobRef,
+    PayloadDiskOffloadConfig,
+    PayloadDiskStore,
+    RestorableGroupEntry,
+    SkeletonCodec,
+)
 from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
-)
-from rlinf.workers.rollout.session_server.payload_disk_store import (
-    PayloadDiskOffloadConfig,
-    PayloadDiskStore,
+    payload_key_for,
+    payload_locator_for,
 )
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
@@ -185,6 +191,7 @@ class SessionServerWorker(Worker):
             max_disk_bytes=normalized["max_disk_bytes"],
             io_threads=normalized["io_threads"],
             compression=normalized["compression"],
+            persist_completed_groups=normalized["persist_completed_groups"],
         )
 
     async def set_backend_endpoints(
@@ -507,6 +514,7 @@ class SessionServerWorker(Worker):
             Sequence[Channel] | Sequence[Sequence[Channel]]
         ] = None,
         *,
+        run_id: Optional[str] = None,
         req_channel: Optional[Channel] = None,
         resp_channel: Optional[Channel] = None,
         actor_channel: Optional[Channel] = None,
@@ -523,6 +531,7 @@ class SessionServerWorker(Worker):
                 router_url=router_url,
                 agent_output_channel=agent_output_channel,
                 payload_channels=payload_channels,
+                run_id=run_id,
             )
         elif self.task_type == "embodied":
             await self._start_embodied_serving(
@@ -543,6 +552,7 @@ class SessionServerWorker(Worker):
         payload_channels: Optional[
             Sequence[Channel] | Sequence[Sequence[Channel]]
         ] = None,
+        run_id: Optional[str] = None,
     ) -> None:
         if self._agentic_entry is None:
             raise RuntimeError(
@@ -573,6 +583,7 @@ class SessionServerWorker(Worker):
             disk_store = PayloadDiskStore(
                 self._disk_offload_config,
                 server_index=self._server_index,
+                run_id=run_id,
                 get_base_url=self._get_media_base_url,
             )
             self._disk_store = disk_store
@@ -785,6 +796,88 @@ class SessionServerWorker(Worker):
             routing_key=routing_key,
             caller_rank=caller_rank,
         )
+
+    async def restore_persisted_groups(
+        self, entries: list[RestorableGroupEntry]
+    ) -> dict[int, PayloadRef]:
+        """Load lightweight ``.rskel`` parts into local payload channels for resume.
+
+        Heavy ``.rblob`` payloads stay on disk without being read into memory;
+        each claimed ``.rblob`` is registered in :class:`PayloadDiskStore` (with
+        a fresh HTTP token when ``shared_storage=False``) and counted against
+        ``max_disk_bytes``.
+        """
+        if not entries:
+            return {}
+        if self._payload_writer is None or self._agentic_entry is None:
+            raise RuntimeError(
+                "SessionServerWorker must be serving before restore_persisted_groups()."
+            )
+        if self._disk_store is None:
+            raise RuntimeError(
+                "restore_persisted_groups() requires session_server.disk_offload.dir."
+            )
+
+        restored_refs: dict[int, PayloadRef] = {}
+        for entry in entries:
+            try:
+                _, parts = await asyncio.to_thread(
+                    SkeletonCodec.read_parts, entry.skeleton_path
+                )
+                all_refs: dict[str, BlobRef] = {}
+                for part in parts:
+                    if part.offloaded_blobs:
+                        all_refs.update(part.offloaded_blobs)
+                if all_refs and entry.blob_path is None:
+                    raise ValueError(
+                        f"Group {entry.group_id} skeleton references {len(all_refs)} "
+                        "offloaded blob(s) without a companion .rblob file."
+                    )
+            except (OSError, ValueError) as exc:
+                self.log_warning(
+                    f"Skipping corrupt persisted group {entry.group_id} "
+                    f"({entry.skeleton_path!r}): {exc!r}"
+                )
+                continue
+            blob_locator: Optional[str] = None
+            blob_shared = False
+            if entry.blob_path is not None and all_refs:
+                (
+                    blob_locator,
+                    blob_shared,
+                ) = await self._disk_store.register_restored_blob(
+                    entry.group_id,
+                    entry.blob_path,
+                    all_refs,
+                    entry.blob_nbytes,
+                )
+                parts[-1].blob_locator = blob_locator
+                parts[-1].blob_shared = blob_shared
+
+            shard = self._agentic_entry.take_payload_shard()
+            skeleton_bytes = sum(estimate_payload_bytes(part) for part in parts)
+            for part in parts:
+                settled = await self._payload_writer.put(
+                    shard,
+                    entry.group_id,
+                    part,
+                    await_completion=True,
+                    weight=skeleton_bytes if part.last else 0,
+                )
+                if not settled:
+                    raise RuntimeError(
+                        f"Failed to restore persisted group {entry.group_id} into "
+                        f"payload channel shard {shard}."
+                    )
+            payload_channel = self._payload_writer.channel_for(shard)
+            restored_refs[entry.group_id] = PayloadRef(
+                locator=payload_locator_for(payload_channel),
+                key=payload_key_for(entry.group_id),
+                blob_locator=blob_locator,
+                skeleton_relative_path=entry.skeleton_relative_path,
+                blob_relative_path=entry.blob_relative_path,
+            )
+        return restored_refs
 
     async def flush(self) -> None:
         """Wait for pending payload writes to settle and surface any fatal error."""

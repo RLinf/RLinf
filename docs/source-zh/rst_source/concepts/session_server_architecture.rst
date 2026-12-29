@@ -43,7 +43,9 @@ session server 数据面与调度方式、placement 相互独立，同步或共�
 
 同一组的所有轨迹固定路由到同一个 session server 和同一个 SGLang Server 实例，让同组样本与多轮交互共享前缀 KV Cache。每轮先返回结果再后台写入，可以把序列化开销隐藏在工具调用或环境步进期间；未通过过滤的组直接按 key 在 rollout 节点原地释放，不占用训练节点带宽。
 
-如果高清图像、top-K logprob 表或大体积逐 token 张量超出 rollout 节点内存，排队内存超过水位线后，session server 会将大块数据写入按组隔离的临时文件，只在 Payload Channel 中保留轻量引用。使用共享文件系统时，Actor 直接读盘并在消费后删除；使用节点本地盘时，Actor 从 rollout 侧 session server 拉取数据并在读取后立即删除。具体存储模式与阈值配置见 :ref:`将大 payload 落盘 <session-server-disk-offload>`。
+如果高清图像、top-K logprob 表或大体积逐 token 张量超出 rollout 节点内存，排队内存超过水位线后，session server 会将大块数据写入按组隔离的临时文件，只在 Payload Channel 中保留轻量引用。使用共享文件系统时，Actor 直接读盘并在消费后删除；使用节点本地盘时，Actor 从 rollout 侧 session server 拉取数据并在读取后立即删除。
+
+为了重启后不必等待 rollout 重新生成数据，可以配合每步 checkpoint 持久化已完成的组。正常训练时，热数据仍留在内存中，session server 在后台将已完成的组写入磁盘；重启后，session server 只把轻量元数据载回 Payload Channel，Actor 在训练时按需读取大块数据，对应步数的 checkpoint 提交后再删除持久化文件。具体配置见 :ref:`将大 payload 落盘 <session-server-disk-offload>` 与 :doc:`断点续训 <../guides/resume>`。
 
 接入新训练任务
 --------------

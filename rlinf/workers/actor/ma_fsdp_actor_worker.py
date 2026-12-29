@@ -70,7 +70,7 @@ from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
 )
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
-from rlinf.workers.rollout.session_server.payload_disk_store import (
+from rlinf.workers.rollout.session_server.disk_store import (
     PayloadBlobClientPool,
 )
 

@@ -240,3 +240,8 @@ RLinf 将每步状态保存在 ``checkpoints/global_step_<N>`` 目录下，其�
 
 * **推理与智能体**：将 ``runner.logger.log_path`` 指向原实验目录（默认为 ``${runner.output_dir}/${runner.experiment_name}``）。RLinf 会从其 ``checkpoints/`` 目录下选择最新的完整步数。
 * **SuperMimic**：从 ``checkpoints/`` 下选择包含 ``runner_state.json`` 的最大步数目录。
+
+用持久化组快速续训
+------------------
+
+使用 session server 的异步 Agentic 训练可以同时开启每步 checkpoint（``runner.enable_per_step_save: true`` 或 ``runner.save_interval: 1``）与 ``session_server.disk_offload.persist_completed_groups: true``。重启后，RLinf 直接续训已恢复的 rollout 组，不重复投放对应 prompt，并在对应步数的 checkpoint（含异步保存）提交后自动删除持久化文件。完整 YAML 配置、存储模式与目录隔离要求见 :ref:`session-server-persist-groups`。

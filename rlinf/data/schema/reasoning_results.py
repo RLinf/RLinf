@@ -862,6 +862,11 @@ class PayloadRef:
     # Optional locator ("file://..." or "http://...") for disk-offloaded group
     # blobs so RolloutBufferWorker can release disk storage directly on drops.
     blob_locator: Optional[str] = None
+    # Relative paths under ``<disk_offload.dir>/committed/`` when
+    # ``persist_completed_groups`` is enabled, used by RolloutBufferWorker for
+    # durable tracking and commit-gated cleanup.
+    skeleton_relative_path: Optional[str] = None
+    blob_relative_path: Optional[str] = None
 
 
 @dataclass(kw_only=True)

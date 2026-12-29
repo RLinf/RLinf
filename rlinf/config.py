@@ -3665,7 +3665,19 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 "Synchronous SearchR1 PPO uses a fixed old policy without importance_sampling_fix."
             )
 
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    cluster = Cluster()
+    if (
+        cluster is not None
+        and cfg.session_server.disk_offload.persist_completed_groups
+        and not cfg.session_server.disk_offload.shared_storage
+        and cluster.num_nodes > 1
+    ):
+        raise ValueError(
+            "session_server.disk_offload.persist_completed_groups=True requires "
+            "session_server.disk_offload.shared_storage=True on multi-node clusters "
+            f"(found cluster.num_nodes={cluster.num_nodes})."
+        )
+    component_placement = ModelParallelComponentPlacement(cfg, cluster)
     if cfg.critic.get("use_critic_model", False) and (
         not component_placement.is_collocated
         or component_placement.get_hardware_ranks("critic")
@@ -3712,7 +3724,19 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
             "support algorithm.importance_sampling_fix=True."
         )
 
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    cluster = Cluster()
+    if (
+        cluster is not None
+        and cfg.session_server.disk_offload.persist_completed_groups
+        and not cfg.session_server.disk_offload.shared_storage
+        and cluster.num_nodes > 1
+    ):
+        raise ValueError(
+            "session_server.disk_offload.persist_completed_groups=True requires "
+            "session_server.disk_offload.shared_storage=True on multi-node clusters "
+            f"(found cluster.num_nodes={cluster.num_nodes})."
+        )
+    component_placement = ModelParallelComponentPlacement(cfg, cluster)
     if not component_placement.is_disaggregated:
         raise ValueError(
             "Async agent training requires the actor and the rollout "
@@ -4253,7 +4277,19 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             f"must both be >= 1, found {cfg.session_server.num_servers} and "
             f"{cfg.session_server.payload_shards}."
         )
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    cluster = Cluster()
+    if (
+        cluster is not None
+        and cfg.session_server.disk_offload.persist_completed_groups
+        and not cfg.session_server.disk_offload.shared_storage
+        and cluster.num_nodes > 1
+    ):
+        raise ValueError(
+            "session_server.disk_offload.persist_completed_groups=True requires "
+            "session_server.disk_offload.shared_storage=True on multi-node clusters "
+            f"(found cluster.num_nodes={cluster.num_nodes})."
+        )
+    component_placement = ModelParallelComponentPlacement(cfg, cluster)
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -4273,36 +4309,30 @@ def normalize_disk_offload_cfg(
     and boolean coercion, and range validation shared by
     :func:`validate_session_server_cfg` and :class:`SessionServerWorker`.
     """
-    allowed_keys = (
-        "compression",
-        "dir",
-        "io_threads",
-        "max_disk_bytes",
-        "max_memory_bytes",
-        "min_offload_bytes",
-        "shared_storage",
-    )
+    defaults: dict[str, Any] = {
+        "dir": None,
+        "shared_storage": True,
+        "max_memory_bytes": 4 * 1024**3,
+        "min_offload_bytes": 64 * 1024,
+        "max_disk_bytes": 0,
+        "io_threads": 4,
+        "compression": "none",
+        "persist_completed_groups": False,
+    }
     if raw_disk_offload is None:
-        normalized: dict[str, Any] = {
-            "dir": None,
-            "shared_storage": True,
-            "max_memory_bytes": 4 * 1024**3,
-            "min_offload_bytes": 64 * 1024,
-            "max_disk_bytes": 0,
-            "io_threads": 4,
-            "compression": "none",
-        }
+        normalized: dict[str, Any] = dict(defaults)
     elif not isinstance(raw_disk_offload, (dict, DictConfig)):
         raise ValueError(
             "session_server.disk_offload must be a mapping of disk offload "
             f"settings, found {raw_disk_offload!r}."
         )
     else:
-        unknown_keys = sorted(set(raw_disk_offload.keys()) - set(allowed_keys))
+        allowed_keys = sorted(defaults.keys())
+        unknown_keys = sorted(set(raw_disk_offload.keys()) - set(defaults.keys()))
         if unknown_keys:
             raise ValueError(
                 f"Unexpected keys in session_server.disk_offload: {unknown_keys}; "
-                f"expected only {list(allowed_keys)}."
+                f"expected only {allowed_keys}."
             )
         raw_offload_dir = raw_disk_offload.get("dir", None)
         if raw_offload_dir is not None and not isinstance(raw_offload_dir, str):
@@ -4320,6 +4350,16 @@ def normalize_disk_offload_cfg(
             )
         else:
             resolved_shared = raw_shared
+        raw_persist = raw_disk_offload.get("persist_completed_groups", False)
+        if raw_persist is None:
+            resolved_persist = False
+        elif type(raw_persist) is not bool:
+            raise ValueError(
+                "session_server.disk_offload.persist_completed_groups must be a bool, "
+                f"found {raw_persist!r}."
+            )
+        else:
+            resolved_persist = raw_persist
         raw_compression = raw_disk_offload.get("compression", "none")
         normalized = {
             "dir": raw_offload_dir.strip() or None if raw_offload_dir else None,
@@ -4351,6 +4391,7 @@ def normalize_disk_offload_cfg(
             "compression": (
                 "none" if raw_compression is None else str(raw_compression).lower()
             ),
+            "persist_completed_groups": resolved_persist,
         }
 
     if validate_ranges:
@@ -4543,6 +4584,11 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             validate_ranges=False,
         )
     if not cfg.session_server.enable:
+        if cfg.session_server.disk_offload.persist_completed_groups:
+            raise ValueError(
+                "session_server.disk_offload.persist_completed_groups=True requires "
+                "session_server.enable=True."
+            )
         return cfg
 
     if cfg.session_server.transport not in ("channel", "http"):
@@ -4633,6 +4679,35 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "session_server.disk_offload.dir is currently supported only for agentic "
             f"session servers, found task_type={default_task_type!r}."
         )
+    if cfg.session_server.disk_offload.persist_completed_groups:
+        if cfg.session_server.disk_offload.dir is None:
+            raise ValueError(
+                "session_server.disk_offload.persist_completed_groups=True requires "
+                "a non-empty session_server.disk_offload.dir."
+            )
+        enable_per_step_save = bool(
+            OmegaConf.select(cfg, "runner.enable_per_step_save", default=False)
+        )
+        save_interval = OmegaConf.select(cfg, "runner.save_interval", default=None)
+        is_save_every_step = type(save_interval) is int and save_interval == 1
+        if not enable_per_step_save and not is_save_every_step:
+            raise ValueError(
+                "session_server.disk_offload.persist_completed_groups=True requires "
+                "runner.enable_per_step_save=True or runner.save_interval=1, found "
+                f"enable_per_step_save={enable_per_step_save!r}, "
+                f"save_interval={save_interval!r}."
+            )
+        num_nodes = OmegaConf.select(cfg, "cluster.num_nodes", default=1)
+        if (
+            num_nodes is not None
+            and int(num_nodes) > 1
+            and not cfg.session_server.disk_offload.shared_storage
+        ):
+            raise ValueError(
+                "session_server.disk_offload.persist_completed_groups=True requires "
+                "session_server.disk_offload.shared_storage=True when "
+                f"cluster.num_nodes > 1 (found num_nodes={num_nodes})."
+            )
     if (
         cfg.session_server.max_image_cache_bytes is not None
         and cfg.session_server.max_image_cache_bytes < 0
