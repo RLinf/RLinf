@@ -521,5 +521,6 @@ __all__ = [
     "rpy_to_matrix",
     "translate_tool_cmd_to_macro_action",
     "validate_raw_macro_action",
+    "validate_tool_command",
     "zero_macro_action",
 ]

@@ -443,10 +443,24 @@ class _GroupCohortSession:
         try:
             return await fut
         except asyncio.CancelledError:
-            async with self.lock:
-                if self.pending_futures.get(slot) is fut:
-                    self.pending_futures.pop(slot, None)
-                    self.pending_actions.pop(slot, None)
+            # Shield pending-slot cleanup so a second cancellation cannot leave
+            # stale entries in pending_futures / pending_actions. Note: the slot
+            # stays in alive_slots on cancellation, so callers must either retry
+            # execute() or release/close the session to avoid blocking siblings
+            # at the cohort step barrier.
+            async def _cleanup_cancelled() -> None:
+                async with self.lock:
+                    if self.pending_futures.get(slot) is fut:
+                        self.pending_futures.pop(slot, None)
+                        self.pending_actions.pop(slot, None)
+
+            cleanup_task = asyncio.create_task(_cleanup_cancelled())
+            self.pool._bg_tasks.add(cleanup_task)
+            cleanup_task.add_done_callback(self.pool._bg_tasks.discard)
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                pass
             raise
 
     async def _flush_step_batch(self) -> None:
