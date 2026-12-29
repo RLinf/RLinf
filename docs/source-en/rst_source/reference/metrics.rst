@@ -23,14 +23,14 @@ Policy and value optimization statistics logged every actor update (on-policy PP
      - Approximate KL divergence between old and updated policy.
      - Spikes above ``0.05``–``0.1`` indicate overly aggressive updates; lower learning rate or clip bounds.
    * - ``train/actor/clip_fraction``
-     - Fraction of tokens or actions whose importance ratio was clipped.
-     - Sustained values above ``0.3`` mean the policy is moving too fast per epoch.
+     - Fraction of valid entries where the clipped PPO loss is strictly greater than the unclipped loss.
+     - With clip bounds of 0.8 and 1.2, a ratio of 1.3 counts only if the advantage is positive. A ratio of 0.7 counts only if the advantage is negative.
    * - ``train/actor/dual_clip_fraction``
      - Fraction of entries hitting the dual-clip bound ``clip_ratio_c`` (both synchronous PPO/GRPO and Async PPO; ``0.0`` when disabled).
      - Persistent high fraction signals overly large policy shifts.
    * - ``train/actor/clipped_ratio``
-     - Mean clipped probability ratio.
-     - Should remain close to ``1.0``.
+     - Mean probability ratio after clamping each valid ratio to its clip bounds.
+     - With an upper bound of 1.2, the mean uses 1.2 for a ratio of 1.3, regardless of the sign of the advantage.
    * - ``train/actor/conditional_kl_mean``
      - Mean per-chunk conditional KL from rollout to current policy when ``algorithm.kl_clip_target`` is enabled.
      - Persistently far above ``kl_clip_target`` indicates aggressive updates; lower actor learning rate or tighten update epochs.
@@ -41,8 +41,8 @@ Policy and value optimization statistics logged every actor update (on-policy PP
      - Fraction of valid action chunks clipped only because of the KL-narrowed bounds.
      - Typically stays bounded by ``clip_fraction`` and ``kl_clip_tightened_fraction``.
    * - ``train/actor/grad_norm``
-     - Actor gradient norm before clipping.
-     - Repeated spikes or ``NaN`` point to numerical instability or bad reward scaling.
+     - Actor gradient norm before gradient clipping.
+     - Check reward scaling if the norm spikes. If training stalls despite a nonzero norm, compare stored weights before and after an optimizer step. A small update can round back to the same BF16 value.
    * - ``train/actor/kl_stop/first_kl``
      - Mean conditional KL on the probe batch after the first optimizer step of the round (when ``algorithm.kl_stop.enabled`` is ``true``).
      - Values already above ``algorithm.kl_stop.target_kl`` mean a single optimizer step exceeds the target; lower actor learning rate or raise ``target_kl``.
