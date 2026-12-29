@@ -322,10 +322,15 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
 
    Let ``S`` = total seeds, ``E`` = ``total_num_envs``, and ``T`` = ``max_episode_steps``.
 
+   Choose ``E`` so that it divides ``S``. Each env worker drops the seeds that do not fill a whole batch, so other values skip part of the test set however long the evaluation runs. ``E`` must also be divisible by the number of env workers. The bundled ``place_empty_cup`` configs use eight, which does not divide 260, so both ``place_empty_cup`` examples below use four.
+
    *Option 1 — High parallelism:*
 
    .. code-block:: yaml
 
+      cluster:
+        component_placement:
+          env, rollout: 0-3
       env:
         eval:
           total_num_envs: 260                # S, e.g. place_empty_cup
@@ -338,12 +343,15 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
 
    .. code-block:: yaml
 
+      cluster:
+        component_placement:
+          env, rollout: 0-3
       env:
         eval:
-          total_num_envs: 128
+          total_num_envs: 52                 # divides S = 260
           max_episode_steps: 200
-          # N = ceil(S / E); place_empty_cup: ceil(260/128) = 3
-          max_steps_per_rollout_epoch: 600   # N * max_episode_steps = 3 * 200
+          # N = S / E; place_empty_cup: 260 / 52 = 5
+          max_steps_per_rollout_epoch: 1000  # N * max_episode_steps = 5 * 200
           auto_reset: True
           ignore_terminations: True
           use_fixed_reset_state_ids: False   # allow seed rotation on auto_reset
