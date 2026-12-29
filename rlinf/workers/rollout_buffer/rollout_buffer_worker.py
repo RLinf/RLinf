@@ -31,7 +31,6 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
-from rlinf.utils.logging import get_logger
 from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
 from rlinf.workers.rollout.session_server.payload_disk_store import (
@@ -570,50 +569,31 @@ class RolloutBuffer:
         return metrics
 
 
-class RolloutBufferCore:
-    """Pure-Python rollout buffer runtime owning admission, receive, release, and checkpoints.
+class RolloutBufferWorker(Worker):
+    """Runs on the driver's node.
 
-    Two payload layouts reach this core. Without the session server the
+    Two payload layouts reach this worker. Without the session server the
     finished ``DynamicRolloutResult`` passes through here on its way to the
     actor; with the session server only the group metadata travels here,
     the payload waits in its channel, and the release puts a
-    ``GroupDelivery`` pointing at it on the actor's channel.
+    ``GroupDelivery`` pointing at it on the actor's channel. The dataloader,
+    the admission capacity and the buffer state live in this worker, so a
+    checkpoint counts as complete only after its ``data/data.pt`` (written
+    last) exists.
     """
 
-    def __init__(
-        self,
-        cfg: Optional[DictConfig] = None,
-        train_dataset: Optional[Dataset] = None,
-        *,
-        buffer: Optional[RolloutBuffer] = None,
-        payload_channels: Optional[list[Channel]] = None,
-        blob_cleaner: Optional[AsyncPayloadBlobCleaner] = None,
-        logger: Any = None,
-    ):
-        self.cfg = cfg if cfg is not None else OmegaConf.create({})
-        if buffer is not None:
-            self.buffer = buffer
-        elif cfg is not None and train_dataset is not None:
-            self.buffer = RolloutBuffer(cfg, train_dataset)
-        else:
-            self.buffer = None
-        self._logger = logger if logger is not None else get_logger()
+    def __init__(self, cfg: DictConfig, train_dataset: Dataset):
+        super().__init__()
+        self.cfg = cfg
+        self.buffer = RolloutBuffer(cfg, train_dataset)
         self._resident_task: Optional[asyncio.Task] = None
         self._data_iter = None
         self._rollout_channel: Optional[Channel] = None
         # Payload channels behind the metadata this worker buffers, set by
         # run_continuously; payloads are released through these.
-        self._payload_channels: list[Channel] = list(payload_channels or [])
-        self._blob_cleaner = (
-            blob_cleaner if blob_cleaner is not None else AsyncPayloadBlobCleaner()
-        )
+        self._payload_channels: list[Channel] = []
+        self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
-
-    def log_info(self, msg: str) -> None:
-        self._logger.info(msg)
-
-    def log_warning(self, msg: str) -> None:
-        self._logger.warning(msg)
 
     @property
     def reject_equal_reward(self) -> bool:
@@ -908,47 +888,3 @@ class RolloutBufferCore:
         """Cancel the resident coroutines; in-flight prompts are dropped."""
         if self._resident_task is not None and not self._resident_task.done():
             self._resident_task.cancel()
-
-
-class RolloutBufferWorker(Worker, RolloutBufferCore):
-    """Runs on the driver's node.
-
-    Hosts :class:`RolloutBufferCore` inside a Ray :class:`Worker`.
-    """
-
-    def __init__(self, cfg: DictConfig, train_dataset: Dataset):
-        Worker.__init__(self)
-        RolloutBufferCore.__init__(self, cfg, train_dataset, logger=self._logger)
-
-    async def run_continuously(
-        self,
-        agent_output_channel: Channel,
-        dataloader_channel: Channel,
-        rollout_channel: Channel,
-        payload_channels: Optional[list[Channel]] = None,
-    ):
-        return await RolloutBufferCore.run_continuously(
-            self,
-            agent_output_channel,
-            dataloader_channel,
-            rollout_channel,
-            payload_channels=payload_channels,
-        )
-
-    async def release_batch(self, version: int):
-        return await RolloutBufferCore.release_batch(self, version)
-
-    async def set_loaded_versions(self, versions: dict[int, int]):
-        return await RolloutBufferCore.set_loaded_versions(self, versions)
-
-    async def get_metrics(self) -> dict:
-        return await RolloutBufferCore.get_metrics(self)
-
-    async def save_checkpoint(self, path: str):
-        return await RolloutBufferCore.save_checkpoint(self, path)
-
-    async def load_checkpoint(self, path: str, start_step: int):
-        return await RolloutBufferCore.load_checkpoint(self, path, start_step)
-
-    async def stop(self):
-        return await RolloutBufferCore.stop(self)

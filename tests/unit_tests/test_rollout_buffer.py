@@ -17,14 +17,14 @@
 Covers the buffer's admission budget and release order, the discard
 paths (equal-reward, staleness, task-declared, drop limit), the
 checkpoint round-trip of its dataloader, and the worker's resident
-coroutines over fake channels. No Ray or sglang is launched.
+coroutines on a single reused CPU Ray RolloutBufferWorker actor.
 """
 
 import asyncio
 import os
 import tempfile
+import uuid
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
@@ -33,9 +33,13 @@ from torch.utils.data import Dataset
 
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
+from rlinf.scheduler import Cluster, NodePlacementStrategy
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    AsyncPayloadBlobCleaner,
+)
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
-    RolloutBufferCore,
+    RolloutBufferWorker,
 )
 
 
@@ -210,7 +214,58 @@ class _BufferFixture:
         return buffer
 
 
-def _make_worker(
+class _ProbeRolloutBufferWorker(RolloutBufferWorker):
+    """Single reused real Ray RolloutBufferWorker for unit tests."""
+
+    async def run_scenario(self, cfg, num_samples: int, fn):
+        import inspect
+
+        self.cfg = cfg
+        self.buffer = RolloutBuffer(cfg, _ToyDataset(num_samples))
+        self._resident_task = None
+        self._data_iter = None
+        self._rollout_channel = None
+        self._payload_channels = []
+        self._blob_cleaner = AsyncPayloadBlobCleaner()
+        self._pending_fetch = None
+        orig_info = self.log_info
+        orig_warn = self.log_warning
+        try:
+            res = fn(self)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        finally:
+            self.log_info = orig_info
+            self.log_warning = orig_warn
+            await self._blob_cleaner.aclose()
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    yield Cluster(num_nodes=1)
+
+
+@pytest.fixture(scope="module")
+def probe_buffer_worker(cluster):
+    wg = _ProbeRolloutBufferWorker.create_group(_cfg(), _ToyDataset(8)).launch(
+        cluster=cluster,
+        name=f"probe_rollout_buf_{uuid.uuid4().hex[:8]}",
+        placement_strategy=NodePlacementStrategy([0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        yield wg
+    finally:
+        wg.shutdown()
+
+
+def _run_on_worker(
+    probe_buffer_worker,
+    fn,
+    *,
+    cfg=None,
     rollout_batch_size=2,
     max_inflight_groups=8,
     max_buffered_groups=8,
@@ -220,20 +275,19 @@ def _make_worker(
     max_dropped_groups_per_step=1000,
     task_name=None,
 ):
-    """A RolloutBufferWorker with loop state wired to a real RolloutBuffer."""
-    cfg = _cfg(
-        rollout_batch_size,
-        max_inflight_groups=max_inflight_groups,
-        max_buffered_groups=max_buffered_groups,
-        reject_equal_reward=reject_equal_reward,
-        max_actor_accept_staleness=max_actor_accept_staleness,
-        max_dropped_groups_per_step=max_dropped_groups_per_step,
-        task_name=task_name,
+    if cfg is None:
+        cfg = _cfg(
+            rollout_batch_size,
+            max_inflight_groups=max_inflight_groups,
+            max_buffered_groups=max_buffered_groups,
+            reject_equal_reward=reject_equal_reward,
+            max_actor_accept_staleness=max_actor_accept_staleness,
+            max_dropped_groups_per_step=max_dropped_groups_per_step,
+            task_name=task_name,
+        )
+    return (
+        probe_buffer_worker.execute_on(0).run_scenario(cfg, num_samples, fn).wait()[0]
     )
-    worker = RolloutBufferCore(cfg, _ToyDataset(num_samples))
-    worker.log_warning = mock.MagicMock()
-    worker.log_info = mock.MagicMock()
-    return worker
 
 
 def _task_state(buffer: RolloutBuffer, task_name=None) -> dict:
@@ -664,127 +718,151 @@ class TestStepMetrics:
 class TestCheckpoint:
     """Dataloader checkpoint round-trip of the buffer."""
 
-    @staticmethod
-    def _make_worker(cfg):
-        worker = RolloutBufferCore(cfg, _ToyDataset(8))
-        worker.log_warning = mock.MagicMock()
-        worker.log_info = mock.MagicMock()
-        return worker
-
-    def test_save_then_load_resumes_the_iteration_position(self):
+    def test_save_then_load_resumes_the_iteration_position(self, probe_buffer_worker):
         """After a reload, the dataloader continues after the saved batch."""
         with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
+            cfg = _cfg(rollout_batch_size=4)
 
-            data_iter = iter(worker.buffer.dataloader)
-            first = next(data_iter)["idx"].tolist()
-            asyncio.run(worker.save_checkpoint(tmp_dir))
+            async def save_step(worker):
+                data_iter = iter(worker.buffer.dataloader)
+                first = next(data_iter)["idx"].tolist()
+                await worker.save_checkpoint(tmp_dir)
+                return first
 
-            reloaded = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(reloaded.load_checkpoint(tmp_dir, start_step=1))
-            second = next(iter(reloaded.buffer.dataloader))["idx"].tolist()
+            async def load_step(worker):
+                await worker.load_checkpoint(tmp_dir, start_step=1)
+                return next(iter(worker.buffer.dataloader))["idx"].tolist()
+
+            first = _run_on_worker(
+                probe_buffer_worker, save_step, cfg=cfg, num_samples=8
+            )
+            second = _run_on_worker(
+                probe_buffer_worker, load_step, cfg=cfg, num_samples=8
+            )
             assert second[0] == first[0] + 4
 
-    def test_data_pt_is_written_atomically(self):
+    def test_data_pt_is_written_atomically(self, probe_buffer_worker):
         """save_checkpoint leaves no .tmp file behind."""
         with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(worker.save_checkpoint(tmp_dir))
+            _run_on_worker(
+                probe_buffer_worker,
+                lambda worker: worker.save_checkpoint(tmp_dir),
+                cfg=_cfg(rollout_batch_size=4),
+                num_samples=8,
+            )
             assert os.path.isfile(os.path.join(tmp_dir, "data.pt"))
             assert not os.path.exists(os.path.join(tmp_dir, "data.pt.tmp"))
 
-    def test_missing_state_warns(self):
+    def test_missing_state_warns(self, probe_buffer_worker):
         """Without data.pt the dataset restarts, with a warning."""
         with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(worker.load_checkpoint(tmp_dir, start_step=5))
-            worker.log_warning.assert_called_once()
 
-    def test_save_checkpoint_logs_the_resume_skip_count(self):
+            async def run(worker):
+                warns: list[str] = []
+                worker.log_warning = warns.append
+                await worker.load_checkpoint(tmp_dir, start_step=5)
+                return warns
+
+            warns = _run_on_worker(
+                probe_buffer_worker,
+                run,
+                cfg=_cfg(rollout_batch_size=4),
+                num_samples=8,
+            )
+            assert len(warns) == 1
+
+    def test_save_checkpoint_logs_the_resume_skip_count(self, probe_buffer_worker):
         """The info log counts prompts a resume will skip."""
         with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-            buffer = worker.buffer
-            # Two fetched batches of 4: 8 samples taken from the
-            # dataloader. 4 groups were released to training, 2 dropped,
-            # 2 still buffered: a resume skips the remaining 2.
-            buffer.num_samples_fetched = 8
-            for group_id in range(8):
-                buffer.issue_group(group_id, None)
-            for group_id in range(4):
-                buffer.record_result(
-                    _result(group_id), _result(group_id).group_metadata()
-                )
-            buffer.release_groups()
-            for group_id in (4, 5):
-                buffer.drop_group(
-                    group_id, "equal_reward", 1000, already_buffered=False
-                )
-            for group_id in (6, 7):
-                buffer.record_result(
-                    _result(group_id), _result(group_id).group_metadata()
-                )
 
-            asyncio.run(worker.save_checkpoint(tmp_dir))
+            async def run(worker):
+                infos: list[str] = []
+                worker.log_info = infos.append
+                buffer = worker.buffer
+                buffer.num_samples_fetched = 8
+                for group_id in range(8):
+                    buffer.issue_group(group_id, None)
+                for group_id in range(4):
+                    buffer.record_result(
+                        _result(group_id), _result(group_id).group_metadata()
+                    )
+                buffer.release_groups()
+                for group_id in (4, 5):
+                    buffer.drop_group(
+                        group_id, "equal_reward", 1000, already_buffered=False
+                    )
+                for group_id in (6, 7):
+                    buffer.record_result(
+                        _result(group_id), _result(group_id).group_metadata()
+                    )
+                await worker.save_checkpoint(tmp_dir)
+                return infos
 
-            worker.log_info.assert_called_once()
-            message = worker.log_info.call_args[0][0]
+            infos = _run_on_worker(
+                probe_buffer_worker,
+                run,
+                cfg=_cfg(rollout_batch_size=4),
+                num_samples=8,
+            )
+            assert len(infos) == 1
+            message = infos[0]
             assert "fetched 8 samples" in message
             assert "4 groups released" in message
             assert "2 dropped" in message
             assert "skip 2 prompts" in message
 
-    def test_skip_count_after_a_resume_counts_only_this_process(self):
-        """After a resume the skip count restarts from the reload.
-
-        A fresh process loads data.pt, fetches on, and saves again: the
-        log must count only what the new process fetched, dropped, and
-        buffered — not the samples the previous process consumed.
-        """
+    def test_skip_count_after_a_resume_counts_only_this_process(
+        self, probe_buffer_worker
+    ):
+        """After a resume the skip count restarts from the reload."""
         with tempfile.TemporaryDirectory() as tmp_dir:
-            first = self._make_worker(_cfg(rollout_batch_size=4))
-            buffer = first.buffer
-            buffer.num_samples_fetched = 8
-            for group_id in range(8):
-                buffer.issue_group(group_id, None)
-            for group_id in range(4):
-                buffer.record_result(
-                    _result(group_id), _result(group_id).group_metadata()
-                )
-            buffer.release_groups()
-            for group_id in (4, 5):
-                buffer.drop_group(
-                    group_id, "equal_reward", 1000, already_buffered=False
-                )
-            for group_id in (6, 7):
-                buffer.record_result(
-                    _result(group_id), _result(group_id).group_metadata()
-                )
-            asyncio.run(first.save_checkpoint(tmp_dir))
-            first.log_info.reset_mock()
+            cfg = _cfg(rollout_batch_size=4)
 
-            # The reloaded worker: the dataloader fast-forwards past the
-            # first 8 samples, then this process fetches one more batch
-            # of 4. 2 groups are dropped, 2 are buffered.
-            second = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(second.load_checkpoint(tmp_dir, start_step=1))
-            data_iter = iter(second.buffer.dataloader)
-            next(data_iter)
-            second.buffer.num_samples_fetched = 4
-            for group_id in range(4):
-                second.buffer.issue_group(group_id, None)
-            for group_id in (0, 1):
-                second.buffer.drop_group(
-                    group_id, "stale", 1000, already_buffered=False
-                )
-            for group_id in (2, 3):
-                second.buffer.record_result(
-                    _result(group_id), _result(group_id).group_metadata()
-                )
+            async def first_run(worker):
+                buffer = worker.buffer
+                buffer.num_samples_fetched = 8
+                for group_id in range(8):
+                    buffer.issue_group(group_id, None)
+                for group_id in range(4):
+                    buffer.record_result(
+                        _result(group_id), _result(group_id).group_metadata()
+                    )
+                buffer.release_groups()
+                for group_id in (4, 5):
+                    buffer.drop_group(
+                        group_id, "equal_reward", 1000, already_buffered=False
+                    )
+                for group_id in (6, 7):
+                    buffer.record_result(
+                        _result(group_id), _result(group_id).group_metadata()
+                    )
+                await worker.save_checkpoint(tmp_dir)
 
-            asyncio.run(second.save_checkpoint(tmp_dir))
+            async def second_run(worker):
+                infos: list[str] = []
+                worker.log_info = infos.append
+                await worker.load_checkpoint(tmp_dir, start_step=1)
+                data_iter = iter(worker.buffer.dataloader)
+                next(data_iter)
+                worker.buffer.num_samples_fetched = 4
+                for group_id in range(4):
+                    worker.buffer.issue_group(group_id, None)
+                for group_id in (0, 1):
+                    worker.buffer.drop_group(
+                        group_id, "stale", 1000, already_buffered=False
+                    )
+                for group_id in (2, 3):
+                    worker.buffer.record_result(
+                        _result(group_id), _result(group_id).group_metadata()
+                    )
+                await worker.save_checkpoint(tmp_dir)
+                return infos
 
-            message = second.log_info.call_args[0][0]
+            _run_on_worker(probe_buffer_worker, first_run, cfg=cfg, num_samples=8)
+            infos = _run_on_worker(
+                probe_buffer_worker, second_run, cfg=cfg, num_samples=8
+            )
+            message = infos[0]
             assert "fetched 4 samples" in message
             assert "0 groups released" in message
             assert "2 dropped" in message
@@ -794,15 +872,10 @@ class TestCheckpoint:
 class TestWorkerResident:
     """The worker's resident coroutines over fake channels."""
 
-    @staticmethod
-    def _make_worker(**kwargs):
-        return _make_worker(**kwargs)
-
-    def test_issue_buffer_release_round_trip(self):
+    def test_issue_buffer_release_round_trip(self, probe_buffer_worker):
         """Prompts are issued, results buffered, a release reaches the actor."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -812,7 +885,6 @@ class TestWorkerResident:
                 )
             )
             try:
-                # The initial capacity issues both prompts.
                 request = await asyncio.wait_for(
                     dataloader_channel._queue.get(), timeout=5
                 )
@@ -823,7 +895,6 @@ class TestWorkerResident:
                 assert second.group_ids == [1]
                 assert request.n == 2 and len(request.input_ids) == 1
 
-                # Results come back; the batch is not released until asked.
                 agent_output_channel.put(_result(group_id=0))
                 agent_output_channel.put(_result(group_id=1))
                 await asyncio.sleep(0.05)
@@ -840,14 +911,13 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run, rollout_batch_size=2)
 
-    def test_a_stale_group_releases_its_payload_at_arrival(self):
+    def test_a_stale_group_releases_its_payload_at_arrival(self, probe_buffer_worker):
         """A group too stale when it arrives is dropped, and the payload its
         reference names is removed from the channel: nothing would fetch it."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, max_actor_accept_staleness=1)
+        async def run(worker):
             worker.buffer.loaded_versions = {0: 5}
             payload_channel = _RecordingPayloadChannel()
             dataloader_channel = _QueueChannel()
@@ -874,14 +944,20 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_actor_accept_staleness=1,
+        )
 
-    def test_a_group_stale_only_at_release_releases_its_payload(self):
+    def test_a_group_stale_only_at_release_releases_its_payload(
+        self, probe_buffer_worker
+    ):
         """A group that arrives in time but is too stale for the training
         version is dropped at release, and its payload removed."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=1, max_actor_accept_staleness=1)
+        async def run(worker):
             worker.buffer.loaded_versions = {0: 5}
             payload_channel = _RecordingPayloadChannel()
             dataloader_channel = _QueueChannel()
@@ -897,8 +973,6 @@ class TestWorkerResident:
             )
             try:
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
-                # In time for the loaded version (5 - 4 = 1 is not above the
-                # limit), and the batch runs under a newer one.
                 agent_output_channel.put(_ref_result(0, earliest_version=4))
                 await asyncio.sleep(0.05)
                 assert payload_channel.removed == []
@@ -913,13 +987,17 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=1,
+            max_actor_accept_staleness=1,
+        )
 
-    def test_release_waits_until_the_batch_is_complete(self):
+    def test_release_waits_until_the_batch_is_complete(self, probe_buffer_worker):
         """An early release request is held until enough results arrive."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -934,7 +1012,6 @@ class TestWorkerResident:
                 await worker.release_batch(version=0)
                 agent_output_channel.put(_result(group_id=0))
                 await asyncio.sleep(0.05)
-                # Only one group back: the release is still held.
                 assert rollout_channel._queue.empty()
                 agent_output_channel.put(_result(group_id=1))
                 released = [
@@ -946,13 +1023,12 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run, rollout_batch_size=2)
 
-    def test_second_release_while_pending_is_rejected(self):
+    def test_second_release_while_pending_is_rejected(self, probe_buffer_worker):
         """A release request while one is pending fails the assert."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -962,8 +1038,6 @@ class TestWorkerResident:
                 )
             )
             try:
-                # Wait for the first prompt: the resident coroutines are up
-                # and the release channel is wired by then.
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
                 await worker.release_batch(version=0)
                 try:
@@ -975,13 +1049,14 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run, rollout_batch_size=2)
 
-    def test_results_without_group_id_fail_the_resident_method(self):
+    def test_results_without_group_id_fail_the_resident_method(
+        self, probe_buffer_worker
+    ):
         """An unroutable result ends the resident method with an error."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1000,15 +1075,14 @@ class TestWorkerResident:
             finally:
                 await worker.stop()
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run, rollout_batch_size=2)
 
-    def test_inflight_limit_pauses_and_results_resume_issuing(self):
+    def test_inflight_limit_pauses_and_results_resume_issuing(
+        self, probe_buffer_worker
+    ):
         """Issuing stops at the in-flight limit and resumes on results."""
 
-        async def run():
-            worker = self._make_worker(
-                rollout_batch_size=2, max_inflight_groups=2, num_samples=8
-            )
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1020,17 +1094,12 @@ class TestWorkerResident:
             try:
                 for _ in range(2):
                     await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
-                # In-flight at the limit; admission waits. The second
-                # batch is already fetched (4 samples) but none of it is
-                # issued yet.
                 await asyncio.sleep(0.05)
                 assert dataloader_channel._queue.empty()
                 assert worker.buffer.num_samples_fetched == 4
-                # A version update does not unblock admission.
                 await worker.set_loaded_versions({0: 1, 1: 1})
                 await asyncio.sleep(0.05)
                 assert dataloader_channel._queue.empty()
-                # A result frees in-flight capacity; issuing resumes.
                 agent_output_channel.put(_result(group_id=0))
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
                 await asyncio.sleep(0.05)
@@ -1039,25 +1108,22 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_inflight_groups=2,
+            num_samples=8,
+        )
 
-    def test_training_bottleneck_keeps_total_within_the_buffer_cap(self):
+    def test_training_bottleneck_keeps_total_within_the_buffer_cap(
+        self, probe_buffer_worker
+    ):
         """Results arriving faster than releases keep inflight + buffered
         under the buffer cap, and a release re-issues exactly the missing
-        amount.
+        amount."""
 
-        In-flight groups enter the buffer on completion, so admission
-        counts them toward max_buffered_groups; the buffer size alone can
-        never exceed it.
-        """
-
-        async def run():
-            worker = _make_worker(
-                rollout_batch_size=2,
-                max_inflight_groups=8,
-                max_buffered_groups=4,
-                num_samples=64,
-            )
+        async def run(worker):
             buffer = worker.buffer
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
@@ -1069,17 +1135,10 @@ class TestWorkerResident:
             )
 
             def check_invariant():
-                # Strict: admission runs before each issue, so the running
-                # total only reaches the cap once an issue is in flight.
                 assert buffer.inflight_groups() + buffer._buffered_groups() <= 4
                 assert buffer._buffered_groups() <= 4
 
             try:
-                # Training is the bottleneck: nothing is released while
-                # the engine finishes every group it is given. Each
-                # result frees in-flight capacity, so issuing runs ahead
-                # of this loop until the in-flight + buffered total
-                # reaches the cap: exactly four groups are issued.
                 for _ in range(4):
                     request = await asyncio.wait_for(
                         dataloader_channel._queue.get(), timeout=5
@@ -1088,17 +1147,12 @@ class TestWorkerResident:
                     agent_output_channel.put(_result(group_id=request.group_ids[0]))
                     await asyncio.sleep(0.05)
                     check_invariant()
-                # Total at the cap: admission is blocked by the buffer
-                # condition and the buffer alone holds every group.
                 assert buffer._admission_block_reason() == "buffer_full"
                 assert buffer._buffered_groups() == 4
                 assert buffer.inflight_groups() == 0
                 await asyncio.sleep(0.05)
                 assert dataloader_channel._queue.empty()
 
-                # A release returns one training batch to the actor: two groups
-                # leave, and exactly two are issued to top the total back
-                # up to the cap.
                 await worker.release_batch(version=0)
                 released = [
                     await asyncio.wait_for(rollout_channel._queue.get(), timeout=5)
@@ -1120,13 +1174,19 @@ class TestWorkerResident:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_inflight_groups=8,
+            max_buffered_groups=4,
+            num_samples=64,
+        )
 
-    def test_stop_ends_the_resident_method(self):
+    def test_stop_ends_the_resident_method(self, probe_buffer_worker):
         """stop() cancels the resident coroutines and returns normally."""
 
-        async def run():
-            worker = self._make_worker()
+        async def run(worker):
             resident = asyncio.create_task(
                 worker.run_continuously(
                     _QueueChannel(), _QueueChannel(), _QueueChannel()
@@ -1137,7 +1197,7 @@ class TestWorkerResident:
             await worker.stop()
             await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run)
 
 
 class TestDiscard:
@@ -1163,11 +1223,10 @@ class TestDiscard:
         released = buffer.release_groups()
         assert [result.group_id for _, result in released] == [second]
 
-    def test_discarded_group_record_takes_the_receive_path(self):
+    def test_discarded_group_record_takes_the_receive_path(self, probe_buffer_worker):
         """A DiscardedGroup from the agent loop wakes admission."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1180,7 +1239,6 @@ class TestDiscard:
                 for _ in range(2):
                     await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
                 agent_output_channel.put(DiscardedGroup(group_id=0, reason="task_rule"))
-                # The freed slot admits the next prompt (dataset sample 2).
                 request = await asyncio.wait_for(
                     dataloader_channel._queue.get(), timeout=5
                 )
@@ -1190,7 +1248,7 @@ class TestDiscard:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(probe_buffer_worker, run, rollout_batch_size=2)
 
     def test_repeatedly_dropped_samples_are_counted(self):
         """The same dataset sample dropped twice enters the metric."""
@@ -1251,11 +1309,10 @@ class TestRejectEqualReward:
             }
         assert RolloutBuffer(cfg).reject_equal_reward is False
 
-    def test_all_equal_rewards_are_dropped(self):
+    def test_all_equal_rewards_are_dropped(self, probe_buffer_worker):
         """A group whose trajectories share one reward never buffers."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, reject_equal_reward=True)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1273,19 +1330,19 @@ class TestRejectEqualReward:
                 assert _task_state(worker.buffer, None)["num_dropped_groups"] == {
                     "equal_reward": 1
                 }
-                # The freed slot admits the next prompt.
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
             finally:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker, run, rollout_batch_size=2, reject_equal_reward=True
+        )
 
-    def test_mixed_rewards_are_buffered(self):
+    def test_mixed_rewards_are_buffered(self, probe_buffer_worker):
         """A reward spread keeps the group."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, reject_equal_reward=True)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1295,8 +1352,6 @@ class TestRejectEqualReward:
                 )
             )
             try:
-                # The admission issues one group; its result carries a
-                # reward spread and buffers.
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
                 agent_output_channel.put(_result(group_id=0, rewards=[0.0, 1.0]))
                 await asyncio.sleep(0.05)
@@ -1305,17 +1360,18 @@ class TestRejectEqualReward:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker, run, rollout_batch_size=2, reject_equal_reward=True
+        )
 
 
 class TestStalenessDrops:
     """Receive-time first pass and release-time authoritative staleness."""
 
-    def test_receive_time_pass_drops_over_stale_groups(self):
+    def test_receive_time_pass_drops_over_stale_groups(self, probe_buffer_worker):
         """A group staler than what the actor has loaded is dropped."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, max_actor_accept_staleness=1)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1328,7 +1384,6 @@ class TestStalenessDrops:
                 for _ in range(2):
                     await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
                 await worker.set_loaded_versions({0: 4, 1: 4})
-                # version 4 loaded, earliest generate version 0: gap 4 > 1.
                 agent_output_channel.put(_result(group_id=0, earliest_version=0))
                 await asyncio.sleep(0.05)
                 assert worker.buffer._buffered_groups() == 0
@@ -1340,19 +1395,17 @@ class TestStalenessDrops:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_actor_accept_staleness=1,
+        )
 
-    def test_release_time_check_is_authoritative(self):
+    def test_release_time_check_is_authoritative(self, probe_buffer_worker):
         """A group fresh at receive time can still be dropped at release."""
 
-        async def run():
-            worker = _make_worker(
-                rollout_batch_size=2,
-                max_inflight_groups=3,
-                max_buffered_groups=8,
-                max_actor_accept_staleness=1,
-                num_samples=16,
-            )
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1364,15 +1417,11 @@ class TestStalenessDrops:
             try:
                 for _ in range(3):
                     await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
-                # No versions loaded yet: the receive-time pass cannot
-                # judge, so all three groups buffer.
                 agent_output_channel.put(_result(group_id=0, earliest_version=0))
                 agent_output_channel.put(_result(group_id=1, earliest_version=1))
                 agent_output_channel.put(_result(group_id=2, earliest_version=1))
                 await asyncio.sleep(0.05)
                 assert set(_task_state(worker.buffer, None)["buffer"]) == {0, 1, 2}
-                # The release batch runs under version 2: group 0
-                # (earliest 0) is 2 versions stale, the others only 1.
                 await worker.release_batch(version=2)
                 released = [
                     await asyncio.wait_for(rollout_channel._queue.get(), timeout=5)
@@ -1382,10 +1431,6 @@ class TestStalenessDrops:
                 assert _task_state(worker.buffer, None)["num_dropped_groups"] == {
                     "stale": 1
                 }
-                # The dropped group was already counted finished by
-                # record_result; a release-time drop must not count it
-                # twice: the three results account for all three groups
-                # (two released, one dropped, none still buffered).
                 task = _task_state(worker.buffer, None)
                 assert task["num_finished_groups"] == 3
                 assert len(task["buffer"]) == 0
@@ -1393,13 +1438,20 @@ class TestStalenessDrops:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_inflight_groups=3,
+            max_buffered_groups=8,
+            max_actor_accept_staleness=1,
+            num_samples=16,
+        )
 
-    def test_release_waits_when_stale_drops_empty_the_batch(self):
+    def test_release_waits_when_stale_drops_empty_the_batch(self, probe_buffer_worker):
         """A release emptied by stale drops stays pending for replacements."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, max_actor_accept_staleness=0)
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1415,13 +1467,9 @@ class TestStalenessDrops:
                 agent_output_channel.put(_result(group_id=1, earliest_version=0))
                 await asyncio.sleep(0.05)
                 await worker.release_batch(version=3)
-                # Both groups are 3 versions stale under a threshold of
-                # 0: dropped, nothing released yet.
                 await asyncio.sleep(0.05)
                 assert rollout_channel._queue.empty()
                 assert worker.buffer.pending_release_version == 3
-                # Fresh replacements arrive and the pending release goes
-                # out under the original version.
                 agent_output_channel.put(_result(group_id=2, earliest_version=3))
                 agent_output_channel.put(_result(group_id=3, earliest_version=3))
                 released = [
@@ -1433,17 +1481,21 @@ class TestStalenessDrops:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_actor_accept_staleness=0,
+        )
 
 
 class TestIssuedRequestTaskName:
     """The task name the admission stamps on issued requests."""
 
-    def test_issued_request_carries_task_name(self):
+    def test_issued_request_carries_task_name(self, probe_buffer_worker):
         """The admission stamps the configured task name on the request."""
 
-        async def run():
-            worker = _make_worker(rollout_batch_size=2, task_name="searchr1")
+        async def run(worker):
             dataloader_channel = _QueueChannel()
             agent_output_channel = _QueueChannel()
             rollout_channel = _QueueChannel()
@@ -1462,19 +1514,14 @@ class TestIssuedRequestTaskName:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker, run, rollout_batch_size=2, task_name="searchr1"
+        )
 
-    def test_task_name_and_limits_are_read_from_cfg(self):
+    def test_task_name_and_limits_are_read_from_cfg(self, probe_buffer_worker):
         """The real __init__ reads agentloop.task_name and the buffer caps."""
 
-        async def run():
-            cfg = _cfg(
-                rollout_batch_size=2,
-                max_inflight_groups=3,
-                max_buffered_groups=4,
-                task_name="searchr1",
-            )
-            worker = RolloutBufferCore(cfg, _ToyDataset(num_samples=8))
+        async def run(worker):
             assert worker.task_name == "searchr1"
             assert worker.max_actor_accept_staleness is None
             assert worker.buffer.max_inflight_groups == 3
@@ -1496,7 +1543,15 @@ class TestIssuedRequestTaskName:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)
 
-        asyncio.run(run())
+        _run_on_worker(
+            probe_buffer_worker,
+            run,
+            rollout_batch_size=2,
+            max_inflight_groups=3,
+            max_buffered_groups=4,
+            task_name="searchr1",
+            num_samples=8,
+        )
 
     def test_max_actor_accept_staleness_is_read_from_agentloop(self):
         """The staleness cap moved from algorithm to agentloop."""
@@ -1544,11 +1599,12 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
 
 
-def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop():
+def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop(
+    probe_buffer_worker,
+):
     """Pre-filter metrics include all0, all1, and mixed groups before filtering."""
 
-    async def run():
-        worker = _make_worker(rollout_batch_size=2, reject_equal_reward=True)
+    async def run(worker):
         dataloader_channel = _QueueChannel()
         agent_output_channel = _QueueChannel()
         rollout_channel = _QueueChannel()
@@ -1560,7 +1616,6 @@ def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop()
         try:
             for _ in range(4):
                 await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
-            # 1 all-zero group, 1 all-one group (both dropped), 2 mixed groups (buffered).
             agent_output_channel.put(_result(group_id=0, rewards=[0.0, 0.0]))
             agent_output_channel.put(_result(group_id=1, rewards=[1.0, 1.0]))
             agent_output_channel.put(_result(group_id=2, rewards=[1.0, 0.0]))
@@ -1577,7 +1632,6 @@ def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop()
             assert metrics["group_mixed_rate"] == pytest.approx(0.5)
             assert metrics["dropped_equal_reward"] == 2
 
-            # Draining resets counters and omits conditional rates on empty windows.
             next_metrics = worker.buffer.get_step_metrics()
             assert next_metrics["finished_groups"] == 0
             assert "raw_rollout_reward_mean" not in next_metrics
@@ -1587,7 +1641,9 @@ def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop()
             await worker.stop()
             await asyncio.wait_for(resident, timeout=5)
 
-    asyncio.run(run())
+    _run_on_worker(
+        probe_buffer_worker, run, rollout_batch_size=2, reject_equal_reward=True
+    )
 
 
 def test_prefilter_rollout_metrics_handle_none_rewards():

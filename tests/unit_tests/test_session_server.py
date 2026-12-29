@@ -12241,8 +12241,11 @@ class TestTieredPayloadOffload:
         asyncio.run(_run())
 
     def test_rollout_buffer_release_payload_cleans_shared_and_local_blobs(
-        self, tmp_path
+        self, cluster, tmp_path
     ):
+        from torch.utils.data import Dataset
+
+        from rlinf.data.datasets.common.item import DatasetItem
         from rlinf.data.schema.reasoning_results import GroupMetadata, PayloadRef
         from rlinf.scheduler import HTTPServer
         from rlinf.workers.rollout.session_server.http_server import (
@@ -12258,92 +12261,135 @@ class TestTieredPayloadOffload:
             PayloadDiskStore,
         )
         from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
-            RolloutBufferCore,
+            RolloutBufferWorker,
         )
 
-        async def _run():
-            ch = self._make_async_payload_channel(
-                f"test-rbw-release-{uuid.uuid4().hex[:8]}"
-            )
-            worker = RolloutBufferCore(
-                payload_channels=[ch],
-                blob_cleaner=AsyncPayloadBlobCleaner(timeout_s=10.0),
-            )
+        class _MinimalDataset(Dataset):
+            def __len__(self):
+                return 4
 
-            shared_store = PayloadDiskStore(
-                PayloadDiskOffloadConfig(
-                    offload_dir=str(tmp_path / "shared"),
-                    shared_storage=True,
-                    max_memory_bytes=0,
-                    min_offload_bytes=0,
-                ),
-                server_index=0,
-            )
-            server = HTTPServer(host="127.0.0.1", port=0)
-            base_url_holder: list[str] = []
-            local_store = PayloadDiskStore(
-                PayloadDiskOffloadConfig(
-                    offload_dir=str(tmp_path / "local"),
-                    shared_storage=False,
-                    max_memory_bytes=0,
-                    min_offload_bytes=0,
-                ),
-                server_index=1,
-                get_base_url=lambda: base_url_holder[0],
-            )
-            register_blob_routes(server, local_store)
-            await server.start()
-            base_url_holder.append(f"http://127.0.0.1:{server.port}")
-
-            try:
-                for gid, store, key in (
-                    (301, shared_store, "img:a"),
-                    (302, local_store, "img:b"),
-                ):
-                    await store.write_blobs(gid, {key: b"S" * 2048})
-                    sealed = await store.seal_group(gid)
-                    assert sealed is not None and len(os.listdir(store.root_dir)) == 1
-                    meta = GroupMetadata(
-                        group_id=gid,
-                        task_name="t",
-                        rewards=[1.0],
-                        earliest_version=1,
-                        completion_version=1,
-                        num_gen_tokens=4,
-                        num_generate_calls=1,
-                        payload_ref=PayloadRef(
-                            locator=payload_locator_for(ch),
-                            key=payload_key_for(gid),
-                            blob_locator=sealed[0],
-                        ),
-                    )
-                    await worker._release_payload(meta)
-                    assert os.listdir(store.root_dir) == []
-                assert local_store.stats()["offloaded_disk_bytes"] == 0
-
-                # Releasing a file:// under an unmounted/missing directory logs a warning.
-                from rlinf.workers.rollout.session_server import (
-                    payload_disk_store as pds_mod,
+            def __getitem__(self, idx):
+                return DatasetItem(
+                    prompt_tokens=[1, 2],
+                    prompt_text="p",
+                    answer="a",
+                    idx=idx,
                 )
 
-                warnings_logged: list[str] = []
-                orig_warn = pds_mod.logger.warning
-                pds_mod.logger.warning = lambda msg, *a, **kw: warnings_logged.append(
-                    str(msg)
+        class _ProbeBufferWorker(RolloutBufferWorker):
+            async def run_release_test(self, root_dir: str, ch_name: str):
+                from pathlib import Path
+
+                from rlinf.scheduler import Channel
+
+                ch = Channel.create(ch_name, local=True)
+                self._payload_channels = [ch]
+                self._blob_cleaner = AsyncPayloadBlobCleaner(timeout_s=10.0)
+                base = Path(root_dir)
+                shared_store = PayloadDiskStore(
+                    PayloadDiskOffloadConfig(
+                        offload_dir=str(base / "shared"),
+                        shared_storage=True,
+                        max_memory_bytes=0,
+                        min_offload_bytes=0,
+                    ),
+                    server_index=0,
                 )
+                server = HTTPServer(host="127.0.0.1", port=0)
+                base_url_holder: list[str] = []
+                local_store = PayloadDiskStore(
+                    PayloadDiskOffloadConfig(
+                        offload_dir=str(base / "local"),
+                        shared_storage=False,
+                        max_memory_bytes=0,
+                        min_offload_bytes=0,
+                    ),
+                    server_index=1,
+                    get_base_url=lambda: base_url_holder[0],
+                )
+                register_blob_routes(server, local_store)
+                await server.start()
+                base_url_holder.append(f"http://127.0.0.1:{server.port}")
                 try:
-                    missing_uri = (tmp_path / "unmounted_dir" / "g_999.rblob").as_uri()
-                    await worker._blob_cleaner.release_locator(missing_uri)
-                finally:
-                    pds_mod.logger.warning = orig_warn
-                assert any("not visible on this node" in msg for msg in warnings_logged)
-            finally:
-                await worker._blob_cleaner.aclose()
-                await server.close()
-                await shared_store.aclose()
-                await local_store.aclose()
+                    for gid, store, key in (
+                        (301, shared_store, "img:a"),
+                        (302, local_store, "img:b"),
+                    ):
+                        await store.write_blobs(gid, {key: b"S" * 2048})
+                        sealed = await store.seal_group(gid)
+                        assert (
+                            sealed is not None and len(os.listdir(store.root_dir)) == 1
+                        )
+                        meta = GroupMetadata(
+                            group_id=gid,
+                            task_name="t",
+                            rewards=[1.0],
+                            earliest_version=1,
+                            completion_version=1,
+                            num_gen_tokens=4,
+                            num_generate_calls=1,
+                            payload_ref=PayloadRef(
+                                locator=payload_locator_for(ch),
+                                key=payload_key_for(gid),
+                                blob_locator=sealed[0],
+                            ),
+                        )
+                        await self._release_payload(meta)
+                        assert os.listdir(store.root_dir) == []
+                    assert local_store.stats()["offloaded_disk_bytes"] == 0
 
-        asyncio.run(_run())
+                    from rlinf.workers.rollout.session_server import (
+                        payload_disk_store as pds_mod,
+                    )
+
+                    warnings_logged: list[str] = []
+                    orig_warn = pds_mod.logger.warning
+                    pds_mod.logger.warning = lambda msg, *a, **kw: (
+                        warnings_logged.append(str(msg))
+                    )
+                    try:
+                        missing_uri = (base / "unmounted_dir" / "g_999.rblob").as_uri()
+                        await self._blob_cleaner.release_locator(missing_uri)
+                    finally:
+                        pds_mod.logger.warning = orig_warn
+                    assert any(
+                        "not visible on this node" in msg for msg in warnings_logged
+                    )
+                finally:
+                    await self._blob_cleaner.aclose()
+                    await server.close()
+                    await shared_store.aclose()
+                    await local_store.aclose()
+
+        cfg = OmegaConf.create(
+            {
+                "data": {
+                    "rollout_batch_size": 2,
+                    "shuffle": False,
+                    "num_workers": 0,
+                    "seed": 1,
+                },
+                "algorithm": {"group_size": 2, "max_num_gen_batches": 1},
+                "rollout_buffer": {
+                    "max_inflight_groups": 4,
+                    "max_buffered_groups": 4,
+                    "max_dropped_groups_per_step": 10,
+                },
+            }
+        )
+        wg = _ProbeBufferWorker.create_group(cfg, _MinimalDataset()).launch(
+            cluster=cluster,
+            name=f"probe_rbw_{uuid.uuid4().hex[:8]}",
+            placement_strategy=NodePlacementStrategy([0]),
+            disable_distributed_log=True,
+            failover=False,
+        )
+        try:
+            wg.execute_on(0).run_release_test(
+                str(tmp_path), f"test-rbw-release-{uuid.uuid4().hex[:8]}"
+            ).wait()
+        finally:
+            wg.shutdown()
 
     def test_disk_quota_enforcement_backpressure_and_concurrency(
         self, tmp_path, monkeypatch
