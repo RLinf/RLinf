@@ -152,8 +152,10 @@ class EnvRuntimeManager:
         self._warm_semaphore: asyncio.Semaphore | None = None
         self._warm_roles: tuple[str, ...] = ()
         self.warm_refill_task: asyncio.Task[int] | None = None
+        self._warm_refill_pending: bool = False
         self.pending_teardowns: set[asyncio.Task[None]] = set()
         self.deferred_releases: set[asyncio.Task[None]] = set()
+        self.pool.on_entry_freed = self.maybe_schedule_warm_refill_locked
 
     @property
     def closed(self) -> bool:
@@ -331,6 +333,8 @@ class EnvRuntimeManager:
                     for sb in to_close:
                         with contextlib.suppress(Exception):
                             await sb.close()
+                    async with self.pool.lock:
+                        self.maybe_schedule_warm_refill_locked()
 
                 rb_task: asyncio.Task[None] = asyncio.create_task(_rollback_acquired())
                 self.pending_teardowns.add(rb_task)
@@ -477,6 +481,7 @@ class EnvRuntimeManager:
         """Continuously top up standby warm sandboxes in the background until full."""
         total_created = 0
         while not self.closed:
+            self._warm_refill_pending = False
             try:
                 created = await self.fill_warm_pool(
                     self.warm_size, raise_on_error=False
@@ -491,24 +496,40 @@ class EnvRuntimeManager:
                 )
                 break
             total_created += created
-            if created == 0:
+            if created == 0 and not self._warm_refill_pending:
                 break
         return total_created
 
+    def maybe_schedule_warm_refill_locked(self) -> None:
+        """Schedule background warm-pool replenishment when any role has standby headroom."""
+        if self.closed or self.warm_size <= 0 or not self.sandbox_supports_warm_pool():
+            return
+        roles = self._warm_roles or tuple(self.sandbox_blueprints)
+        if any(
+            len(self.warm_sandboxes_by_role.get(role, ()))
+            + self._warm_inflight_by_role.get(role, 0)
+            < self._max_standby_for_role_locked(role, self.warm_size)
+            for role in roles
+        ):
+            self.schedule_warm_refill()
+
     def schedule_warm_refill(self) -> None:
-        """Replenish standby warm sandboxes in the background when a non-recyclable one closes."""
+        """Replenish standby warm sandboxes in the background until at target headroom."""
         if self.closed or self.warm_size <= 0 or not self.sandbox_supports_warm_pool():
             return
         if self.warm_refill_task is not None and not self.warm_refill_task.done():
+            self._warm_refill_pending = True
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        self._warm_refill_pending = False
         self.warm_refill_task = loop.create_task(self._run_warm_refill_loop())
 
     async def stop_warm_refill(self) -> None:
         """Cancel any in-flight warm refill task and wait for its cleanup to settle."""
+        self._warm_refill_pending = False
         task = self.warm_refill_task
         self.warm_refill_task = None
         if task is not None:
@@ -559,6 +580,9 @@ class EnvRuntimeManager:
             for sb in sbs_to_close:
                 with contextlib.suppress(Exception):
                     await sb.close()
+            if sbs_to_close:
+                async with self.pool.lock:
+                    self.maybe_schedule_warm_refill_locked()
 
         task: asyncio.Task[None] = asyncio.create_task(_close())
         entry.register_cleanup_task(task)
@@ -831,6 +855,8 @@ class EnvRuntimeManager:
                     for sb in sbs.values():
                         with contextlib.suppress(Exception):
                             await sb.close()
+                    async with self.pool.lock:
+                        self.maybe_schedule_warm_refill_locked()
 
             rb_task = asyncio.create_task(_rollback_prepare())
             entry.register_cleanup_task(rb_task)
@@ -1119,7 +1145,6 @@ class EnvRuntimeManager:
         env_to_close: Any | None,
         env_layers: tuple[Any, ...],
         sandboxes: Sequence[Sandbox] = (),
-        refill_warm: bool = False,
     ) -> None:
         """Keep ``entry`` in ``RELEASING`` until a stuck worker thread exits, then close."""
         sbs_to_close = tuple(sandboxes)
@@ -1152,18 +1177,9 @@ class EnvRuntimeManager:
                             exc_info=True,
                         )
             finally:
-                became_free = False
                 async with self.pool.lock:
                     if entry.state is _EnvState.RELEASING and not entry.is_busy:
-                        entry.state = _EnvState.FREE
-                        became_free = True
-                if (
-                    became_free
-                    and refill_warm
-                    and not self.closed
-                    and self.warm_size > 0
-                ):
-                    self.schedule_warm_refill()
+                        self.pool.mark_entry_free_locked(entry)
 
         task: asyncio.Task[None] = asyncio.create_task(_finish_when_idle())
         self.deferred_releases.add(task)
@@ -1191,7 +1207,6 @@ class EnvRuntimeManager:
                 )
 
         keep_releasing_until_idle = False
-        needs_refill = False
         try:
             # Phase 1: actively cancel async tasks, kill running sandbox commands, and
             # interrupt blocking env work (ProcessEnv child kill or cooperative request_stop).
@@ -1383,10 +1398,6 @@ class EnvRuntimeManager:
                     deferred_env = env_to_close
 
             can_recycle = td.can_recycle and not self.sandbox_requires_task_start
-            can_refill = (
-                td.sandbox_mode is SandboxMode.INJECT
-                and not self.sandbox_requires_task_start
-            )
             if not drained:
                 keep_releasing_until_idle = True
                 deferred_sbs = (*retired_host_sbs, *td.sandboxes.values())
@@ -1395,9 +1406,6 @@ class EnvRuntimeManager:
                     env_to_close=deferred_env,
                     env_layers=env_layers if deferred_env is not None else (),
                     sandboxes=deferred_sbs,
-                    refill_warm=bool(
-                        td.sandboxes and can_refill and self.warm_size > 0
-                    ),
                 )
                 retired_host_sbs.clear()
                 return
@@ -1437,15 +1445,11 @@ class EnvRuntimeManager:
                         await sb.close()
                     except BaseException as exc:
                         _record_close_error(exc)
-                    if can_refill and not self.closed and self.warm_size > 0:
-                        needs_refill = True
         finally:
             if not keep_releasing_until_idle:
                 async with self.pool.lock:
                     if td.entry.state is _EnvState.RELEASING:
-                        td.entry.state = _EnvState.FREE
-                if needs_refill and not self.closed and self.warm_size > 0:
-                    self.schedule_warm_refill()
+                        self.pool.mark_entry_free_locked(td.entry)
 
     def spawn_teardown_task(
         self,
@@ -1738,8 +1742,6 @@ class EnvRuntimeManager:
                         env_layers=displaced_layers,
                         sandboxes=displaced_sbs,
                     )
-                    if displaced_sbs and not self.closed and self.warm_size > 0:
-                        self.schedule_warm_refill()
                 if not still_valid:
                     await self.close_uncommitted_runtime(
                         entry,

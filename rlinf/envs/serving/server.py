@@ -1327,8 +1327,9 @@ class EnvServer(Generic[EnvT]):
             get_spec_meta=lambda: self._meta.get("spec"),
             build_runtime_payload=self._entry_runtime_payload,
         )
+        encoded_obs, obs_meta = self._encode_tool_result_obs(obs)
         return {
-            "obs": obs,
+            "obs": encoded_obs,
             "info": info,
             "client_id": client_id,
             "env_index": entry.env_index,
@@ -1337,22 +1338,15 @@ class EnvServer(Generic[EnvT]):
                 **self._meta,
                 "num_envs": entry.num_envs,
             },
+            **obs_meta,
             **runtime_info,
         }
 
     @staticmethod
-    def _encode_step_reply(result: Any, *, chunk: bool = False) -> dict[str, Any]:
+    def _encode_tool_result_obs(obs: Any) -> tuple[Any, dict[str, Any]]:
         """Serialize ``ToolResult`` observations so JSON/msgpack codecs preserve them."""
-        if not (isinstance(result, tuple) and result):
-            return {"result": result}
-        obs = result[0]
-        if not chunk:
-            if isinstance(obs, ToolResult):
-                return {
-                    "result": (obs.to_dict(), *result[1:]),
-                    "obs_kind": "tool_result",
-                }
-            return {"result": result}
+        if isinstance(obs, ToolResult):
+            return obs.to_dict(), {"obs_kind": "tool_result"}
         if isinstance(obs, list) and any(isinstance(item, ToolResult) for item in obs):
             indices: list[int] = []
             encoded: list[Any] = []
@@ -1362,12 +1356,21 @@ class EnvServer(Generic[EnvT]):
                     encoded.append(item.to_dict())
                 else:
                     encoded.append(item)
-            return {
-                "result": (encoded, *result[1:]),
+            return encoded, {
                 "obs_kind": "tool_result_list",
                 "obs_tool_result_indices": indices,
             }
-        return {"result": result}
+        return obs, {}
+
+    @classmethod
+    def _encode_step_reply(cls, result: Any) -> dict[str, Any]:
+        """Serialize a ``step`` / ``chunk_step`` tuple, encoding any ``ToolResult`` obs."""
+        if not (isinstance(result, tuple) and result):
+            return {"result": result}
+        encoded_obs, obs_meta = cls._encode_tool_result_obs(result[0])
+        if not obs_meta:
+            return {"result": result}
+        return {"result": (encoded_obs, *result[1:]), **obs_meta}
 
     async def _handle_step(self, payload: Any) -> dict[str, Any]:
         body, client_id, env_index = self._pool.parse_client_request(payload)
@@ -1433,7 +1436,7 @@ class EnvServer(Generic[EnvT]):
             result = await snap.entry.call(chunk_fn, step_actions)
             snap.entry.step_count += 1
             snap.entry.paused = False
-            return self._encode_step_reply(result, chunk=True)
+            return self._encode_step_reply(result)
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
 

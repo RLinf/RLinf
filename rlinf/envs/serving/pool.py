@@ -348,6 +348,13 @@ class EnvPool:
         self.server_cancelled_tasks: set[asyncio.Task[Any]] = set()
         self.reaper_task: asyncio.Task[None] | None = None
         self.closed: bool = False
+        self.on_entry_freed: Callable[[], None] | None = None
+
+    def mark_entry_free_locked(self, entry: _HostedEnv) -> None:
+        """Transition ``entry`` to ``FREE`` under ``lock`` and notify any listener."""
+        entry.state = _EnvState.FREE
+        if self.on_entry_freed is not None:
+            self.on_entry_freed()
 
     def init_envs(
         self,
@@ -747,7 +754,7 @@ class EnvPool:
             and not tasks_to_cancel
             and not entry.is_busy
         ):
-            entry.state = _EnvState.FREE
+            self.mark_entry_free_locked(entry)
             return None
         entry.state = _EnvState.RELEASING
         return _EnvTeardown(

@@ -15282,9 +15282,9 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 assert await dc.call_tool("ping", {"x": 4}) == 5
 
         class _MultiImageRLAgentEnv(AgentEnv):
-            def setup(self, sample: dict[str, Any]) -> str:
+            def setup(self, sample: dict[str, Any]) -> ToolResult:
                 del sample
-                return "ready"
+                return ToolResult.image(b"init_cam", text="ready")
 
             @tool
             def move(self, dx: float) -> ToolResult:
@@ -15308,7 +15308,10 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
             # across both call_tool() and AgentEnv.step({"tool": ...}) (F5).
             for transport in ("auto", "http-json", "http-msgpack"):
                 async with EnvClient(rl_srv.url, transport=transport) as rc:
-                    await rc.reset()
+                    reset_obs, _ = await rc.reset()
+                    assert isinstance(reset_obs, ToolResult)
+                    assert reset_obs.raw_images() == [b"init_cam"]
+                    assert reset_obs.content[0]["text"] == "ready"
                     tool_res = await rc.call_tool("move", {"dx": 0.25})
                     assert isinstance(tool_res, ToolResult)
                     assert tool_res.content[1]["data"] == b"cam_left"
@@ -16166,7 +16169,6 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                 env_to_close=None,
                 env_layers=(),
                 sandboxes=(sb_popped,),
-                refill_warm=True,
             )
             await asyncio.sleep(0.05)
             assert f3_srv.warm_count == 0
@@ -16430,6 +16432,159 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
                     await s3.close()
                     await s2.close()
 
+        # 2b. Mid-init env.__init__ failure and mid-init cancel_group both replenish
+        # the warm pool after closing the popped warm sandbox.
+        fail_once = {"failed": False}
+
+        class _FailOnceInitEnv(AgentEnv):
+            required_sandboxes = ("default",)
+
+            def __init__(self) -> None:
+                super().__init__()
+                if not fail_once["failed"]:
+                    fail_once["failed"] = True
+                    raise RuntimeError("boom during init")
+
+            async def setup(self, sample=None):
+                del sample
+                return "ok", {}
+
+            async def evaluate(self, sample=None):
+                del sample
+                return EvalResult(reward=1.0, success=True)
+
+        async with EnvServer(
+            _FailOnceInitEnv,
+            num_envs=1,
+            warm_size=1,
+            sandbox=_CountingLocalSandbox(),
+        ) as fail_srv:
+            assert fail_srv.warm_count == 1
+            async with EnvClient(fail_srv.url) as root:
+                s = root.new_session()
+                try:
+                    with pytest.raises(RPCError, match="boom during init"):
+                        await s.reset()
+                    assert fail_srv.warm_count == 0
+                    await s.release()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and fail_srv.warm_count < 1:
+                        await asyncio.sleep(0.02)
+                    assert fail_srv.warm_count == 1
+                finally:
+                    await s.close()
+
+        init_started = threading.Event()
+        init_release = threading.Event()
+
+        class _BlockingInitEnv(AgentEnv):
+            required_sandboxes = ("default",)
+
+            def __init__(self) -> None:
+                super().__init__()
+                init_started.set()
+                init_release.wait(timeout=2.0)
+
+            async def setup(self, sample=None):
+                del sample
+                return "ok", {}
+
+            async def evaluate(self, sample=None):
+                del sample
+                return EvalResult(reward=1.0, success=True)
+
+        async with EnvServer(
+            _BlockingInitEnv,
+            num_envs=1,
+            warm_size=1,
+            sandbox=_CountingLocalSandbox(),
+        ) as cancel_init_srv:
+            assert cancel_init_srv.warm_count == 1
+            async with EnvClient(cancel_init_srv.url) as root:
+                s = root.new_session()
+                try:
+                    reset_task = asyncio.create_task(s.reset(group_id="g_mid_init"))
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and not init_started.is_set():
+                        await asyncio.sleep(0.01)
+                    assert init_started.is_set()
+                    assert cancel_init_srv.warm_count == 0
+                    cancel_task = asyncio.create_task(root.cancel_group("g_mid_init"))
+                    await asyncio.sleep(0.03)
+                    init_release.set()
+                    await cancel_task
+                    with pytest.raises((RPCError, asyncio.CancelledError)):
+                        await reset_task
+                    deadline = time.monotonic() + 3.0
+                    while (
+                        time.monotonic() < deadline and cancel_init_srv.warm_count < 1
+                    ):
+                        await asyncio.sleep(0.02)
+                    assert cancel_init_srv.warm_count == 1
+                finally:
+                    init_release.set()
+                    await s.close()
+
+        # 2c. Lost-wakeup guard: if a slot frees while an active refill task is closing
+        # an unkept warm sandbox (returning created == 0), _warm_refill_pending forces
+        # a follow-up fill pass instead of stranding warm_count at 0.
+        warm_start_entered = asyncio.Event()
+        allow_warm_start = asyncio.Event()
+        unkept_closing = asyncio.Event()
+        allow_unkept_close = asyncio.Event()
+        start_idx = {"n": 0}
+
+        class _SlowCloseOnFirstWarmSandbox(LocalSandbox):
+            def __init__(self) -> None:
+                super().__init__()
+                self._start_seq = 0
+
+            def clone(self):
+                return _SlowCloseOnFirstWarmSandbox()
+
+            async def start(self, manifest=None, spec=None):
+                start_idx["n"] += 1
+                self._start_seq = start_idx["n"]
+                if self._start_seq == 1:
+                    warm_start_entered.set()
+                    await allow_warm_start.wait()
+                return await super().start(manifest, spec)
+
+            async def close(self):
+                if self._start_seq == 1:
+                    unkept_closing.set()
+                    await allow_unkept_close.wait()
+                await super().close()
+
+        async with EnvServer(
+            ShellEnv,
+            num_envs=1,
+            warm_size=1,
+            warm_background=True,
+            warm_concurrency=2,
+            sandbox=_SlowCloseOnFirstWarmSandbox(),
+        ) as wakeup_srv:
+            await asyncio.wait_for(warm_start_entered.wait(), timeout=2.0)
+            async with EnvClient(wakeup_srv.url) as root:
+                s = root.new_session()
+                try:
+                    # Cold-start slot 0 while background warm idx=1 is still booting so
+                    # idx=1 becomes unkept when it finishes and enters close().
+                    await s.reset()
+                    allow_warm_start.set()
+                    await asyncio.wait_for(unkept_closing.wait(), timeout=2.0)
+                    # Free slot 0 while warm_refill_task is blocked closing unkept idx=1.
+                    await s.close_env()
+                    allow_unkept_close.set()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline and wakeup_srv.warm_count < 1:
+                        await asyncio.sleep(0.02)
+                    assert wakeup_srv.warm_count == 1
+                finally:
+                    allow_warm_start.set()
+                    allow_unkept_close.set()
+                    await s.close()
+
     asyncio.run(_run())
 
     # 3. Top-level env.device propagates through EnvServer.from_cfg for both OmegaConf
@@ -16510,3 +16665,7 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
                     },
                 }
             )
+        with pytest.raises(ValueError, match="timeout_s"):
+            EnvClient("http://127.0.0.1:1", timeout_s=bad_timeout)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="timeout_s"):
+            EnvClient._validate_timeout_s(bad_timeout)

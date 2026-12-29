@@ -343,6 +343,11 @@ class Env(ABC, metaclass=EnvMeta):
             return self._pack_chunk_steps(results)
         for action in step_actions[1:]:
             step_out = self.step(action)
+            if inspect.isawaitable(step_out):
+                raise TypeError(
+                    f"Expected synchronous step() result in {type(self).__name__}.chunk_step(), "
+                    f"got awaitable {type(step_out).__name__}."
+                )
             results.append(step_out)
             if step_out[2] or step_out[3]:
                 break

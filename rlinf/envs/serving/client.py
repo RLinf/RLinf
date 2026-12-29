@@ -306,9 +306,7 @@ class EnvClient(Generic[EnvT]):
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
-        self._timeout_s: float | None = (
-            float(timeout_s) if timeout_s is not None else None
-        )
+        self._timeout_s: float | None = self._validate_timeout_s(timeout_s)
         self._heartbeat_interval_s: float | None = (
             float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
         )
@@ -1577,17 +1575,26 @@ class EnvClient(Generic[EnvT]):
         )
         return self
 
+    @staticmethod
+    def _validate_timeout_s(timeout_s: Any) -> float | None:
+        if timeout_s is None:
+            return None
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise ValueError(
+                f"Expected finite positive timeout_s or None, got {timeout_s!r}."
+            )
+        return float(timeout_s)
+
     def _resolve_call_timeout(self, timeout_s: float | None) -> float | None:
         """Resolve an optional per-call HTTP timeout against the client default."""
         if timeout_s is None:
             return self._timeout_s
-        if (
-            isinstance(timeout_s, bool)
-            or not isinstance(timeout_s, (int, float))
-            or timeout_s <= 0
-        ):
-            raise ValueError(f"Expected positive timeout_s or None, got {timeout_s!r}.")
-        return float(timeout_s)
+        return self._validate_timeout_s(timeout_s)
 
     async def reset(
         self,
@@ -1688,7 +1695,7 @@ class EnvClient(Generic[EnvT]):
             self._meta = merge_env_meta(self._meta, reply["meta"])
         if self._allocation is alloc:
             self._allocation = alloc.with_runtime_info(reply)
-        return reply["obs"], reply["info"]
+        return self._decode_tool_result_obs(reply["obs"], reply), reply["info"]
 
     async def _post_op(
         self,
@@ -1721,29 +1728,33 @@ class EnvClient(Generic[EnvT]):
             raise
 
     @staticmethod
-    def _decode_step_reply(reply: Mapping[str, Any]) -> Any:
+    def _decode_tool_result_obs(obs: Any, reply: Mapping[str, Any]) -> Any:
         """Reconstruct ``ToolResult`` observations encoded by ``EnvServer``."""
-        result = reply["result"]
         obs_kind = reply.get("obs_kind")
-        if not (obs_kind and isinstance(result, (tuple, list)) and result):
-            return result
-        if obs_kind == "tool_result" and isinstance(result[0], Mapping):
-            return (ToolResult.from_dict(result[0]), *result[1:])
-        if obs_kind == "tool_result_list" and isinstance(result[0], list):
+        if obs_kind == "tool_result" and isinstance(obs, Mapping):
+            return ToolResult.from_dict(obs)
+        if obs_kind == "tool_result_list" and isinstance(obs, list):
             raw_indices = reply.get("obs_tool_result_indices")
             indices = (
                 set(raw_indices)
                 if isinstance(raw_indices, (list, tuple))
-                else set(range(len(result[0])))
+                else set(range(len(obs)))
             )
-            obs_list = [
+            return [
                 ToolResult.from_dict(item)
                 if idx in indices and isinstance(item, Mapping)
                 else item
-                for idx, item in enumerate(result[0])
+                for idx, item in enumerate(obs)
             ]
-            return (obs_list, *result[1:])
-        return result
+        return obs
+
+    @classmethod
+    def _decode_step_reply(cls, reply: Mapping[str, Any]) -> Any:
+        """Reconstruct ``ToolResult`` observations inside a ``step`` / ``chunk_step`` reply."""
+        result = reply["result"]
+        if not (reply.get("obs_kind") and isinstance(result, (tuple, list)) and result):
+            return result
+        return (cls._decode_tool_result_obs(result[0], reply), *result[1:])
 
     async def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
         """Step the allocated environment with ``action``."""
