@@ -113,7 +113,6 @@ from rlinf.utils.http_client import no_proxy_env  # noqa: E402
 from rlinf.workers.agent.agent_loop import (  # noqa: E402
     AgentLoopOutput,
     GroupDiscarded,
-    MultiAgentLoopCore,
     MultiAgentLoopOutput,
     MultiAgentLoopWorker,
 )
@@ -837,8 +836,70 @@ class TestSessionServerConfig:
             cfg_mod.validate_async_agent_cfg(bad_fsdp_is)
 
 
+class _AssemblyProbeMultiAgentWorker(MultiAgentLoopWorker):
+    """Real Ray MultiAgentLoopWorker used for assembly parity verification."""
+
+    async def run_one_query(self, input_ids, answer=None):
+        return MultiAgentLoopOutput(single_turn_outputs=[])
+
+    def compute_rollout_result(self, task_results, extra_fields_train):
+        return self.get_rollout_result(
+            task_results, None, None, None, extra_fields_train
+        )
+
+
+def _save_tiny_agent_tokenizer(base_dir) -> str:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    tok = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, "hi": 2}, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="<unk>",
+        pad_token="<pad>",
+        eos_token="<pad>",
+    ).save_pretrained(str(base_dir))
+    return str(base_dir)
+
+
+def _compute_reference_rollout_result(
+    cluster, tmp_path, task_results, extra_fields_train
+):
+    tok_dir = _save_tiny_agent_tokenizer(tmp_path / "tok")
+    wg = _AssemblyProbeMultiAgentWorker.create_group(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "agentloop": {"print_outputs": False},
+                "rollout": {
+                    "return_logprobs": True,
+                    "model": {"model_path": tok_dir, "trust_remote_code": False},
+                },
+            }
+        ),
+        None,
+    ).launch(
+        cluster=cluster,
+        name=f"probe_asm_agent_{uuid.uuid4().hex[:8]}",
+        placement_strategy=NodePlacementStrategy([0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        return (
+            wg.execute_on(0)
+            .compute_rollout_result(task_results, extra_fields_train)
+            .wait()[0]
+        )
+    finally:
+        wg.shutdown()
+
+
 class TestAssembly:
-    def test_assembled_result_matches_get_rollout_result(self):
+    def test_assembled_result_matches_get_rollout_result(self, cluster, tmp_path):
         """Constructed call records assemble to the agent loop's result.
 
         Trajectory 0 has two turns, the first kept shorter than the engine
@@ -933,16 +994,8 @@ class TestAssembly:
                 single_turn_outputs=[agent_output(traj1_turn0, 8, 0.4)]
             ),
         ]
-        worker = MultiAgentLoopCore(
-            OmegaConf.create(
-                {
-                    "agentloop": {"print_outputs": False},
-                    "rollout": {"return_logprobs": True},
-                }
-            )
-        )
-        reference = worker.get_rollout_result(
-            task_results, None, None, None, {"idx_to_sub_traj": [0, 0, 0]}
+        reference = _compute_reference_rollout_result(
+            cluster, tmp_path, task_results, {"idx_to_sub_traj": [0, 0, 0]}
         )
 
         assembled = assemble_group_payload(
@@ -2375,7 +2428,7 @@ class TestChatCompletions:
         assert second.status_code == 409, second.text
 
 
-class ChatCompletionsTestLoopWorker(MultiAgentLoopCore):
+class ChatCompletionsTestLoopWorker(MultiAgentLoopWorker):
     """The minimal agent loop the chat completions endpoint needs.
 
     It overrides the hook and nothing else: the group runner opens each
@@ -2451,7 +2504,9 @@ class ChatCompletionsTestLoopWorker(MultiAgentLoopCore):
 class TestChatCompletionsAgentLoop:
     """The hook drives the chat endpoint; the runner does the rest."""
 
-    def test_two_turns_are_delivered_with_extra_fields(self, chat_env):
+    def test_two_turns_are_delivered_with_extra_fields(
+        self, cluster, chat_env, tmp_path
+    ):
         env = chat_env
         # Every conversation opens with a tool call and closes with the
         # answer, whichever order the trajectories interleave in.
@@ -2462,44 +2517,51 @@ class TestChatCompletionsAgentLoop:
         request = next_request(env)
         group_id = request.group_ids[0]
 
-        worker = ChatCompletionsTestLoopWorker(
-            validate_session_server_cfg(
-                OmegaConf.create(
-                    {
-                        "agentloop": {"max_turns": 2, "print_outputs": False},
-                        "session_server": {"enable": False},
-                        "data": {"max_prompt_length": 512},
-                        "runner": {"seq_length": 1024},
-                        "rollout": {"return_logprobs": False},
-                    }
-                )
-            ),
-            rank=0,
-            cluster_node_rank=0,
+        tok_dir = _save_tiny_agent_tokenizer(tmp_path / "chat_tok")
+        worker_cfg = validate_session_server_cfg(
+            OmegaConf.create(
+                {
+                    "agentloop": {"max_turns": 2, "print_outputs": False},
+                    "session_server": {"enable": False},
+                    "data": {"max_prompt_length": 512},
+                    "runner": {"seq_length": 1024, "task_type": "reasoning"},
+                    "rollout": {
+                        "return_logprobs": False,
+                        "model": {"model_path": tok_dir, "trust_remote_code": False},
+                    },
+                }
+            )
         )
-        worker.init_worker(
-            None,
-            None,
-            {},
-            {},
-            None,
-            session_proxy=_make_http_proxy(
-                [env.base_url],
-                request_timeout_s=30.0,
-                keepalive_timeout_s=4.0,
-            ),
+        wg = ChatCompletionsTestLoopWorker.create_group(worker_cfg, None).launch(
+            cluster=cluster,
+            name=f"chat_loop_{uuid.uuid4().hex[:8]}",
+            placement_strategy=NodePlacementStrategy([0]),
+            disable_distributed_log=True,
+            failover=False,
         )
-
-        asyncio.run(
-            worker.run_agentloop_rollout_group(
+        try:
+            wg.init_worker(
+                None,
+                None,
+                {},
+                {},
+                None,
+                session_proxy=_make_http_proxy(
+                    [env.base_url],
+                    request_timeout_s=30.0,
+                    keepalive_timeout_s=4.0,
+                ),
+            ).wait()
+            wg.execute_on(0).run_agentloop_rollout_group(
                 request.input_ids[0],
                 request.answers[0],
                 GROUP_SIZE,
                 env.rollout,
                 group_id,
                 TASK_NAME,
-            )
-        )
+            ).wait()
+        finally:
+            wg.shutdown()
 
         env.buffer.release_batch(version=0).wait()
         delivery = poll_channel(env.rollout)
