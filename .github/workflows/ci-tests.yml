@@ -27,6 +27,7 @@ jobs:
       docker_filter: ${{ steps.payloads.outputs.docker_filter }}
       shared_filter: ${{ steps.filter.outputs.shared_filter }}
       embodied_filter: ${{ steps.payloads.outputs.embodied_filter }}
+      mps_filter: ${{ steps.payloads.outputs.mps_filter }}
       agent_reason_filter: ${{ steps.payloads.outputs.agent_reason_filter }}
       sft_filter: ${{ steps.payloads.outputs.sft_filter }}
       offline_rl_filter: ${{ steps.payloads.outputs.offline_rl_filter }}
@@ -486,10 +487,12 @@ jobs:
             embodied_ascend: &embodied_ascend
               - '.github/scripts/ascend_ci_workspace.sh'
               - 'requirements/embodied/models/ascend/**'
-            embodied_mps: &embodied_mps
+            mps_filter: &mps
+              - *embodied_all
+              - '.github/workflows/mps-e2e-tests.yml'
+              - 'rlinf/envs/sim/maniskill/**'
+              - 'rlinf/models/embodiment/mlp_policy/**'
               - 'toolkits/auto_mps_tuning/**'
-              - 'rlinf/scheduler/hardware/accelerators/nvidia_gpu.py'
-              - 'rlinf/scheduler/hardware/accelerators/nvidia_mps.py'
               - 'examples/embodiment/config/*mps*.yaml'
               - 'tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml'
 
@@ -531,7 +534,6 @@ jobs:
               - *embodied_mlp_cnn
               - *embodied_sglang
               - *embodied_ascend
-              - *embodied_mps
 
             toolkits_no_ci_filter: &toolkits_no_ci
               - 'toolkits/standalone_eval_scripts/**'
@@ -1014,6 +1016,7 @@ jobs:
               - *docker
               - *shared
               - *embodied
+              - *mps
               - *agent
               - *sft
               - *offline_rl
@@ -1081,6 +1084,7 @@ jobs:
           UNIT_TEST_FILTER: ${{ steps.filter.outputs.unit_test_filter }}
           AGENT_REASON_FILTER: ${{ steps.filter.outputs.agent_reason_filter }}
           EMBODIED_FILTER: ${{ steps.filter.outputs.embodied_filter }}
+          MPS_FILTER: ${{ steps.filter.outputs.mps_filter }}
           SFT_FILTER: ${{ steps.filter.outputs.sft_filter }}
           OFFLINE_RL_FILTER: ${{ steps.filter.outputs.offline_rl_filter }}
           SCHEDULER_TEST_FILTER: ${{ steps.filter.outputs.scheduler_test_filter }}
@@ -1167,7 +1171,6 @@ jobs:
           EMBODIED_MLP_CNN: ${{ steps.filter.outputs.embodied_mlp_cnn }}
           EMBODIED_SGLANG: ${{ steps.filter.outputs.embodied_sglang }}
           EMBODIED_ASCEND: ${{ steps.filter.outputs.embodied_ascend }}
-          EMBODIED_MPS: ${{ steps.filter.outputs.embodied_mps }}
 
           SCHEDULER_ALL: ${{ steps.filter.outputs.scheduler_all }}
           SCHEDULER_AUTO_PLACEMENT: ${{ steps.filter.outputs.scheduler_auto_placement }}
@@ -1197,6 +1200,7 @@ jobs:
               "unit_test_filter": suite_flag("UNIT_TEST_FILTER"),
               "agent_reason_filter": suite_flag("AGENT_REASON_FILTER"),
               "embodied_filter": suite_flag("EMBODIED_FILTER"),
+              "mps_filter": suite_flag("MPS_FILTER"),
               "sft_filter": suite_flag("SFT_FILTER"),
               "offline_rl_filter": suite_flag("OFFLINE_RL_FILTER"),
               "scheduler_test_filter": suite_flag("SCHEDULER_TEST_FILTER"),
@@ -1290,7 +1294,6 @@ jobs:
                   "mlp_cnn": flag("EMBODIED_MLP_CNN"),
                   "sglang": flag("EMBODIED_SGLANG"),
                   "ascend": flag("EMBODIED_ASCEND"),
-                  "mps": flag("EMBODIED_MPS"),
               },
               "scheduler_filters": {
                   "all": all_flag("SCHEDULER_ALL"),
@@ -1406,6 +1409,11 @@ jobs:
     with:
       filters: ${{ needs.check-changes.outputs.embodied_filters }}
 
+  mps-e2e-tests:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.mps_filter == 'true'
+    uses: ./.github/workflows/mps-e2e-tests.yml
+
   # =============================================== sft e2e tests ====================================================
 
   sft-e2e-tests:
@@ -1441,6 +1449,7 @@ jobs:
       unit-tests,
       agent-reason-e2e-tests,
       embodied-e2e-tests,
+      mps-e2e-tests,
       sft-e2e-tests,
       offline-rl-e2e-tests,
       scheduler-tests

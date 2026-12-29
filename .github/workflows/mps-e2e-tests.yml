@@ -1,0 +1,44 @@
+name: MPS End-to-End Tests
+
+on:
+  workflow_call:
+
+jobs:
+  maniskill-ppo-mlp-mps:
+    runs-on: embodied
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env maniskill_libero
+
+      - name: Tune ManiSkill PPO MLP quotas
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          .venv/bin/python toolkits/auto_mps_tuning/tuning.py \
+            --warmup-windows 1 --measure-windows 1 --window-chunks 2 \
+            --validation-warmup-windows 1 --validation-windows 1 \
+            --min-percentage 90 --max-trials 3 \
+            --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps \
+            runner.logger.log_path=../results
+
+      - name: Train with the tuning recommendation
+        timeout-minutes: 10
+        run: |
+          unset PYTHONPATH
+          .venv/bin/python toolkits/auto_mps_tuning/launch.py \
+            --recommendation ../results/mps_tuning/recommendation.json -- \
+            rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results

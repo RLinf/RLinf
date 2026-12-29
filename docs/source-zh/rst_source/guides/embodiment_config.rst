@@ -580,18 +580,17 @@ actor
 Cluster MPS 配置
 ----------------
 
-在 ``cluster.mps`` 下配置的可选单节点 NVIDIA MPS GPU 共享。配额调优方法、可运行示例与使用限制详见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
+通过 ``cluster.mps`` 让指定的 worker 组连接已有的单节点 NVIDIA MPS 服务。启动示例和调优方法见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
 
-.. code:: yaml
+.. code-block:: yaml
 
-  cluster:
-    num_nodes: 1
-    mps:
-      enabled: false
-      worker_groups:
-        EnvGroup: 100
-        RolloutGroup: 100
-      log_dir: null
+   cluster:
+     num_nodes: 1
+     mps:
+       pipe_directory: /tmp/rlinf-mps
+       worker_groups:
+         EnvGroup: 100
+         RolloutGroup: 89
 
 .. list-table::
    :header-rows: 1
@@ -599,9 +598,9 @@ Cluster MPS 配置
 
    * - 参数
      - 说明
-   * - ``enabled``
-     - 是否在单节点 NVIDIA GPU 集群上启用托管 MPS GPU 共享（默认 ``false``）。
+   * - ``pipe_directory``
+     - 填写正在运行的 MPS 服务所用管道目录的绝对路径。
    * - ``worker_groups``
-     - 显式 worker 组名到 SM 百分比上限（1–100，或 ``null`` 表示 100）的映射，或默认均为 100 的组名列表。
-   * - ``log_dir``
-     - 可选的 MPS 服务端日志目录；省略时默认为 ``<runner.logger.log_path>/mps``。
+     - 按组名为每个进程设置活跃线程百分比上限，取值为 1 至 100。只列出组名或将某组的值设为 ``null`` 时，对应的进程使用 100% 上限。
+   * - ``enabled``
+     - 可选。填好管道路径和组名后默认启用。设为 ``false`` 或省略整个 ``cluster.mps`` 时，RLinf 不注入 MPS 环境变量。

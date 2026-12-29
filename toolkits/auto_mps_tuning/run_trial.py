@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import hydra
+import ray
 import torch.multiprocessing as mp
 from omegaconf import DictConfig
 
@@ -37,6 +38,7 @@ from rlinf.scheduler import Cluster  # noqa: E402
 from rlinf.utils.placement import EmbodiedComponentPlacement  # noqa: E402
 from rlinf.workers.env.env_worker import EnvWorker  # noqa: E402
 from rlinf.workers.rollout.utils import get_rollout_backend_worker  # noqa: E402
+from toolkits.auto_mps_tuning.mps import attached_client_pids  # noqa: E402
 
 WARMUP_WINDOWS_ENV = "RLINF_MPS_TRIAL_WARMUP_WINDOWS"
 MEASURE_WINDOWS_ENV = "RLINF_MPS_TRIAL_MEASURE_WINDOWS"
@@ -170,9 +172,25 @@ def main(cfg: DictConfig) -> None:
             reward=None,
         )
         runner.init_workers()
+        if cfg.cluster.mps.enabled:
+            # Each calibration trial owns a private pipe with just these two groups.
+            expected = sum(
+                component_placement.get_world_size(name) for name in ("env", "rollout")
+            )
+            clients = attached_client_pids(
+                {
+                    **os.environ,
+                    "CUDA_MPS_PIPE_DIRECTORY": cfg.cluster.mps.pipe_directory,
+                },
+                exclude=set(),
+            )
+            if len(clients) != expected:
+                raise RuntimeError(
+                    f"Expected {expected} MPS clients for env/rollout, found {len(clients)}"
+                )
         runner.run()
     finally:
-        cluster.close_runtime()
+        ray.shutdown()
 
 
 if __name__ == "__main__":

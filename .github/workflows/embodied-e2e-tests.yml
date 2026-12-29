@@ -11,7 +11,7 @@ on:
 
 jobs:
   embodied-mlp-sac-maniskill-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).mps == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -68,13 +68,6 @@ jobs:
         run: |
           unset PYTHONPATH
           rlinf train tests/e2e_tests/embodied/maniskill_ppo_openvla.yaml
-
-      - name: ManiSkill PPO MLP MPS test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          .venv/bin/python toolkits/auto_mps_tuning/tuning.py --warmup-windows 1 --measure-windows 1 --window-chunks 2 --validation-warmup-windows 1 --validation-windows 1 --min-percentage 90 --max-trials 3 --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps
-          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
 
       - name: Clean up
         if: always()

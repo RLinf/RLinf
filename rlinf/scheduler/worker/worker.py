@@ -14,7 +14,6 @@
 
 import asyncio
 import collections
-import contextvars
 import ctypes
 import functools
 import inspect
@@ -144,26 +143,6 @@ class WorkerCMDResponse:
     error: Optional[str] = None
 
 
-_INIT_WORKER_VERIFYING: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "_INIT_WORKER_VERIFYING", default=False
-)
-
-
-@contextmanager
-def _verify_outer_init(worker: Any):
-    """Run an optional worker post-init verifier once after outermost init_worker."""
-    verifier = worker._init_verifier if isinstance(worker, Worker) else None
-    if verifier is None or _INIT_WORKER_VERIFYING.get():
-        yield
-        return
-    token = _INIT_WORKER_VERIFYING.set(True)
-    try:
-        yield
-        verifier()
-    finally:
-        _INIT_WORKER_VERIFYING.reset(token)
-
-
 class WorkerMeta(type):
     """Metaclass to capture failures in worker classes."""
 
@@ -194,9 +173,6 @@ class WorkerMeta(type):
             @functools.wraps(func)
             def sync_func(*args, **kwargs):
                 try:
-                    if func_name == "init_worker":
-                        with _verify_outer_init(args[0] if args else None):
-                            return func(*args, **kwargs)
                     return func(*args, **kwargs)
                 except SystemExit:
                     # Catch SystemExit and log the error
@@ -207,9 +183,6 @@ class WorkerMeta(type):
             @functools.wraps(func)
             async def async_func(*args, **kwargs):
                 try:
-                    if func_name == "init_worker":
-                        with _verify_outer_init(args[0] if args else None):
-                            return await func(*args, **kwargs)
                     return await func(*args, **kwargs)
                 except SystemExit:
                     # Catch SystemExit and log the error
@@ -448,7 +421,6 @@ class Worker(metaclass=WorkerMeta):
     accelerator_type = AcceleratorUtil.get_accelerator_type()
     torch_platform = AcceleratorUtil.get_torch_platform(accelerator_type)
     torch_device_type = AcceleratorUtil.get_device_type(accelerator_type)
-    _init_verifier: Optional[Callable[[], None]] = None
 
     def __new__(cls, *args, **kwargs):
         """Create a new instance of the Worker class."""
@@ -491,7 +463,6 @@ class Worker(metaclass=WorkerMeta):
         Worker.torch_device_type = AcceleratorUtil.get_device_type(
             self._accelerator_type
         )
-        self._init_verifier = AcceleratorUtil.get_init_verifier(self._accelerator_type)
         Worker.torch_platform = AcceleratorUtil.get_torch_platform(
             self._accelerator_type
         )

@@ -616,20 +616,18 @@ using LIBERO-10 as an example.
 Cluster MPS Configuration
 -------------------------
 
-Optional single-node NVIDIA MPS GPU sharing configured under ``cluster.mps``.
-See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>` for quota tuning,
-runnable examples, and constraints.
+Connect selected worker groups to an existing single-node NVIDIA MPS service.
+See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>` for setup and tuning.
 
-.. code:: yaml
+.. code-block:: yaml
 
-  cluster:
-    num_nodes: 1
-    mps:
-      enabled: false
-      worker_groups:
-        EnvGroup: 100
-        RolloutGroup: 100
-      log_dir: null
+   cluster:
+     num_nodes: 1
+     mps:
+       pipe_directory: /tmp/rlinf-mps
+       worker_groups:
+         EnvGroup: 100
+         RolloutGroup: 89
 
 .. list-table::
    :header-rows: 1
@@ -637,9 +635,9 @@ runnable examples, and constraints.
 
    * - Parameter
      - Description
-   * - ``enabled``
-     - Enable managed NVIDIA MPS GPU sharing on single-node NVIDIA GPU clusters (default ``false``).
+   * - ``pipe_directory``
+     - Absolute path to the running service's pipe directory.
    * - ``worker_groups``
-     - Mapping from explicit worker group names to SM percentage caps (1-100, or ``null`` for 100), or a list of group names defaulting to 100.
-   * - ``log_dir``
-     - Optional directory for MPS server logs; defaults to ``<runner.logger.log_path>/mps``.
+     - Map group names to per-process active thread limits from 1 to 100. A list of names or a ``null`` limit gives each affected worker a limit of 100%.
+   * - ``enabled``
+     - Optional. A configured pipe and worker groups enable MPS. Set this to ``false`` or omit ``cluster.mps`` to leave workers' MPS environment variables unchanged.

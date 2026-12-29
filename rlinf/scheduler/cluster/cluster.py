@@ -21,8 +21,6 @@ import socket
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
 from datetime import timedelta
 from enum import Enum
 from importlib.metadata import version
@@ -36,7 +34,7 @@ from packaging import version as vs
 from ray._private import ray_logging
 from ray.actor import ActorHandle
 
-from ..hardware.accelerators.accelerator import ClusterRuntime, ProfileConfig
+from ..hardware.accelerators.accelerator import ProfileConfig
 from .config import ClusterConfig, CollectiveConfig
 from .node import NodeGroupInfo, NodeInfo, NodeProbe
 from .utils import DistributedRayLogCollector
@@ -130,8 +128,7 @@ class PathEnvMergeMode(str, Enum):
 class Cluster:
     """A singleton class that manages the cluster resources for Ray workers."""
 
-    _cluster_cfg: Optional[ClusterConfig] = None
-    _runtime: Optional[ClusterRuntime] = None
+    _cluster_cfg: Optional[DictConfig] = None
 
     SYS_NAME = "RLinf"
     NAMESPACE = SYS_NAME
@@ -260,7 +257,7 @@ class Cluster:
 
     def __new__(cls, *args, **kwargs):  # noqa D417
         """Create a singleton class that manages the cluster resources for Ray workers."""
-        if not cls.has_initialized():
+        if not hasattr(cls, "_instance"):
             cls._instance = super().__new__(cls)
             cls._instance._has_initialized = False
         return cls._instance
@@ -268,19 +265,17 @@ class Cluster:
     def __init__(
         self,
         num_nodes: Optional[int] = None,
-        cluster_cfg: Optional[Mapping[str, Any]] = None,
+        cluster_cfg: Optional[DictConfig] = None,
         distributed_log_dir: Optional[str] = None,
     ):
         """Initialize the cluster.
 
         Args:
             num_nodes (int): The number of nodes in the cluster. When you wish to acquire the cluster instance in a processes other than the main driver process, do not pass this argument. Instead, use the `Cluster()` constructor without arguments. If num_nodes is 0, it will initialize the cluster with all ray-connected nodes.
-            cluster_cfg (Optional[Mapping[str, Any]]): The cluster's configuration dictionary. If set, num_nodes will be ignored and inferred from the config.
+            cluster_cfg (Optional[DictConfig]): The cluster's configuration dictionary. If set, num_nodes will be ignored and inferred from the config.
             distributed_log_dir (Optional[str]): Output directory for split logs. This must be provided when ``distributed_logging`` is True.
         """
         if self._has_initialized:
-            if cluster_cfg is not None:
-                ClusterConfig.check_runtime(self._cluster_cfg, cluster_cfg)
             return
         self._setup_logger()
         self._requested_num_nodes = 0
@@ -298,17 +293,12 @@ class Cluster:
                     )
                     break
                 except Cluster.NamespaceConflictError:
-                    self.close_runtime()
                     # Switch the namespace when multiple ray instances are created in the same node
                     self._ray_instance_count += 1
                     self._logger.info(
                         f"Ray namespace conflict detected. Retrying to initialize Cluster with a new namespace (attempt {self._ray_instance_count})."
                     )
                     Cluster.NAMESPACE = f"{Cluster.SYS_NAME}_{self._ray_instance_count}"
-                except BaseException:
-                    Cluster._instance = None
-                    self.close_runtime()
-                    raise
         else:
             try:
                 self._init_from_existing_managers()
@@ -323,34 +313,9 @@ class Cluster:
 
         self._has_initialized = True
 
-    @classmethod
-    @contextmanager
-    def initializing(
-        cls, cluster_cfg: Mapping[str, Any], distributed_log_dir: Optional[str]
-    ) -> Iterator["Cluster"]:
-        """Roll back only a runtime created for this validation attempt."""
-        existing = cls.has_initialized()
-        cluster = cls(cluster_cfg=cluster_cfg, distributed_log_dir=distributed_log_dir)
-        try:
-            yield cluster
-        except BaseException:
-            if not existing:
-                cluster.close_runtime()
-            raise
-
-    def close_runtime(self) -> None:
-        """Release the driver-owned runtime after its workers have exited."""
-        if self._runtime is not None and self._runtime.is_owner:
-            runtime, self._runtime = self._runtime, None
-            if self._has_initialized:
-                Cluster._instance = None
-            runtime.close()
-
     def __getstate__(self) -> dict:
         """Return a Ray/pickle-safe state."""
-        state = self.__dict__.copy()
-        state.pop("_runtime", None)
-        return state
+        return self.__dict__.copy()
 
     def __setstate__(self, state: dict) -> None:
         """Restore cluster state after unpickling."""
@@ -413,7 +378,7 @@ class Cluster:
     def _init_and_launch_managers(
         self,
         num_nodes: int,
-        cluster_cfg: Optional[Mapping[str, Any]],
+        cluster_cfg: Optional[DictConfig],
         distributed_log_dir: Optional[str],
     ):
         if ray.is_initialized():
@@ -456,11 +421,6 @@ class Cluster:
         )
         cluster_target_nodes = self._requested_num_nodes
 
-        if self._cluster_cfg is not None:
-            self._runtime = self._cluster_cfg.create_runtime()
-        if self._runtime is not None:
-            self._runtime.start(ray.shutdown)
-
         self._ray_code_sync_fragment, self._runtime_code_sync_strip_roots = (
             Cluster._prepare_ray_code_sync_runtime_env_fragment()
         )
@@ -500,9 +460,6 @@ class Cluster:
                 namespace=Cluster.NAMESPACE,
             )
             self._distributed_log_collector.start()
-        if self._runtime is not None:
-            collector = self._distributed_log_collector
-            self._runtime.on_ray_initialized(collector.stop if collector else None)
 
         # If num_nodes is 0, infer the number of nodes from the connected Ray cluster
         if cluster_target_nodes == 0:
@@ -599,10 +556,7 @@ class Cluster:
             # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
             sys.stdout.flush()
             sys.stderr.flush()
-            if self._runtime is not None:
-                self.close_runtime()
-                signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-            elif self._distributed_log_collector is not None:
+            if self._distributed_log_collector is not None:
                 self._distributed_log_collector.stop()
 
             if ray.is_initialized():
@@ -1062,8 +1016,8 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
-        if self._runtime is not None:
-            runtime_env_vars.update(self._runtime.worker_env(env_vars))
+        if self._cluster_cfg is not None and self._cluster_cfg.mps is not None:
+            runtime_env_vars.update(self._cluster_cfg.mps.worker_env(env_vars))
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment

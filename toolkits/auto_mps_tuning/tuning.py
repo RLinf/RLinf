@@ -19,15 +19,14 @@ import json
 import math
 import os
 import select
-import signal
+import shlex
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -41,16 +40,16 @@ if str(_REPO_ROOT) not in sys.path:
 os.environ.setdefault("REPO_PATH", str(_REPO_ROOT))
 os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment"))
 
-from rlinf.config import resolve_mps_config  # noqa: E402
-from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
+from rlinf.scheduler.cluster.utils import parse_rank_config  # noqa: E402
+from rlinf.utils.logging import get_logger  # noqa: E402
+from toolkits.auto_mps_tuning.mps import (  # noqa: E402
     check_mps_prerequisites,
-    component_placement_gpus,
     disabled_mps_environment,
-    gpu_inventory,
+    handle_signals,
     mps_daemon,
+    run_child,
     wait_for_mps_clients,
 )
-from rlinf.utils.logging import get_logger  # noqa: E402
 from toolkits.auto_mps_tuning.run_trial import (  # noqa: E402
     MEASURE_WINDOWS_ENV,
     WARMUP_WINDOWS_ENV,
@@ -163,34 +162,6 @@ def _validate_tuning_settings(
     return settings
 
 
-@contextmanager
-def _handle_tuning_signals() -> Iterator[None]:
-    """Convert SIGTERM to SystemExit(143) and shield teardown from repeat signals."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    prev_term = signal.getsignal(signal.SIGTERM)
-    prev_int = signal.getsignal(signal.SIGINT)
-
-    def _on_signal(signum: int, frame: Any) -> None:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        if callable(prev_int):
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if signum == signal.SIGTERM:
-            raise SystemExit(128 + signal.SIGTERM)
-        if callable(prev_int):
-            prev_int(signum, frame)
-
-    signal.signal(signal.SIGTERM, _on_signal)
-    if callable(prev_int):
-        signal.signal(signal.SIGINT, _on_signal)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, prev_term)
-        signal.signal(signal.SIGINT, prev_int)
-
-
 def _is_oom_log(log_path: Path) -> bool:
     """Return True when a trial log indicates a CUDA or host OOM failure."""
     try:
@@ -216,28 +187,6 @@ def _child_launch_environment(
     if repo_root not in parts:
         child_env["PYTHONPATH"] = os.pathsep.join([repo_root, *parts])
     return child_env
-
-
-def _run_child(
-    command: list[str],
-    env: dict[str, str],
-    *,
-    stdout: Any = None,
-    stderr: Any = None,
-    timeout: float | None = None,
-) -> int:
-    """Run a child process, sending SIGTERM before escalating to SIGKILL on unwind."""
-    with subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env) as process:
-        try:
-            return process.wait(timeout=timeout)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
 
 
 def quota_levels(sm_by_percentage: dict[int, int]) -> list[int]:
@@ -282,11 +231,10 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> dict[str, Any]:
 
 
 def discover_resources(
-    directory: Path, min_percentage: int, gpu_indices: Sequence[int] | None = None
+    directory: Path, min_percentage: int, devices: dict[str, str]
 ) -> dict[str, Any]:
     """Measure SM limits using fresh CUDA contexts in probe subprocesses."""
     directory.mkdir(parents=True, exist_ok=True)
-    devices = gpu_inventory(gpu_indices)
     probe_env = disabled_mps_environment(directory)
     probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())
     inventory = _probe(probe_env)["devices"]
@@ -438,6 +386,41 @@ def validate_pair(
     }
 
 
+def parse_placement_gpus(spec: object) -> tuple[int, ...] | None:
+    """Read GPU ranks before worker placement, with None for all and () for CPU."""
+    if isinstance(spec, Mapping):
+        if spec.get("node_group") == "node":
+            return ()
+        spec = spec.get("placement")
+    resources = []
+    for part in str(spec).split(","):
+        if not part.strip():
+            continue
+        rank, _, workers = part.partition(":")
+        if not rank.strip() or ":" in workers:
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        resources.append(rank.strip().lower())
+    if not resources:
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    try:
+        ranks = parse_rank_config(",".join(r for r in resources if r != "all"))
+    except (AssertionError, ValueError) as error:
+        raise ValueError(f"Invalid component placement {spec!r}: {error}") from error
+    return None if "all" in resources else tuple(ranks)
+
+
+def component_placement_gpus(
+    placements: Mapping[str, Any],
+) -> dict[str, tuple[int, ...] | None]:
+    """Expand combined component keys, parsing each shared placement once."""
+    result = {}
+    for names, spec in placements.items():
+        gpus = parse_placement_gpus(spec)
+        for name in names.split(","):
+            result[name.strip()] = gpus
+    return result
+
+
 def validate_auto_tuning(
     cfg: DictConfig,
     tuning_overrides: Mapping[str, Any] | None = None,
@@ -516,14 +499,8 @@ def validate_auto_tuning(
             f"rollout.group_name (got {env_group!r}, {rollout_group!r})"
         )
 
-    probe_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
-    with open_dict(probe_cfg):
-        probe_cfg.cluster.mps = {
-            "enabled": True,
-            "worker_groups": {env_group: 100, rollout_group: 100},
-        }
-    mps_cfg = resolve_mps_config(probe_cfg)
-    assert mps_cfg is not None
+    if cfg.cluster.num_nodes != 1:
+        raise ValueError("Automatic MPS tuning requires a single node")
 
     placements = component_placement_gpus(cfg.cluster.get("component_placement") or {})
     if "env" not in placements or "rollout" not in placements:
@@ -536,7 +513,7 @@ def validate_auto_tuning(
         raise ValueError(
             "MPS tuning requires matching env/rollout placement for colocated pairs"
         )
-    return settings, mps_cfg.gpu_indices, env_group, rollout_group
+    return settings, env_gpus, env_group, rollout_group
 
 
 def trial_config(
@@ -544,8 +521,8 @@ def trial_config(
     directory: Path,
     settings: dict[str, Any],
     *,
-    worker_groups: Mapping[str, int] | None = None,
-    use_mps: bool = True,
+    worker_groups: Mapping[str, int],
+    pipe_directory: str | None,
     pipeline_stage_num: int | None = None,
 ) -> DictConfig:
     """Create a disposable, resolved calibration config without mutating the input."""
@@ -553,12 +530,11 @@ def trial_config(
     with open_dict(trial):
         if "mps" in trial:
             del trial["mps"]
-        if use_mps:
-            assert worker_groups, "worker_groups must be non-empty when use_mps=True"
+        if pipe_directory is not None:
             trial.cluster.mps = {
                 "enabled": True,
                 "worker_groups": dict(worker_groups),
-                "log_dir": str(directory / "mps"),
+                "pipe_directory": pipe_directory,
             }
         else:
             trial.cluster.mps = {"enabled": False}
@@ -606,21 +582,21 @@ def _format_recommendation(recommendation: dict[str, Any], path: Path) -> str:
     """Format a copy-pasteable YAML recommendation summary for the user."""
     reason = recommendation["reason"]
     if reason == "mps_tuned":
-        heading = "Update your training YAML with:"
+        heading = "For manual setup, point pipe_directory at your running MPS service:"
     elif reason == "pipeline_1_faster":
-        heading = (
-            "Disabling pipelining without MPS is faster for this workload. "
-            "Update your training YAML:"
-        )
+        heading = "One stage without MPS was faster. To apply manually, use:"
     else:
-        heading = (
-            "MPS 100/100 is slower than native no-MPS. Keep MPS disabled in your "
-            "training YAML:"
-        )
+        heading = "Running without MPS was faster. To apply manually, use:"
     snippet = yaml.safe_dump(
         _recommended_yaml_dict(recommendation), sort_keys=False
     ).rstrip()
-    return f"MPS auto-tuning complete. Summary saved to {path}\n{heading}\n{snippet}"
+    return (
+        f"MPS auto-tuning complete. Summary saved to {path}\n"
+        "Replace RECIPE with your training configuration.\n"
+        "python toolkits/auto_mps_tuning/launch.py "
+        f"--recommendation {shlex.quote(str(path))} -- rlinf train RECIPE\n"
+        f"{heading}\n{snippet}"
+    )
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -660,7 +636,7 @@ def tune_config(
     settings, gpu_indices, env_group, rollout_group = validate_auto_tuning(
         cfg, tuning_overrides=tuning_overrides
     )
-    check_mps_prerequisites(gpu_indices)
+    devices = check_mps_prerequisites(gpu_indices)
     num_action_chunks = _validate_int(
         "actor.model.num_action_chunks",
         ((cfg.get("actor") or {}).get("model") or {}).get("num_action_chunks", 1),
@@ -711,17 +687,6 @@ def tune_config(
         trial_dir = run_dir / f"{phase}_{index:02d}_{label}"
         trial_dir.mkdir(parents=True)
         worker_groups = {env_group: caps["env"], rollout_group: caps["rollout"]}
-        OmegaConf.save(
-            trial_config(
-                cfg,
-                trial_dir,
-                active,
-                worker_groups=worker_groups,
-                use_mps=use_mps,
-                pipeline_stage_num=pipeline_stage_num,
-            ),
-            trial_dir / "input.yaml",
-        )
         command = [
             sys.executable,
             str(script),
@@ -731,10 +696,21 @@ def tune_config(
             "input",
         ]
         log_path = trial_dir / "run.log"
-        base_env = dict(os.environ) if use_mps else disabled_mps_environment(trial_dir)
-        child_env = _child_launch_environment(base_env, active)
-        with log_path.open("w") as log:
-            returncode = _run_child(
+        child_env = _child_launch_environment(
+            disabled_mps_environment(trial_dir), active
+        )
+        daemon = mps_daemon(trial_dir / "mps", devices) if use_mps else nullcontext()
+        with daemon as service, log_path.open("w") as log:
+            trial = trial_config(
+                cfg,
+                trial_dir,
+                active,
+                worker_groups=worker_groups,
+                pipe_directory=service["CUDA_MPS_PIPE_DIRECTORY"] if service else None,
+                pipeline_stage_num=pipeline_stage_num,
+            )
+            OmegaConf.save(trial, trial_dir / "input.yaml")
+            returncode = run_child(
                 command,
                 child_env,
                 stdout=log,
@@ -766,12 +742,12 @@ def tune_config(
         )
         return measured
 
-    with _handle_tuning_signals():
+    with handle_signals():
         native_baseline = measure(FULL_CAPS.copy(), phase="baseline", use_mps=False)
         resources = discover_resources(
             run_dir / "resource_probe",
             settings["min_percentage"],
-            gpu_indices=gpu_indices,
+            devices=devices,
         )
         baseline = measure(FULL_CAPS.copy(), phase="baseline")
         if baseline["window_s"] > native_baseline["window_s"]:
@@ -874,8 +850,13 @@ def tune_config(
             run_dir,
             {
                 "reason": "mps_tuned",
+                "gpu_indices": [int(index) for index in devices],
                 "recommended_mps": {
                     "enabled": True,
+                    "pipe_directory": OmegaConf.select(
+                        cfg, "cluster.mps.pipe_directory"
+                    )
+                    or "/tmp/rlinf-mps",
                     "worker_groups": {
                         env_group: caps["env"],
                         rollout_group: caps["rollout"],

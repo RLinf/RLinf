@@ -1,138 +1,139 @@
 MPS GPU Sharing and Auto-Tuning
 ===============================
 
-When environment simulation (``env``) and policy inference (``rollout``) share
-an NVIDIA GPU across pipeline stages, their kernels normally take turns.
-NVIDIA MPS (Multi-Process Service) lets them execute concurrently, and
-per-group quotas cap the share of the GPU's compute units (SMs) each worker
-group can use.
+Use NVIDIA Multi-Process Service (MPS) to overlap simulation and inference on
+the same GPU. Try it when both workers run CUDA kernels in their own processes
+and neither uses the full GPU. For example, ManiSkill can simulate one batch
+while the rollout worker runs inference on another.
 
-To use MPS GPU sharing in RLinf:
+Use one node with NVIDIA GPUs and put ``nvidia-smi`` and
+``nvidia-cuda-mps-control`` on ``PATH``.
 
-1. (Optional) Run ``toolkits/auto_mps_tuning/tuning.py`` on your training
-   config to search for the best SM quotas for your GPU and workload, and to
-   check whether disabling pipelining (``pipeline_stage_num: 1``) is faster.
-2. Add ``cluster.mps`` to your training YAML with the worker groups that should
-   attach to MPS and their optional SM percentages (omitted or ``null`` values
-   default to 100), then start training as usual.
+Set Quotas on the Command Line
+------------------------------
 
-When to Use MPS
----------------
+Pass ``--quota GROUP=PERCENT`` once per worker group. Use the component's
+``group_name`` for ``GROUP`` and an integer from 1 to 100 for ``PERCENT``.
+Each limit applies to the active threads of one process. The limits do not
+reserve GPU capacity or need to add up to 100.
 
-Enable MPS GPU sharing when:
-
-- ``env`` and ``rollout`` workers are colocated on the same NVIDIA GPU(s) with
-  ``rollout.pipeline_stage_num >= 2``.
-- The simulator runs CUDA kernels inside the env worker process (such as
-  ManiSkill), and neither simulation nor rollout alone saturates the GPU's SMs.
-- The training job runs long enough that rollout speedup outweighs the one-time
-  tuning cost.
-
-Skip MPS for:
-
-- CPU or subprocess simulators (such as LIBERO, CALVIN, or Habitat), which do
-  not run GPU simulation kernels inside the env worker process.
-- Disaggregated setups where ``env`` and ``rollout`` sit on separate GPUs.
-- Runs already close to the GPU memory limit (concurrent env and rollout
-  kernels raise peak VRAM usage).
-- Short debug runs where tuning takes longer than training.
-
-Prerequisites
--------------
-
-- Single-node deployment with Volta or newer NVIDIA GPUs (MIG devices are not
-  supported).
-- ``nvidia-smi`` and ``nvidia-cuda-mps-control`` available on ``PATH``.
-- An in-process CUDA simulator (such as ManiSkill).
-
-Quick Start
------------
-
-Step 1: Tune MPS Quotas (Optional)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Run the tuning script on any colocated synchronous embodied config with at
-least two rollout pipeline stages. You do not need to enable ``cluster.mps``
-in the YAML beforehand:
+The launcher starts a private MPS service for the selected groups and stops
+it when training exits.
 
 .. code-block:: bash
 
-   python toolkits/auto_mps_tuning/tuning.py \
-     --config-name maniskill_ppo_mlp \
-     rollout.pipeline_stage_num=2
+   python toolkits/auto_mps_tuning/launch.py --gpus 0 \
+     --quota EnvGroup=100 --quota RolloutGroup=89 \
+     -- rlinf train maniskill_ppo_mlp rollout.pipeline_stage_num=2
 
-To tune a config located outside ``examples/embodiment/config``, pass
-``--config-path`` and ``--config-name`` (along with any tuning flags or Hydra
-overrides):
+Put your training command after ``--``. Set the number of pipeline stages
+in your training configuration or override it as shown above.
+Choose either ``--quota`` or ``--recommendation`` for each run.
 
-.. code-block:: bash
+With ``--quota``, the service uses all GPUs on the node by default.
+``--gpus 0`` restricts it to GPU 0 without changing worker placement.
 
-   python toolkits/auto_mps_tuning/tuning.py \
-     --config-path tests/e2e_tests/embodied \
-     --config-name maniskill_ppo_mlp_mps
+Connect Workers to an Existing Service
+--------------------------------------
 
-With default settings, tuning runs up to about 30 short and full-window trials
-under a unique directory in ``mps_tuning/runs/``, updates
-``mps_tuning/recommendation.json`` under ``runner.logger.log_path`` once
-complete, and prints a YAML snippet to copy into your training config:
+The following example assumes that your service listens on ``/tmp/rlinf-mps``
+and can access GPU 0.
+RLinf checks that the service responds before launching the first selected worker.
+The service owner starts and stops it separately.
 
-- If MPS 100/100 is slower than the no-MPS baseline, the tuner recommends
-  keeping ``cluster.mps.enabled: false``.
-- After full-window MPS validation, the tuner also checks a full-window no-MPS
-  trial with ``rollout.pipeline_stage_num: 1``. If that trial hits OOM at the
-  current env count, the tuner logs a warning and recommends the best MPS
-  quotas. If ``pipeline_stage_num: 1`` is faster, the tuner recommends setting
-  ``rollout.pipeline_stage_num: 1`` with ``cluster.mps.enabled: false``.
-
-Step 2: Configure Quotas and Train
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Add ``cluster.mps`` to your training YAML (see
-:doc:`Embodiment Configuration <embodiment_config>`). Under ``worker_groups``,
-map explicit worker group names (matching each component's ``group_name``) to
-independent SM percentage caps (1-100; values do not need to sum to 100):
+Set ``pipe_directory`` to the service's absolute pipe path. Match each key
+in ``worker_groups`` to the component's ``group_name``. See
+:doc:`Embodiment Configuration <embodiment_config>` for the field definitions.
 
 .. code-block:: yaml
 
    cluster:
      num_nodes: 1
      component_placement:
-       actor,env,rollout: all
+       actor,env,rollout: 0
      mps:
-       enabled: true
+       pipe_directory: /tmp/rlinf-mps
        worker_groups:
          EnvGroup: 100
          RolloutGroup: 89
 
-You can also pass ``worker_groups`` as a YAML list (such as
-``[EnvGroup, RolloutGroup]`` or ``[${env.group_name}, ${rollout.group_name}]``)
-to default every listed group to 100%. Mapping keys must use explicit group
-names because OmegaConf does not interpolate YAML mapping keys.
+The service can enforce a lower limit than the one you request.
+RLinf leaves the environment of unlisted groups such as ``ActorGroup``
+unchanged. Use a private pipe and keep it out of the driver and Ray environment
+to avoid connecting other CUDA processes to the same service.
 
-Runnable examples:
-
-- ManiSkill MLP with default 100/100 MPS quotas (no external weights):
-
-.. code-block:: bash
-
-   rlinf train maniskill_ppo_mlp_mps
-
-- ManiSkill OpenPI Pi0.5 configured with 100/89 MPS quotas (first update
-  ``actor.model.model_path`` in
-  ``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` to your
-  local checkpoint directory):
+The ManiSkill MLP preset uses 100% for both groups. Run it on GPU 0 with
+your service's pipe directory.
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps
+   rlinf train maniskill_ppo_mlp_mps --placement 0 cluster.mps.pipe_directory=/tmp/rlinf-mps
+
+On a dedicated single-GPU machine, you can start a temporary service for
+this example. Shut it down after the workers exit.
+
+.. code-block:: bash
+
+   pipes=$(mktemp -d /tmp/rlinf-mps.XXXXXXXX)
+   CUDA_MPS_PIPE_DIRECTORY="$pipes" CUDA_MPS_LOG_DIRECTORY="$pipes" nvidia-cuda-mps-control -d
+   rlinf train maniskill_ppo_mlp_mps --placement 0 cluster.mps.pipe_directory="$pipes"
+   echo quit | CUDA_MPS_PIPE_DIRECTORY="$pipes" nvidia-cuda-mps-control
+
+To check a running job, use ``nvidia-cuda-mps-control`` with the same pipe.
+Run ``get_server_list``, then pass a server PID from the result to
+``get_client_list <server_pid>``. Look for the worker PIDs in the client list.
+
+Tune Quotas Offline
+-------------------
+
+The tuner starts and stops its own private services. It works without a
+running service or a ``cluster.mps`` section in your training YAML.
+
+Use matching env and rollout placement on homogeneous Volta or newer GPUs
+without MIG. Tuning requires a single environment, synchronous Hugging Face
+rollouts, and at least two pipeline stages. CPU simulators and simulators
+running in a separate process do not provide the CUDA clients the tuner checks.
+
+Tune the ManiSkill MLP example with two pipeline stages.
+
+.. code-block:: bash
+
+   python toolkits/auto_mps_tuning/tuning.py --config-name maniskill_ppo_mlp \
+     rollout.pipeline_stage_num=2 runner.logger.log_path=./results
+
+The tuner compares a 100/100 trial with a run without MPS. If MPS helps, it
+searches for a faster pair of limits and compares the result with a single
+pipeline stage without MPS. It can recommend ``enabled: false``. The trials
+use frozen weights, so compare full training step times before adopting the result.
+
+Train With the Recommendation
+-----------------------------
+
+Run the launcher on the same node. Put your usual training command after
+``--``. Keep the recipe, worker group names, and GPU placement you tuned.
+
+.. code-block:: bash
+
+   python toolkits/auto_mps_tuning/launch.py \
+     --recommendation results/mps_tuning/recommendation.json \
+     -- rlinf train maniskill_ppo_mlp
+
+The launcher applies ``rollout.pipeline_stage_num`` and replaces ``cluster.mps``
+for this run only. If the tuner recommends MPS, the launcher starts a private
+service on the tuned GPUs, connects the selected groups, and stops the service
+when training exits. It ignores the saved ``pipe_directory``. With
+``enabled: false``, training runs without MPS.
+
+Older recommendations without ``gpu_indices`` default to all GPUs on the node.
+Pass ``--gpus 0,2`` before ``--`` to restrict the service to GPUs 0 and 2.
+This option leaves training placement unchanged.
 
 Auto-Tuning CLI Options
 -----------------------
 
-Pass tuning budget options directly to ``toolkits/auto_mps_tuning/tuning.py``
-before or alongside Hydra arguments:
+Pass these options to the tuning script alongside Hydra overrides.
 
-.. list-table:: Auto-Tuning CLI Options
+.. list-table::
    :header-rows: 1
    :widths: 32 12 56
 
@@ -164,35 +165,11 @@ before or alongside Hydra arguments:
      - 3600
      - Timeout in seconds per trial, covering worker setup and measurement.
 
-Compatibility and Constraints
------------------------------
-
-- Managed MPS requires a single-node NVIDIA GPU cluster
-  (``cluster.num_nodes: 1``). Only worker groups listed in
-  ``cluster.mps.worker_groups`` attach to the private MPS daemon; unlisted
-  groups (such as ``ActorGroup``) bypass MPS.
-- Subprocess or CPU simulators (such as LIBERO, CALVIN, or Habitat) never open
-  a CUDA context in the env worker process and time out during MPS attachment
-  verification.
-- Auto-tuning requires homogeneous placed GPUs, matching env and rollout
-  placement, a single-environment ``env.train`` config, at least two rollout
-  pipeline stages, and standard synchronous embodied rollouts with the
-  HuggingFace backend.
-- For ``runner.use_training_pipeline``, heterogeneous multi-env configs, reward
-  models, ART, ReFL, SuperMimic, RLT, prefix off-policy training, or other
-  in-process CUDA rollout backends such as PhyAI engine, configure
-  ``cluster.mps`` directly in your training YAML instead of running the
-  auto-tuner. Subprocess rollout backends such as SGLang are not supported.
-- Calibration runs with frozen weights; verify overall speedup against full
-  training step times.
-
 Outputs
 -------
 
-Auto-tuning artifacts are written under ``runner.logger.log_path``. Each run
-writes into its own timestamped directory so repeated tuning runs do not
-overwrite earlier measurements, and updates the top-level recommendation only
-after the run succeeds:
+The tuner saves each run in a timestamped directory. It updates the top-level
+recommendation only after a successful run.
 
 .. list-table:: MPS Tuning Output Paths
    :header-rows: 1

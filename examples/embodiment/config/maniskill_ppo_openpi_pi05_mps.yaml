@@ -18,7 +18,7 @@ cluster:
   component_placement:
     actor,env,rollout: all
   mps:
-    enabled: true
+    pipe_directory: /tmp/rlinf-mps
     worker_groups:
       EnvGroup: 100
       RolloutGroup: 89

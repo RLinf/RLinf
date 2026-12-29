@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit and Ray contract tests for managed NVIDIA MPS runtime and auto-tuning."""
+"""External MPS worker environments and standalone quota calibration."""
 
-import asyncio
 import json
 import os
 import signal
@@ -24,30 +23,21 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+import hydra
 import pytest
 import yaml
 from omegaconf import OmegaConf
 
-from rlinf.config import resolve_mps_config, validate_cfg
-from rlinf.scheduler.cluster.cluster import Cluster
-from rlinf.scheduler.cluster.config import (
-    ClusterConfig,
-    MPSConfig,
-)
-from rlinf.scheduler.hardware.accelerators import nvidia_mps
+from rlinf.scheduler.cluster.config import ClusterConfig
 from rlinf.scheduler.hardware.accelerators.accelerator import (
     AcceleratorType,
     AcceleratorUtil,
 )
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-from rlinf.scheduler.hardware.accelerators.nvidia_mps import (
-    MPS_SESSION_ENV,
-    NvidiaMPSRuntime,
-    check_mps_prerequisites,
-    parse_placement_gpus,
-)
-from rlinf.scheduler.worker.worker import Worker
-from toolkits.auto_mps_tuning import tuning
+from rlinf.scheduler.hardware.accelerators.nvidia_mps import MPSConfig
+from toolkits.auto_mps_tuning import launch, tuning
+from toolkits.auto_mps_tuning import mps as nvidia_mps
+from toolkits.auto_mps_tuning.mps import check_mps_prerequisites
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -133,101 +123,109 @@ def test_search_and_validation():
     assert slower["selected_caps"] == {"env": 100, "rollout": 100}
 
 
-def test_resolve_mps_config_and_public_yamls(monkeypatch):
-    """Verify single-entry resolve_mps_config, enabled defaults, and public YAMLs."""
-    monkeypatch.setattr(
-        AcceleratorUtil,
-        "get_accelerator_type",
-        staticmethod(lambda: AcceleratorType.NV_GPU),
+def test_cluster_mps_config():
+    cfg = _base_cfg()
+    assert ClusterConfig.from_dict_cfg(cfg.cluster).mps is None
+    for disabled in (None, {}, {"enabled": False}):
+        cfg.cluster.mps = disabled
+        assert ClusterConfig.from_dict_cfg(cfg.cluster).mps is None
+    cfg.cluster.mps = {
+        "pipe_directory": "/tmp/service",
+        "worker_groups": {"CustomGroup": 1, "RolloutGroup": None},
+    }
+    cfg.cluster.profiling = {"backend": "nsight", "enabled": False}
+    parsed = ClusterConfig.from_dict_cfg(cfg.cluster)
+    assert parsed.mps == MPSConfig(
+        "/tmp/service", {"CustomGroup": 1, "RolloutGroup": 100}
     )
+    assert ClusterConfig(**cfg.cluster).mps == parsed.mps
+    assert not parsed.profiling.enabled
+    cfg.cluster.num_nodes = 2
+    with pytest.raises(ValueError, match="single node"):
+        ClusterConfig.from_dict_cfg(cfg.cluster)
 
-    # Omitted, false, empty mapping, and missing enabled all default to disabled (None).
-    for disabled in (
-        {},
-        {"cluster": {"mps": {}}},
-        {"cluster": {"mps": {"enabled": False}}},
-        {"cluster": {"mps": {"enabled": None}}},
-        {"cluster": {"mps": {"worker_groups": {"EnvGroup": 100}}}},
-    ):
-        assert resolve_mps_config(_base_cfg(**disabled)) is None
-        assert ClusterConfig.from_dict_cfg(_base_cfg(**disabled).cluster).mps is None
 
-    # Mapping with null -> 100 and GPU scoping excluding unselected actor GPU 1.
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"worker_groups": {}},
+        {"worker_groups": ["Env", "Env"]},
+        {"worker_groups": {"${env.group_name}": 20}},
+        {"worker_groups": {"G": False}},
+        {"worker_groups": {"G": 0}},
+        {"worker_groups": {"G": 101}},
+        {"worker_groups": {"G": 0.5}},
+        {"pipe_directory": None},
+        {"pipe_directory": "relative"},
+        {"enabled": "yes"},
+        {"log_dir": "/tmp/old"},
+    ],
+)
+def test_invalid_mps_config(invalid):
+    options = {"pipe_directory": "/tmp/service", "worker_groups": ["G"], **invalid}
+    with pytest.raises(ValueError):
+        ClusterConfig.from_dict_cfg(_base_cfg(cluster={"mps": options}).cluster)
+
+
+def test_external_mps_environment(monkeypatch):
+    """Only opted-in groups get a pipe and UUIDs, in the original placement order."""
+
+    def query(command, **kwargs):
+        if command[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(
+                command, 0, "1, GPU-b, 8.0\n3, GPU-d, 8.0\n"
+            )
+        assert command == ["nvidia-cuda-mps-control"]
+        assert kwargs["input"] == "get_server_list\n"
+        assert kwargs["env"]["CUDA_MPS_PIPE_DIRECTORY"] == "/tmp/service"
+        return subprocess.CompletedProcess(command, 0, "")
+
     cfg = _base_cfg(
         cluster={
-            "component_placement": {"env,rollout": "0", "actor": "1"},
             "mps": {
-                "enabled": True,
-                "worker_groups": {"EnvGroup": None, "RolloutGroup": 89},
-            },
+                "pipe_directory": "/tmp/service",
+                "worker_groups": {"Inference": 50},
+            }
         }
     )
-    resolved = resolve_mps_config(cfg)
-    assert resolved.log_dir == Path("/tmp/rlinf-test-mps/mps").resolve()
-    assert resolved.worker_groups == {"EnvGroup": 100, "RolloutGroup": 89}
-    assert resolved.gpu_indices == (0,)
+    mps = ClusterConfig.from_dict_cfg(cfg.cluster).mps
+    assert mps.worker_env({"GROUP_NAME": "ActorGroup"}) == {}
+    env = {
+        "GROUP_NAME": "Inference",
+        "ACCELERATOR_TYPE": "NV_GPU",
+        "VISIBLE_DEVICES": "3,1",
+    }
+    for invalid in ({"VISIBLE_DEVICES": ""}, {"ACCELERATOR_TYPE": "AMD_GPU"}):
+        with pytest.raises(ValueError, match="NVIDIA GPU placement"):
+            mps.worker_env({**env, **invalid})
+    monkeypatch.setattr(subprocess, "run", query)
+    overrides = mps.worker_env(env)
+    assert overrides == {
+        "CUDA_MPS_PIPE_DIRECTORY": "/tmp/service",
+        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": "50",
+        "CUDA_VISIBLE_DEVICES": "GPU-d,GPU-b",
+    }
+    for key, value in {**env, **overrides}.items():
+        monkeypatch.setenv(key, value)
+    assert NvidiaGPUManager.get_visible_devices() == [3, 1]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert NvidiaGPUManager.get_visible_devices() == [0]
 
-    # Nested settings must be parsed exactly once, even when profiling is disabled.
-    for enabled in (True, False):
-        cfg.cluster.profiling = {
-            "backend": "nsight",
-            "enabled": enabled,
-            "worker_groups": ["EnvGroup"],
-        }
-        cfg.cluster.node_groups = [{"label": "train", "node_ranks": "0"}]
-        resolved = ClusterConfig.from_dict_cfg(
-            {**cfg.cluster, "mps": resolve_mps_config(cfg)}
-        )
-        assert resolved.profiling.enabled is enabled
-        assert resolved.node_groups[0].node_ranks == [0]
-        assert resolved.mps.gpu_indices == (0,)
-
-    # List form defaults to 100; group_name == "actor" still maps via env's placement.
-    alias_cfg = _base_cfg(
-        env={"group_name": "actor"},
-        actor={"group_name": "ActorGroup"},
-        cluster={
-            "component_placement": {"env,rollout": "0", "actor": "1"},
-            "mps": {"enabled": True, "worker_groups": ["actor", "RolloutGroup"]},
-        },
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a, 1, stderr="no daemon"),
     )
-    assert resolve_mps_config(alias_cfg).gpu_indices == (0,)
+    # Subsequent ranks reuse the device inventory. A new config checks again.
+    assert (
+        mps.worker_env({**env, "VISIBLE_DEVICES": "1"})["CUDA_VISIBLE_DEVICES"]
+        == "GPU-b"
+    )
+    with pytest.raises(RuntimeError, match="Cannot reach NVIDIA MPS"):
+        ClusterConfig.from_dict_cfg(cfg.cluster).mps.worker_env(env)
 
-    for bad in (
-        {"cluster": {"mps": {"bogus": 1}}},
-        {
-            "cluster": {
-                "mps": {
-                    "enabled": True,
-                    "worker_groups": ["EnvGroup"],
-                    "gpu_indices": [0],
-                }
-            }
-        },
-        {
-            "cluster": {
-                "mps": {"enabled": True, "worker_groups": {"${env.group_name}": 100}}
-            }
-        },
-        {"cluster": {"mps": {"enabled": True, "worker_groups": ["env", "rollout"]}}},
-        {
-            "env": {"group_name": "Sim"},
-            "cluster": {"mps": {"enabled": True, "worker_groups": ["EnvGroup"]}},
-        },
-        {
-            "cluster": {
-                "num_nodes": 2,
-                "mps": {"enabled": True, "worker_groups": ["EnvGroup"]},
-            }
-        },
-        {
-            "rollout": {"rollout_backend": "sglang"},
-            "cluster": {"mps": {"enabled": True, "worker_groups": ["RolloutGroup"]}},
-        },
-    ):
-        with pytest.raises(ValueError):
-            resolve_mps_config(_base_cfg(**bad))
 
+def test_mps_examples():
     for rel_path, expected in (
         (
             "examples/embodiment/config/maniskill_ppo_mlp_mps.yaml",
@@ -243,265 +241,9 @@ def test_resolve_mps_config_and_public_yamls(monkeypatch):
         ),
     ):
         raw = OmegaConf.load(REPO_ROOT / rel_path)
-        assert resolve_mps_config(raw).worker_groups == expected
-
-    # Direct ClusterConfig.from_dict_cfg rejects group names absent from component_placement.
-    mlp_raw = OmegaConf.load(
-        REPO_ROOT / "examples/embodiment/config/maniskill_ppo_mlp_mps.yaml"
-    )
-    with pytest.raises(ValueError, match="validate_cfg"):
-        ClusterConfig.from_dict_cfg(mlp_raw.cluster)
-
-    monkeypatch.setattr(
-        AcceleratorUtil,
-        "get_accelerator_type",
-        staticmethod(lambda: AcceleratorType.NO_ACCEL),
-    )
-    with pytest.raises(RuntimeError, match="NVIDIA GPUs"):
-        resolve_mps_config(alias_cfg)
-
-    assert parse_placement_gpus("0-1:0-1") == (0, 1)
-    assert parse_placement_gpus("all") is None
-    assert parse_placement_gpus({"node_group": "node", "placement": "0"}) == ()
-
-
-def test_nvidia_mps_runtime_and_worker_hooks(monkeypatch, tmp_path):
-    """Verify NvidiaMPSRuntime lifecycle, UUID mapping, and WorkerMeta verifier hooks."""
-    monkeypatch.setattr(
-        AcceleratorUtil,
-        "get_accelerator_type",
-        staticmethod(lambda: AcceleratorType.NV_GPU),
-    )
-    assert (
-        NvidiaGPUManager.create_cluster_runtime(
-            ClusterConfig(num_nodes=1, component_placement={"env,rollout": "0"})
-        )
-        is None
-    )
-
-    commands = []
-    monkeypatch.setattr(
-        nvidia_mps, "check_mps_prerequisites", lambda _: {"0": "GPU-UUID-0"}
-    )
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        nvidia_mps, "mps_control", lambda env, cmd: commands.append(cmd) or ""
-    )
-
-    runtime = NvidiaGPUManager.create_cluster_runtime(
-        ClusterConfig(
-            num_nodes=1,
-            component_placement={"env,rollout": "0"},
-            mps=MPSConfig(
-                worker_groups={"EnvGroup": 100, "RolloutGroup": 80},
-                gpu_indices=(0,),
-                log_dir=tmp_path / "mps_logs",
-            ),
-        )
-    )
-    assert isinstance(runtime, NvidiaMPSRuntime)
-    monkeypatch.setenv("RAY_ADDRESS", "auto")
-    monkeypatch.delenv(MPS_SESSION_ENV, raising=False)
-
-    def shutdown_workers():
-        commands.append("ray shutdown")
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-
-    runtime.start(shutdown_workers)
-    runtime.on_ray_initialized(lambda: commands.append("stop logs"))
-    try:
-        assert os.environ["RAY_ADDRESS"] == "local"
-        assert MPS_SESSION_ENV not in os.environ
-        assert (
-            runtime.worker_env({"GROUP_NAME": "ActorGroup", "VISIBLE_DEVICES": "0"})
-            == {}
-        )
-        with pytest.raises(ValueError, match="outside the active session"):
-            runtime.worker_env({"GROUP_NAME": "EnvGroup", "VISIBLE_DEVICES": "1"})
-        rollout_env = runtime.worker_env(
-            {"GROUP_NAME": "RolloutGroup", "VISIBLE_DEVICES": "0"}
-        )
-        assert rollout_env["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "80"
-        assert rollout_env["CUDA_VISIBLE_DEVICES"] == "GPU-UUID-0"
-
-        monkeypatch.setenv(MPS_SESSION_ENV, rollout_env[MPS_SESSION_ENV])
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-UUID-0")
-        assert NvidiaGPUManager.get_visible_devices() == [0]
-        assert NvidiaGPUManager.get_init_verifier() is nvidia_mps.verify_mps_process
-
-        real_pid = os.getpid()
-        monkeypatch.setattr(os, "getpid", lambda: real_pid + 999)
-        runtime.close()
-        assert "quit" not in commands
-        monkeypatch.setattr(os, "getpid", lambda: real_pid)
-    finally:
-        runtime.close()
-    runtime.close()
-    assert commands.count("quit") == 1
-    assert (
-        commands.index("stop logs")
-        < commands.index("ray shutdown")
-        < commands.index("quit")
-    )
-    assert not Path(rollout_env["CUDA_MPS_PIPE_DIRECTORY"]).exists()
-    assert os.environ.get("RAY_ADDRESS") == "auto"
-
-    # Even a failed start_server must release the daemon and temporary pipe.
-    commands.clear()
-
-    def fail_start(env, cmd):
-        commands.append(cmd)
-        if cmd.startswith("start_server"):
-            raise subprocess.CalledProcessError(1, cmd)
-        return ""
-
-    monkeypatch.setattr(nvidia_mps, "mps_control", fail_start)
-    with pytest.raises(subprocess.CalledProcessError):
-        with nvidia_mps.mps_daemon(tmp_path, {"0": "GPU-UUID-0"}):
-            pytest.fail("failed MPS server should not yield a session")
-    assert commands[-1] == "quit"
-
-    class BaseW(Worker):
-        def init_worker(self):
-            return "base"
-
-    class ChildW(BaseW):
-        def init_worker(self):
-            return super().init_worker() + "+child"
-
-    class AsyncW(Worker):
-        async def init_worker(self):
-            await asyncio.sleep(0.01)
-            return "async"
-
-    class SpyW(Worker):
-        def ping(self):
-            return "pong"
-
-        @property
-        def _init_verifier(self):
-            raise AssertionError("non-init method must not read _init_verifier")
-
-    partial = object.__new__(ChildW)
-    assert partial.init_worker() == "base+child"
-    calls = []
-    partial._init_verifier = lambda: calls.append("ok")
-    assert partial.init_worker() == "base+child"
-    assert calls == ["ok"]
-
-    async_w = object.__new__(AsyncW)
-    async_calls = []
-    async_w._init_verifier = lambda: async_calls.append("ok")
-
-    async def _run_concurrent():
-        return await asyncio.gather(async_w.init_worker(), async_w.init_worker())
-
-    assert asyncio.run(_run_concurrent()) == ["async", "async"]
-    assert len(async_calls) == 2
-    assert object.__new__(SpyW).ping() == "pong"
-
-
-@pytest.fixture
-def mps_driver(monkeypatch, tmp_path):
-    """Use the real driver lifecycle with only the external MPS service stubbed."""
-    import ray
-
-    monkeypatch.setattr(Cluster, "_instance", None, raising=False)
-    monkeypatch.setattr(
-        AcceleratorUtil, "get_accelerator_type", lambda: AcceleratorType.NV_GPU
-    )
-    monkeypatch.setattr(
-        nvidia_mps, "check_mps_prerequisites", lambda _: {"0": "GPU-test"}
-    )
-    closed = []
-
-    @contextmanager
-    def daemon(log_dir, devices):
-        try:
-            yield {
-                "CUDA_MPS_LOG_DIRECTORY": str(tmp_path),
-                "CUDA_MPS_PIPE_DIRECTORY": str(tmp_path / "pipes"),
-            }
-        finally:
-            closed.append(signal.getsignal(signal.SIGTERM))
-
-    monkeypatch.setattr(nvidia_mps, "mps_daemon", daemon)
-    try:
-        yield closed
-    finally:
-        if Cluster.has_initialized():
-            Cluster().close_runtime()
-        if ray.is_initialized():
-            ray.shutdown()
-
-
-def test_cluster_signal_windows(monkeypatch, mps_driver):
-    """Handle termination during daemon startup and failure during Ray startup."""
-    import ray
-
-    cfg = _base_cfg(cluster={"mps": {"enabled": True, "worker_groups": ["EnvGroup"]}})
-    request = {**cfg.cluster, "mps": resolve_mps_config(cfg)}
-    prev = signal.getsignal(signal.SIGTERM)
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            nvidia_mps,
-            "check_mps_prerequisites",
-            lambda _: os.kill(os.getpid(), signal.SIGTERM),
-        )
-        with pytest.raises(SystemExit) as exc:
-            Cluster(cluster_cfg=request)
-        assert exc.value.code == 143
-        assert not Cluster.has_initialized()
-        assert signal.getsignal(signal.SIGTERM) == prev
-
-    def fail_init(**kwargs):
-        raise RuntimeError("Ray failed")
-
-    monkeypatch.setattr(ray, "init", fail_init)
-    with pytest.raises(RuntimeError, match="Ray failed"):
-        Cluster(cluster_cfg=request)
-    assert mps_driver == [signal.SIG_IGN]
-    assert not Cluster.has_initialized()
-    assert signal.getsignal(signal.SIGTERM) == prev
-
-
-@pytest.mark.cpu_only
-def test_validate_cfg_rollback_and_reuse(mps_driver):
-    """A failed validation may only release a newly created managed runtime."""
-    import ray
-
-    cfg = OmegaConf.load(
-        REPO_ROOT / "tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml"
-    )
-    cfg.actor.model.add_value_head = False
-    prev = signal.getsignal(signal.SIGTERM)
-    with pytest.raises(AssertionError, match="add_value_head must be True"):
-        validate_cfg(cfg)
-    assert mps_driver == [signal.SIG_IGN]
-    assert not Cluster.has_initialized() and not ray.is_initialized()
-    assert signal.getsignal(signal.SIGTERM) == prev
-
-    managed = Cluster(cluster_cfg={**cfg.cluster, "mps": resolve_mps_config(cfg)})
-    assert Cluster(cluster_cfg=cfg.cluster) is managed
-    with pytest.raises(AssertionError, match="add_value_head must be True"):
-        validate_cfg(cfg)
-    cfg.cluster.component_placement["actor,env,rollout"] = 1
-    with pytest.raises(ValueError, match="conflicts"):
-        validate_cfg(cfg)
-    with pytest.raises(ValueError, match="conflicts"):
-        Cluster(cluster_cfg=cfg.cluster)
-    assert Cluster() is managed and ray.is_initialized()
-    assert len(mps_driver) == 1
-    managed.close_runtime()
-    assert len(mps_driver) == 2
-
-    borrowed = Cluster(num_nodes=1)
-    with pytest.raises(ValueError, match="conflicts"):
-        validate_cfg(cfg)
-    cfg.cluster.mps.enabled = False
-    with pytest.raises(AssertionError, match="add_value_head must be True"):
-        validate_cfg(cfg)
-    assert Cluster() is borrowed and ray.is_initialized()
+        mps = ClusterConfig.from_dict_cfg(raw.cluster).mps
+        assert mps.worker_groups == expected
+        assert mps.pipe_directory == "/tmp/rlinf-mps"
 
 
 def test_host_prerequisites_and_narrow_client_drain(monkeypatch, tmp_path):
@@ -559,9 +301,6 @@ def test_host_prerequisites_and_narrow_client_drain(monkeypatch, tmp_path):
     pipe_dir2 = tmp_path / "mps_pipes2"
     (pipe_dir2 / "pipes").mkdir(parents=True)
     env2 = {**os.environ, "CUDA_MPS_PIPE_DIRECTORY": str(pipe_dir2 / "pipes")}
-    unrelated = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(10)"], env=env2
-    )
     signalled, calls = [], 0
 
     def fake_control(_env, cmd):
@@ -579,13 +318,8 @@ def test_host_prerequisites_and_narrow_client_drain(monkeypatch, tmp_path):
     monkeypatch.setattr(
         nvidia_mps.os, "kill", lambda pid, sig: signalled.append((pid, sig))
     )
-    try:
-        nvidia_mps._stop_daemon_process(env2)
-        assert unrelated.poll() is None
-        assert all(pid == 44444 for pid, _ in signalled)
-    finally:
-        unrelated.kill()
-        unrelated.wait()
+    nvidia_mps._stop_daemon_process(env2)
+    assert signalled == [(44444, signal.SIGTERM)]
 
 
 def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
@@ -634,8 +368,14 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         tmp_path / "t1",
         tuning._validate_tuning_settings({"window_chunks": 2}),
         worker_groups={"EnvGroup": 100, "RolloutGroup": 80},
+        pipe_directory=str(tmp_path / "pipes"),
     )
-    assert "mps" not in tcfg and "gpu_indices" not in tcfg.cluster.mps
+    assert ClusterConfig.from_dict_cfg(tcfg.cluster).mps.pipe_directory == str(
+        tmp_path / "pipes"
+    )
+    assert tuning.validate_auto_tuning(_base_cfg())[1] == (0,)
+    with pytest.raises(ValueError, match="single node"):
+        tuning.validate_auto_tuning(_base_cfg(cluster={"num_nodes": 2}))
 
     stub = tmp_path / "stub_trial.py"
     stub.write_text(
@@ -654,18 +394,27 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         "(tdir / 'measurement.json').write_text(json.dumps({'window_s': win, 'service_s': {'env': 5.0, 'rollout': 3.0}}))\n"
     )
     monkeypatch.setattr(
-        tuning, "check_mps_prerequisites", lambda gpu_indices=None: None
+        tuning, "check_mps_prerequisites", lambda gpu_indices=None: {"0": "GPU-0000"}
     )
     monkeypatch.setattr(
         tuning,
         "discover_resources",
-        lambda d, m, gpu_indices=None: {
+        lambda d, m, devices: {
             "sm_by_percentage": {50: 50, 80: 80, 100: 100},
             "quota_levels": [50, 80, 100],
         },
     )
+
+    @contextmanager
+    def private_daemon(log_dir, devices):
+        yield {"CUDA_MPS_PIPE_DIRECTORY": str(log_dir / "private")}
+
+    monkeypatch.setattr(tuning, "mps_daemon", private_daemon)
     scoped = _base_cfg(
-        cluster={"component_placement": {"env,rollout": "0", "actor": "1"}}
+        cluster={
+            "component_placement": {"env,rollout": "0", "actor": "1"},
+            "mps": {"pipe_directory": "/tmp/external", "worker_groups": ["EnvGroup"]},
+        }
     )
     fast = {
         "warmup_windows": 0,
@@ -679,6 +428,14 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         scoped, log_dir=tmp_path, trial_script=stub, tuning_overrides=fast
     )
     assert rec["reason"] == "mps_tuned"
+    assert rec["gpu_indices"] == [0]
+    assert rec["recommended_mps"]["pipe_directory"] == "/tmp/external"
+    for path in Path(rec["run_dir"]).glob("*/input.yaml"):
+        options = OmegaConf.load(path).cluster.mps
+        if options.enabled:
+            assert options.pipe_directory == str(path.parent / "mps" / "private")
+        else:
+            assert "pipe_directory" not in options
     latest = tmp_path / "mps_tuning" / "recommendation.json"
     saved = json.loads(latest.read_text())
 
@@ -711,6 +468,7 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
             "recommended_pipeline_stage_num": 2,
             "recommended_mps": {
                 "enabled": True,
+                "pipe_directory": "/tmp/rlinf-mps",
                 "worker_groups": {"EnvGroup": 100, "RolloutGroup": 89},
             },
         },
@@ -736,37 +494,145 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         assert dict(merged.cluster.mps) == sample["recommended_mps"]
 
 
-@pytest.mark.cpu_only
-def test_real_ray_worker_serialization_and_unpickle_safety(mps_driver):
-    """Verify local Worker cloudpickle and driver unpickle safety on real Ray."""
-    import ray
-
-    from rlinf.scheduler.placement import NodePlacementStrategy
-
-    class _DynSyncWorker(Worker):
-        def init_worker(self):
-            return "sync-ok"
-
-    class _DynAsyncWorker(Worker):
-        async def init_worker(self):
-            return "async-ok"
-
-    assert ray.cloudpickle.dumps(_DynSyncWorker)
-    assert ray.cloudpickle.dumps(_DynAsyncWorker)
-
-    cfg = _base_cfg(cluster={"mps": {"enabled": True, "worker_groups": ["EnvGroup"]}})
-    cluster = Cluster(cluster_cfg={**cfg.cluster, "mps": resolve_mps_config(cfg)})
-    for worker, name, result in (
-        (_DynSyncWorker, "DynSync", "sync-ok"),
-        (_DynAsyncWorker, "DynAsync", "async-ok"),
-    ):
-        group = worker.create_group().launch(
-            cluster=cluster, name=name, placement_strategy=NodePlacementStrategy([0])
+@pytest.mark.parametrize(
+    "mode,expected_stages",
+    [("tuned", 2), ("native", 1), ("manual", 3), ("override", 4)],
+)
+@pytest.mark.parametrize(
+    "previous",
+    ["", "  mps: {worker_groups: [Old]}\n", "  mps: {worker_groups: {Old: 10}}\n"],
+)
+def test_launch_mps_training(tmp_path, monkeypatch, mode, expected_stages, previous):
+    (tmp_path / "recipe.yaml").write_text(
+        f"cluster:\n  num_nodes: 1\n{previous}rollout:\n  pipeline_stage_num: 3\n"
+    )
+    enabled = mode != "native"
+    groups = {"EnvGroup": 100, "RolloutGroup": 89}
+    if mode in ("manual", "override"):
+        args = ["--quota", "EnvGroup=100", "--quota", "RolloutGroup=89"]
+        if mode == "manual":
+            args.extend(["--gpus", "2"])
+    else:
+        rec = tmp_path / "recommendation.json"
+        rec.write_text(
+            json.dumps(
+                {
+                    "recommended_pipeline_stage_num": 2 if enabled else 1,
+                    "recommended_mps": {
+                        "enabled": True,
+                        "pipe_directory": "/tmp/external",
+                        "worker_groups": groups,
+                    }
+                    if enabled
+                    else {"enabled": False},
+                    "gpu_indices": [2],
+                }
+            )
         )
-        assert group.init_worker().wait() == [result]
-        ray.get(ray.put(group))
+        args = ["--recommendation", str(rec)]
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/external")
+    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "20")
+    monkeypatch.setattr(
+        AcceleratorUtil, "get_accelerator_type", lambda: AcceleratorType.NV_GPU
+    )
+    commands = []
 
-    assert ray.get(ray.put(cluster)) is cluster
-    cluster.close_runtime()
-    assert mps_driver == [signal.SIG_IGN]
-    assert not Cluster.has_initialized() and not ray.is_initialized()
+    def nvidia_cli(command, **kwargs):
+        assert enabled
+        if command[0] == "nvidia-smi":
+            output = "0, GPU-0, 8.0\n2, GPU-2, 8.0\n"
+        else:
+            assert command[0] == "nvidia-cuda-mps-control"
+            expected_gpus = "GPU-0,GPU-2" if mode == "override" else "GPU-2"
+            assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == expected_gpus
+            pipe = kwargs["env"]["CUDA_MPS_PIPE_DIRECTORY"]
+            assert pipe != "/tmp/external" and Path(pipe).is_dir()
+            commands.append((kwargs.get("input", "-d").strip(), pipe))
+            output = ""
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", nvidia_cli)
+    monkeypatch.setattr(nvidia_mps.shutil, "which", lambda name: name)
+    out = tmp_path / "child.json"
+    code = launch.main(
+        [
+            *args,
+            "--",
+            sys.executable,
+            "-c",
+            "import json, os, sys\n"
+            "assert 'rlinf-mps-disabled-' in os.environ['CUDA_MPS_PIPE_DIRECTORY']\n"
+            "assert 'CUDA_MPS_ACTIVE_THREAD_PERCENTAGE' not in os.environ\n"
+            "json.dump(sys.argv[2:], open(sys.argv[1], 'w'))\n"
+            "sys.exit(7)\n",
+            str(out),
+            "+note='two words'",
+            *(["rollout.pipeline_stage_num=4"] if mode == "override" else []),
+        ]
+    )
+    assert code == 7
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(tmp_path)):
+        cfg = hydra.compose(config_name="recipe", overrides=json.loads(out.read_text()))
+    assert cfg.note == "two words"
+    assert cfg.rollout.pipeline_stage_num == expected_stages
+    if enabled:
+        pipe = cfg.cluster.mps.pipe_directory
+        assert MPSConfig.parse(cfg.cluster.mps) == MPSConfig(pipe, groups)
+        assert commands[0] == ("-d", pipe)
+        assert commands[-1] == ("quit", pipe)
+        assert not Path(pipe).exists()
+    else:
+        assert dict(cfg.cluster.mps) == {"enabled": False}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"recommended_pipeline_stage_num": True},
+        {"recommended_mps": {"enabled": True, "worker_groups": {"EnvGroup": 101}}},
+        {"gpu_indices": [False]},
+    ],
+)
+def test_launch_rejects_invalid_recommendation(tmp_path, monkeypatch, bad):
+    rec = tmp_path / "recommendation.json"
+    rec.write_text(
+        json.dumps(
+            {
+                "recommended_pipeline_stage_num": 2,
+                "recommended_mps": {
+                    "enabled": True,
+                    "worker_groups": {"EnvGroup": 100},
+                },
+                **bad,
+            }
+        )
+    )
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("unexpected GPU check")
+    )
+    with pytest.raises(SystemExit) as error:
+        launch.main(["--recommendation", str(rec), "--", "rlinf", "train", "recipe"])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        ([], "required"),
+        (["--quota", "EnvGroup=80", "--recommendation", "result.json"], "not allowed"),
+        (["--quota", "EnvGroup"], "GROUP=PERCENT"),
+        (["--quota", "=80"], "GROUP=PERCENT"),
+        (["--quota", "EnvGroup=80.5"], "GROUP=PERCENT"),
+        (["--quota", "EnvGroup=0"], "[1, 100]"),
+        (["--quota", "EnvGroup=101"], "[1, 100]"),
+        (["--quota", "EnvGroup=80", "--quota", " EnvGroup =90"], "Duplicate"),
+    ],
+)
+def test_launch_rejects_invalid_quotas(args, message, capsys, monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: pytest.fail("unexpected GPU check")
+    )
+    with pytest.raises(SystemExit) as error:
+        launch.main([*args, "--", "rlinf", "train", "recipe"])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err

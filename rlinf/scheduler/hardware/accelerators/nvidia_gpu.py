@@ -24,25 +24,13 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, ClassVar, Optional
 
 from omegaconf import ListConfig
 
-from .accelerator import (
-    AcceleratorManager,
-    AcceleratorType,
-    ClusterRuntime,
-    ProfileConfig,
-)
-from .nvidia_mps import (
-    MPS_SESSION_ENV,
-    NvidiaMPSRuntime,
-    mps_visible_device_indices,
-    verify_mps_process,
-)
+from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...cluster.config import ClusterConfig
     from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
@@ -512,32 +500,25 @@ class NvidiaGPUManager(AcceleratorManager):
     def get_visible_devices():
         """Get the visible device IDs."""
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+        if (
+            visible_devices
+            and visible_devices.startswith("GPU-")
+            and os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+        ):
+            # MPS addresses devices by UUID. RLinf retains the original placement.
+            visible_devices = os.environ.get("VISIBLE_DEVICES", visible_devices)
 
         if visible_devices is None or visible_devices == "":
             return []
-        if os.environ.get(MPS_SESSION_ENV):
-            return mps_visible_device_indices(visible_devices)
-        try:
-            return [int(v.strip()) for v in visible_devices.split(",")]
-        except ValueError:
-            raise ValueError(
-                f"Invalid visible device IDs: {visible_devices}. "
-                "Please ensure they are integers separated by commas."
-            )
-
-    @staticmethod
-    def create_cluster_runtime(
-        cluster_cfg: "ClusterConfig",
-    ) -> Optional[ClusterRuntime]:
-        """Create a single-node NVIDIA MPS runtime when cluster.mps is configured."""
-        if cluster_cfg.mps is None:
-            return None
-        return NvidiaMPSRuntime(cluster_cfg.mps)
-
-    @staticmethod
-    def get_init_verifier() -> Optional[Callable[[], None]]:
-        """Return MPS attachment verifier when this worker is in a managed MPS session."""
-        return verify_mps_process if os.environ.get(MPS_SESSION_ENV) else None
+        else:
+            try:
+                visible_devices = [int(v.strip()) for v in visible_devices.split(",")]
+            except ValueError:
+                raise ValueError(
+                    f"Invalid visible device IDs: {visible_devices}. "
+                    "Please ensure they are integers separated by commas."
+                )
+            return visible_devices
 
     @staticmethod
     def get_ccl_backend():
