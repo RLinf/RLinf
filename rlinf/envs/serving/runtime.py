@@ -148,7 +148,7 @@ class EnvRuntimeManager:
 
         self.warm_sandboxes_by_role: dict[str, list[Sandbox]] = {}
         self._warm_inflight_by_role: dict[str, int] = {}
-        self._cold_inflight_by_role: dict[str, int] = {}
+        self._warm_waiters_by_role: dict[str, int] = {}
         self._warm_semaphore: asyncio.Semaphore | None = None
         self._warm_roles: tuple[str, ...] = ()
         self.warm_refill_task: asyncio.Task[int] | None = None
@@ -254,31 +254,6 @@ class EnvRuntimeManager:
             with contextlib.suppress(Exception):
                 await sb.close()
 
-    async def _create_tracked_cold_sandbox(
-        self,
-        role: str,
-        blueprint: Sandbox,
-        *,
-        instance_id: str,
-        task: dict[str, Any] | None = None,
-    ) -> Sandbox:
-        """Create one cold sandbox while accounting for it in ``_cold_inflight_by_role``."""
-        async with self.pool.lock:
-            self._cold_inflight_by_role[role] = (
-                self._cold_inflight_by_role.get(role, 0) + 1
-            )
-        try:
-            return await self.create_sandbox_instance(
-                blueprint, instance_id=instance_id, task=task
-            )
-        finally:
-            async with self.pool.lock:
-                remaining = self._cold_inflight_by_role.get(role, 1) - 1
-                if remaining > 0:
-                    self._cold_inflight_by_role[role] = remaining
-                else:
-                    self._cold_inflight_by_role.pop(role, None)
-
     async def acquire_sandbox(
         self,
         role: str,
@@ -297,18 +272,28 @@ class EnvRuntimeManager:
             self.warm_size > 0 or self._explicit_warm_concurrency
         )
         if throttle:
-            async with self._get_warm_semaphore():
-                # Re-check warm pool after acquiring a permit in case background
-                # pre-warming completed while this caller waited in the queue.
-                if reusable:
-                    sb = await self._pop_healthy_warm_sandbox(role)
-                    if sb is not None:
-                        return sb
-                return await self._create_tracked_cold_sandbox(
-                    role, blueprint, instance_id=instance_id, task=task
-                )
-        return await self._create_tracked_cold_sandbox(
-            role, blueprint, instance_id=instance_id, task=task
+            self._warm_waiters_by_role[role] = (
+                self._warm_waiters_by_role.get(role, 0) + 1
+            )
+            waiting = True
+            try:
+                async with self._get_warm_semaphore():
+                    self._warm_waiters_by_role[role] -= 1
+                    waiting = False
+                    # Re-check warm pool after acquiring a permit in case background
+                    # pre-warming completed while this caller waited in the queue.
+                    if reusable:
+                        sb = await self._pop_healthy_warm_sandbox(role)
+                        if sb is not None:
+                            return sb
+                    return await self.create_sandbox_instance(
+                        blueprint, instance_id=instance_id, task=task
+                    )
+            finally:
+                if waiting:
+                    self._warm_waiters_by_role[role] -= 1
+        return await self.create_sandbox_instance(
+            blueprint, instance_id=instance_id, task=task
         )
 
     async def acquire_sandboxes(
@@ -360,20 +345,24 @@ class EnvRuntimeManager:
         return self._warm_semaphore
 
     def _max_standby_for_role_locked(
-        self, role: str, target: int, *, include_queued: bool = True
+        self,
+        role: str,
+        target: int,
+        *,
+        include_waiters: bool = False,
+        excluding_entry: _HostedEnv | None = None,
     ) -> int:
-        """Cap standby warm count so live + in-flight + standby sandboxes stay within pool capacity."""
-        if include_queued:
-            used = sum(
-                1
-                for entry in self.pool.envs
-                if entry.state is not _EnvState.FREE or role in entry.sandboxes
-            )
-        else:
-            used = sum(
-                1 for entry in self.pool.envs if role in entry.sandboxes
-            ) + self._cold_inflight_by_role.get(role, 0)
-        return min(target, max(0, len(self.pool.envs) - used))
+        """Cap standby warm count so occupied + standby sandboxes stay within pool capacity."""
+        occupied = sum(
+            1
+            for entry in self.pool.envs
+            if entry is not excluding_entry
+            and (entry.state is not _EnvState.FREE or role in entry.sandboxes)
+        )
+        headroom = len(self.pool.envs) - occupied
+        if include_waiters:
+            headroom += self._warm_waiters_by_role.get(role, 0)
+        return min(target, max(0, headroom))
 
     async def fill_warm_pool(self, target: int, *, raise_on_error: bool = True) -> int:
         """Start standby sandboxes up to ``target`` per role with bounded concurrency."""
@@ -428,7 +417,7 @@ class EnvRuntimeManager:
                         released_inflight = True
                         role_pool = self.warm_sandboxes_by_role.setdefault(role, [])
                         max_live_standby = self._max_standby_for_role_locked(
-                            role, target, include_queued=False
+                            role, target, include_waiters=True
                         )
                         if not self.closed and len(role_pool) < max_live_standby:
                             role_pool.append(sb)
@@ -1126,6 +1115,7 @@ class EnvRuntimeManager:
         env_to_close: Any | None,
         env_layers: tuple[Any, ...],
         sandboxes: Sequence[Sandbox] = (),
+        refill_warm: bool = False,
     ) -> None:
         """Keep ``entry`` in ``RELEASING`` until a stuck worker thread exits, then close."""
         sbs_to_close = tuple(sandboxes)
@@ -1158,9 +1148,18 @@ class EnvRuntimeManager:
                             exc_info=True,
                         )
             finally:
+                became_free = False
                 async with self.pool.lock:
                     if entry.state is _EnvState.RELEASING and not entry.is_busy:
                         entry.state = _EnvState.FREE
+                        became_free = True
+                if (
+                    became_free
+                    and refill_warm
+                    and not self.closed
+                    and self.warm_size > 0
+                ):
+                    self.schedule_warm_refill()
 
         task: asyncio.Task[None] = asyncio.create_task(_finish_when_idle())
         self.deferred_releases.add(task)
@@ -1188,6 +1187,7 @@ class EnvRuntimeManager:
                 )
 
         keep_releasing_until_idle = False
+        needs_refill = False
         try:
             # Phase 1: actively cancel async tasks, kill running sandbox commands, and
             # interrupt blocking env work (ProcessEnv child kill or cooperative request_stop).
@@ -1387,29 +1387,24 @@ class EnvRuntimeManager:
                     env_to_close=deferred_env,
                     env_layers=env_layers if deferred_env is not None else (),
                     sandboxes=deferred_sbs,
+                    refill_warm=bool(
+                        td.sandboxes and can_recycle and self.warm_size > 0
+                    ),
                 )
                 retired_host_sbs.clear()
-                if (
-                    td.sandboxes
-                    and can_recycle
-                    and not self.closed
-                    and self.warm_size > 0
-                ):
-                    self.schedule_warm_refill()
                 return
 
             for host_sb in retired_host_sbs:
                 with contextlib.suppress(Exception):
                     await host_sb.close()
 
-            needs_refill = False
             for role, sb in td.sandboxes.items():
                 recycled = False
                 if can_recycle and sb.is_recyclable() and not self.closed:
                     async with self.pool.lock:
                         role_pool = self.warm_sandboxes_by_role.get(role)
                         max_standby = self._max_standby_for_role_locked(
-                            role, self.warm_size, include_queued=False
+                            role, self.warm_size, excluding_entry=td.entry
                         )
                         has_room = (
                             len(role_pool) if role_pool is not None else 0
@@ -1422,7 +1417,7 @@ class EnvRuntimeManager:
                                     role, []
                                 )
                                 max_standby = self._max_standby_for_role_locked(
-                                    role, self.warm_size, include_queued=False
+                                    role, self.warm_size, excluding_entry=td.entry
                                 )
                                 if not self.closed and len(role_pool) < max_standby:
                                     role_pool.append(sb)
@@ -1436,13 +1431,13 @@ class EnvRuntimeManager:
                         _record_close_error(exc)
                     if can_recycle and not self.closed and self.warm_size > 0:
                         needs_refill = True
-            if needs_refill:
-                self.schedule_warm_refill()
         finally:
             if not keep_releasing_until_idle:
                 async with self.pool.lock:
                     if td.entry.state is _EnvState.RELEASING:
                         td.entry.state = _EnvState.FREE
+                if needs_refill and not self.closed and self.warm_size > 0:
+                    self.schedule_warm_refill()
 
     def spawn_teardown_task(
         self,

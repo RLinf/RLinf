@@ -15824,6 +15824,20 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
             validate_env_sandbox_cfg(
                 OmegaConf.create({"env": {"train": {"warm_concurrency": 0}}})
             )
+        for bad_idle in (-5, 0, True, float("inf"), float("nan")):
+            with pytest.raises(ValueError, match="idle_timeout_s"):
+                validate_env_sandbox_cfg(
+                    OmegaConf.create(
+                        {
+                            "env": {
+                                "train": {
+                                    "env_type": "shell",
+                                    "idle_timeout_s": bad_idle,
+                                }
+                            }
+                        }
+                    )
+                )
         with pytest.raises(ValueError, match="idle_timeout_s"):
             validate_env_sandbox_cfg(
                 OmegaConf.create(
@@ -16055,6 +16069,113 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
                     assert burst_srv.warm_count == 0
                 finally:
                     await asyncio.gather(s1.close(), s2.close())
+
+        # F2: Uncommitted sandboxes popped from warm pool stay tracked through slow
+        # env.__init__() so concurrent warm boots never overshoot num_envs.
+        class _SlowInitInjectEnv(AgentEnv):
+            sandbox_mode = SandboxMode.INJECT
+
+            def __init__(self) -> None:
+                time.sleep(0.15)
+
+            async def setup(self, sample: dict[str, Any]) -> str:
+                del sample
+                return "ok"
+
+            async def evaluate(self, sample: dict[str, Any] | None = None) -> float:
+                del sample
+                return 1.0
+
+        async with EnvServer(
+            _SlowInitInjectEnv,
+            num_envs=2,
+            sandbox=_SlowStartSandbox(0.08),
+            warm_size=2,
+            warm_background=True,
+            warm_concurrency=2,
+        ) as f2_srv:
+            await asyncio.sleep(0.10)
+            async with EnvClient(f2_srv.url) as f2_root:
+                s1 = f2_root.new_session()
+                s2 = f2_root.new_session()
+                try:
+                    await asyncio.gather(s1.reset(), s2.reset())
+                    await asyncio.sleep(0.15)
+                    h2 = await f2_root.health()
+                    assert h2["active_envs"] == 2
+                    assert h2["warm_count"] == 0
+                finally:
+                    await asyncio.gather(s1.close(), s2.close())
+
+        # F3: Deferred teardown refills warm pool AFTER entry transitions RELEASING -> FREE.
+        class _NonRecyclableLocalSandbox(LocalSandbox):
+            def clone(self):
+                return _NonRecyclableLocalSandbox()
+
+            def is_recyclable(self) -> bool:
+                return False
+
+        async with EnvServer(
+            ShellEnv,
+            num_envs=1,
+            sandbox=_NonRecyclableLocalSandbox(),
+            warm_size=1,
+        ) as f3_srv:
+            assert f3_srv.warm_count == 1
+            async with f3_srv.client() as f3_c:
+                await f3_c.reset()
+                assert f3_srv.warm_count == 0
+            # Normal release transitions RELEASING -> FREE before scheduling refill.
+            deadline = time.monotonic() + 3.0
+            while f3_srv.warm_count < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert f3_srv.warm_count == 1
+
+            # Deferred release path also refills once the stuck worker thread exits.
+            from rlinf.envs.serving.pool import _EnvState
+
+            entry0 = f3_srv._pool.envs[0]
+            sb_popped = await f3_srv._runtime._pop_healthy_warm_sandbox("default")
+            assert sb_popped is not None
+            gate = threading.Event()
+            stuck_fut = entry0.submit_sync(gate.wait, 5.0)
+            async with f3_srv._pool.lock:
+                entry0.state = _EnvState.RELEASING
+            f3_srv._runtime.schedule_deferred_release(
+                entry0,
+                env_to_close=None,
+                env_layers=(),
+                sandboxes=(sb_popped,),
+                refill_warm=True,
+            )
+            await asyncio.sleep(0.05)
+            assert f3_srv.warm_count == 0
+            gate.set()
+            await stuck_fut
+            deadline = time.monotonic() + 3.0
+            while f3_srv.warm_count < 1 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert entry0.state is _EnvState.FREE
+            assert f3_srv.warm_count == 1
+
+        # F1: Aborted static-spec 2-rank Connection raises TransportError (never RuntimeError)
+        # so EnvClient dead-shard failover always recognizes it as unavailable.
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
+        from rlinf.scheduler.transport.errors import TransportError
+
+        f1_srv = HTTPServer(host="127.0.0.1", port=0)
+        f1_srv.post("/echo", lambda p: p)
+        async with f1_srv:
+            async with HTTPClient(f1_srv.url, transport="connection") as f1_cli:
+                assert await f1_cli.post("/echo", {"x": 1}) == {"x": 1}
+                conn = f1_cli._handles.conn
+                assert conn is not None
+                conn._aborted_event.set()
+                with pytest.raises(TransportError):
+                    conn.send({"x": 2})
+                # Racing second call after spec cleared still raises TransportError.
+                with pytest.raises(TransportError):
+                    conn.send({"x": 3})
 
         # Isolated env venv with torch installed but without omegaconf starts HTTPServer
         # cleanly and negotiates ws-stream instead of failing on AccelPlane/omegaconf.

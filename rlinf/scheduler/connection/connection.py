@@ -452,6 +452,7 @@ class Connection:
         deferred until the first send/recv/broadcast.
         """
         self._spec = spec
+        self._had_static_spec: bool = spec is not None and rendezvous is None
         self._name = name or (spec.name if spec is not None else "")
         self._rank = rank
         self._peer_rank = 1 if rank == 0 else 0
@@ -1003,6 +1004,11 @@ class Connection:
             init_rank = self._rank
             if need_spec:
                 if self._rendezvous is None:
+                    if self._had_static_spec:
+                        raise TransportError(
+                            f"Connection {self._name!r} transport failed and cannot "
+                            "re-rendezvous without a ClusterRendezvous."
+                        )
                     raise RuntimeError(
                         f"Connection {self._name!r} has neither a ConnectionSpec nor a ClusterRendezvous."
                     )

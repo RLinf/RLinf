@@ -3023,6 +3023,17 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
             raise ValueError(
                 f"Expected positive int for {path}.warm_concurrency, got {warm_concurrency!r}."
             )
+        idle_timeout_s = block.get("idle_timeout_s", None)
+        if idle_timeout_s is not None and (
+            isinstance(idle_timeout_s, bool)
+            or not isinstance(idle_timeout_s, (int, float))
+            or not math.isfinite(idle_timeout_s)
+            or idle_timeout_s <= 0
+        ):
+            raise ValueError(
+                f"Expected finite positive number for {path}.idle_timeout_s, "
+                f"got {idle_timeout_s!r}."
+            )
         endpoint = block.get("endpoint", None)
         if endpoint is not None:
             if isinstance(endpoint, str):
