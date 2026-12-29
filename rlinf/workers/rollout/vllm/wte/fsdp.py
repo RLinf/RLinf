@@ -178,9 +178,9 @@ async def sync_fsdp_buckets(
     loop = asyncio.get_running_loop()
     pending: asyncio.Future[None] | None = None
 
-    transmit = broadcast
-    if transmit is None and clients:
-        transmit = clients[0].update_weights
+    # Ranks without receivers follow the same schedule as the broadcaster.
+    overlap_ipc = broadcast is None and bool(clients)
+    transmit = clients[0].update_weights if overlap_ipc else broadcast
 
     async def wait_for_send() -> None:
         nonlocal pending
@@ -203,9 +203,8 @@ async def sync_fsdp_buckets(
         if error is not None:
             raise error
 
-    async def send(bucket: dict[str, torch.Tensor]) -> None:
+    def submit_bucket(bucket: dict[str, torch.Tensor]) -> None:
         nonlocal pending
-        await wait_for_send()
         if transmit is None:
             return
         syncer.strip_metadata(bucket)
@@ -228,6 +227,19 @@ async def sync_fsdp_buckets(
                 transmit(bucket)
 
         pending = loop.run_in_executor(None, transfer)
+
+    first_bucket = True
+
+    async def send(bucket: dict[str, torch.Tensor]) -> None:
+        nonlocal first_bucket
+        if first_bucket or overlap_ipc:
+            await wait_for_send()
+            first_bucket = False
+        submit_bucket(bucket)
+        if not overlap_ipc:
+            # NCCL forbids concurrent launches from the broadcast thread
+            # and the next FSDP gather on the same device.
+            await wait_for_send()
 
     if not syncer.sender_initialized():
         await syncer.init_sender(state_dict, param_names_need_sync=names, send=send)
@@ -253,7 +265,8 @@ async def sync_fsdp_buckets(
             version=version,
             discard_output=transmit is None,
         )
-        await wait_for_send()
+        if overlap_ipc:
+            await wait_for_send()
 
         # A failed commit must also fail ranks with no local receiver.
         if clients:

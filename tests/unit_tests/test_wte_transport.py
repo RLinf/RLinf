@@ -1113,11 +1113,21 @@ def _run_sender(rank: int, rendezvous: Path) -> None:
                     broadcast=broadcast if rank == 0 else None,
                 )
                 if fail_on:
-                    with pytest.raises(
-                        RuntimeError,
-                        match="Another FSDP rank" if rank else "broadcast failed",
+                    with (
+                        patch.object(
+                            utils,
+                            "_gather_coalesced_batch",
+                            wraps=utils._gather_coalesced_batch,
+                        ) as gather,
+                        pytest.raises(
+                            RuntimeError,
+                            match="Another FSDP rank" if rank else "broadcast failed",
+                        ),
                     ):
                         asyncio.run(transfer)
+                    # Both ranks must observe the broadcast result before the
+                    # iterator launches the next FSDP collective.
+                    assert gather.call_count == 1, gather.call_count
                 elif rank:
                     with (
                         patch.object(
