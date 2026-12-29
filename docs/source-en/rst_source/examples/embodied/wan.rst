@@ -299,12 +299,8 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
 
 .. dropdown:: Faster world-model rollouts with PhyAI (optional, NVIDIA CUDA)
 
-   ``wan_libero_spatial_grpo_openvlaoft_phyai`` runs the LIBERO-Spatial recipe
-   with the PhyAI Wan backend, which keeps the world model on the GPU and makes
-   GRPO training steps about 1.6x faster on H800 GPUs. It needs a Python 3.12
-   environment installed with ``--engine phyai``; see
-   :ref:`phyai-wan-world-model-en` for installation, configuration, and
-   accuracy results.
+   To run Wan with PhyAI on LIBERO-Spatial, see :ref:`phyai-wan-world-model-en`
+   for setup and H800 measurements.
 
 Visualization and Results
 -------------------------
@@ -318,11 +314,9 @@ with ``reset_gripper_open = True``.
 
 .. note::
 
-    Wan training and inference are built on
-    `Diffsynth-Studio <https://github.com/RLinf/diffsynth-studio>`_. In the results below we
-    use a **frozen** world model to serve the RL training of the VLA policy, without
-    co-evolution between the world model and the VLA. You can implement co-evolution manually
-    for further gains.
+    For the results below, we ran Wan with
+    `DiffSynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ and
+    froze its weights while training the VLA policy.
 
 .. list-table:: **Evaluation results on LIBERO suites with the Wan simulator**
     :header-rows: 1

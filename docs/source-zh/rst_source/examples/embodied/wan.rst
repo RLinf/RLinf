@@ -296,7 +296,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
 
 .. dropdown:: 使用 PhyAI 加速世界模型 rollout（可选，NVIDIA CUDA）
 
-   ``wan_libero_spatial_grpo_openvlaoft_phyai`` 使用 PhyAI Wan 后端运行 LIBERO-Spatial 流程，世界模型常驻 GPU，在 H800 GPU 上 GRPO 训练步约快 1.6 倍。该流程需要用 ``--engine phyai`` 安装的 Python 3.12 环境；安装、配置和精度结果见 :ref:`phyai-wan-world-model-zh`。
+   在 NVIDIA GPU 上训练 LIBERO-Spatial 时，可以用 PhyAI 运行 Wan。安装步骤和 H800 实测结果见 :ref:`phyai-wan-world-model-zh`。
 
 可视化与结果
 ----------------------------------------
@@ -307,7 +307,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
 
 .. note::
 
-    Wan 的训练与推理构建在 `Diffsynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ 之上。在下面的评测结果中，我们仅使用 **冻结** 的世界模型服务于 VLA 模型的强化学习训练，未使用世界模型与 VLA 的协同进化。用户可手动实现协同进化以获得进一步性能提升。
+    以下实验使用 `DiffSynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ 运行 Wan。训练 VLA 策略时，Wan 的权重保持不变。
 
 .. list-table:: **使用 Wan 模拟器的 LIBERO 任务组评测结果**
     :header-rows: 1

@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""World-model env episode handling and the BWM backend."""
+"""World-model env episode handling and the BWM and Wan backends."""
 
 from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -271,7 +275,8 @@ class _RecordingPhyAIEngine:
         self.chunk = chunk
         self.num_frames = condition_frame_length + chunk
         self.image_size = image_size
-        self.entry = None
+        self.entry = self
+        self.moves = []
         self.requests = []
 
     def step(self, request):
@@ -294,19 +299,16 @@ class _RecordingPhyAIEngine:
             ),
         }
 
-    def close(self):
-        pass
+    def offload(self):
+        self.moves.append("offload")
+
+    def onload(self):
+        self.moves.append("onload")
 
 
-def test_phyai_wan_backend_rolls_its_condition_window_and_isolates_init(monkeypatch):
-    assert registry.get_backend_name("phyai_wan") == "phyai_wan"
-    cls = registry.get_backend("phyai_wan")
-    from rlinf.envs.sim.world_model.backend import phyai_wan
-
-    engine = _RecordingPhyAIEngine(chunk=8, condition_frame_length=5, image_size=(4, 6))
-    monkeypatch.setattr(cls, "_build_engine", lambda self: engine)
-    monkeypatch.setattr(cls, "_make_request", lambda self, **kwargs: kwargs)
-    cfg = OmegaConf.create(
+@pytest.fixture
+def wan_cfg():
+    return OmegaConf.create(
         {
             "chunk": 8,
             "condition_frame_length": 5,
@@ -315,14 +317,75 @@ def test_phyai_wan_backend_rolls_its_condition_window_and_isolates_init(monkeypa
             "num_inference_steps": 5,
         }
     )
-    backend = cls(cfg, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("engine", [None, "diffsynth"])
+def test_wan_defaults_to_diffsynth(monkeypatch, wan_cfg, engine):
+    from PIL import Image
+
+    from rlinf.envs.sim.world_model.backend import wan_diffsynth
+
+    calls = []
+
+    def pipeline(**kwargs):
+        calls.append(kwargs)
+        return [[Image.new("RGB", (6, 4), "white")] * 13]
+
+    monkeypatch.setattr(
+        wan_diffsynth.DiffSynthEngine, "_build_pipeline", lambda self: pipeline
+    )
+    if engine is not None:
+        wan_cfg.engine = engine
+    backend = registry.get_backend("wan")(wan_cfg, torch.device("cpu"))
+    backend.open_session(
+        [0], [[torch.full((3, 1, 4, 6), -1.0)] * 5], torch.zeros(1, 5, 7), seeds=[42]
+    )
+    frames = backend.generate([0], torch.ones(1, 8, 7))
+    backend.generate([0], torch.zeros(1, 8, 7))
+    assert frames.shape == (1, 3, 8, 4, 6)
+    assert frames.eq(1).all()
+    assert calls[1]["seed"] == 42
+    assert calls[1]["input_image"][0].getpixel((0, 0)) == (0, 0, 0)
+    assert calls[1]["input_image4"][0][0].getpixel((0, 0)) == (255, 255, 255)
+    assert calls[1]["action"][0, 1:5].eq(1).all()
+    backend.close_session([0])
+    with pytest.raises(RuntimeError, match="without a session"):
+        backend.generate([0], torch.ones(1, 8, 7))
+
+
+def test_wan_rejects_unknown_engine(wan_cfg):
+    wan_cfg.engine = "invalid"
+    with pytest.raises(ValueError, match="invalid"):
+        registry.get_backend("wan")(wan_cfg, torch.device("cpu"))
+
+
+@pytest.fixture
+def phyai_wan(monkeypatch, wan_cfg):
+    from rlinf.envs.sim.world_model.backend import wan_phyai
+
+    assert registry.get_backend_name("phyai_wan") is None
+    engine = _RecordingPhyAIEngine(chunk=8, condition_frame_length=5, image_size=(4, 6))
+    monkeypatch.setattr(wan_phyai.PhyAIEngine, "_build_engine", lambda self: engine)
+    wan_cfg.engine = "phyai"
+    return registry.get_backend("wan")(wan_cfg, torch.device("cpu")), engine
+
+
+def test_wan_phyai_rolls_its_condition_window(monkeypatch, phyai_wan):
+    monkeypatch.setitem(
+        sys.modules,
+        "phyai.models.wan22_wm.requests_wan22_wm",
+        SimpleNamespace(Wan22WMRequest=dict),
+    )
+    backend, engine = phyai_wan
     reset_window = [torch.full((3, 1, 4, 6), -1.0)] * 5
     backend.open_session([0], [reset_window], torch.zeros(1, 5, 7), seeds=[42])
 
     frames = backend.generate([0], torch.ones(1, 8, 7))
     backend.offload()
-    backend.onload()
+    backend.offload()
     backend.generate([0], torch.full((1, 8, 7), 2.0))
+    backend.onload()
+    assert engine.moves == ["offload", "onload"]
 
     assert frames.shape == (1, 3, 8, 4, 6)
     first, second = engine.requests
@@ -336,29 +399,23 @@ def test_phyai_wan_backend_rolls_its_condition_window_and_isolates_init(monkeypa
     assert second["action"][0, 1:5].eq(1.0).all()
     assert second["action"][0, 5:].eq(2.0).all()
 
+
+def test_wan_phyai_isolates_init(monkeypatch):
+    from rlinf.envs.sim.world_model.backend import wan_phyai
+
     monkeypatch.setenv("WORLD_SIZE", "4")
-    with phyai_wan._isolated_single_rank_engine_init():
+    with wan_phyai._isolated_single_rank_engine_init():
+        assert "WORLD_SIZE" not in os.environ
         torch.set_default_dtype(torch.bfloat16)
         torch.set_grad_enabled(False)
+    assert os.environ["WORLD_SIZE"] == "4"
     assert torch.get_default_dtype() == torch.float32
     assert torch.is_grad_enabled()
 
 
-def test_phyai_wan_backend_builds_phyai_requests(monkeypatch):
+def test_wan_phyai_builds_phyai_requests(phyai_wan):
     requests_wan22_wm = pytest.importorskip("phyai.models.wan22_wm.requests_wan22_wm")
-    cls = registry.get_backend("phyai_wan")
-    engine = _RecordingPhyAIEngine(chunk=8, condition_frame_length=5, image_size=(4, 6))
-    monkeypatch.setattr(cls, "_build_engine", lambda self: engine)
-    cfg = OmegaConf.create(
-        {
-            "chunk": 8,
-            "condition_frame_length": 5,
-            "num_frames": 13,
-            "image_size": [4, 6],
-            "num_inference_steps": 5,
-        }
-    )
-    backend = cls(cfg, torch.device("cpu"))
+    backend, engine = phyai_wan
     backend.open_session(
         [0, 1],
         [[torch.zeros(3, 1, 4, 6)] * 5] * 2,

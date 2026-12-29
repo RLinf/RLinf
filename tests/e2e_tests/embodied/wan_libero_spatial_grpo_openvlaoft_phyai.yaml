@@ -1,4 +1,4 @@
-# Wan world-model GRPO with the PhyAI wan22_wm environment backend.
+# Wan world-model GRPO with the PhyAI wan22_wm engine.
 defaults:
   - env/wan_libero_spatial@env.train
   - env/libero_spatial@env.eval
@@ -69,7 +69,7 @@ env:
 
   # Override the default values in env/wan_libero_spatial
   train:
-    backend: phyai_wan
+    engine: phyai
     rollout_epoch: 1
     total_num_envs: 16
     max_episode_steps: 8

@@ -71,7 +71,7 @@ env:
 
   # Override the default values in env/wan_libero_spatial
   train:
-    backend: phyai_wan
+    engine: phyai
     rollout_epoch: 16
     total_num_envs: 64
     group_size: ${algorithm.group_size}

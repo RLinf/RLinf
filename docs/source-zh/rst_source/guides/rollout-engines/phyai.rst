@@ -103,7 +103,7 @@ PPO 以产生数据的 policy 为基准衡量每次更新。如果这个基准�
 用 PhyAI 运行 Wan 世界模型
 --------------------------
 
-PhyAI 也可以运行 :doc:`Wan RL <../../examples/embodied/wan>` 中使用的动作条件 Wan 世界模型。设置 ``env.train.backend: phyai_wan`` 后，每个环境 worker 在自身进程内运行 PhyAI 的 ``wan22_wm`` 插件。该插件加载与默认 ``wan`` 后端相同的 ``RLinf/RLinf-Wan-LIBERO-*`` checkpoint，并以 CUDA Graph 运行去噪循环和视频解码。OpenVLA-OFT 策略、奖励模型和 GRPO 算法均保持不变。
+在 NVIDIA GPU 上，可以用 PhyAI 运行 Wan，训练 OpenVLA-OFT 完成 LIBERO-Spatial 任务。DiffSynth 和 PhyAI 使用相同的 Wan checkpoint 和奖励模型。
 
 安装 Wan 环境
 ~~~~~~~~~~~~~
@@ -122,26 +122,24 @@ PhyAI 也可以运行 :doc:`Wan RL <../../examples/embodied/wan>` 中使用的�
      --engine phyai
    source .venv/bin/activate
 
-该命令会：
-
-1. 按默认 Wan 流程安装 RLinf、OpenVLA-OFT 和 Wan 世界模型。PhyAI 需要 Python 3.12，而 OpenVLA-OFT 依赖的 TensorFlow 2.15 和 ``tensorflow-addons`` 没有 Python 3.12 版本，因此安装脚本改用 TensorFlow 2.16.1，并跳过 ``tensorflow-addons``。
-2. 安装 RLinf 针对该流程测试过的 PhyAI 版本，同时保持 OpenVLA-OFT 所需的 Torch 和 Transformers 版本不变。
+安装程序为 Wan 选择最新的 PhyAI nightly，并在日志中记录版本号。PI0.5 的 LIBERO 配置仍使用 ``0.2.0rc1``。
 
 配置并运行
 ~~~~~~~~~~
 
-按 :doc:`Wan RL <../../examples/embodied/wan>` 下载 OpenVLA-OFT checkpoint 和 Wan 权重，然后在 ``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml`` 中设置 ``actor.model.model_path`` 和 ``env.train.wan_wm_hf_ckpt_path``。该文件与 ``wan_libero_spatial_grpo_openvlaoft.yaml`` 只在以下 ``env.train`` 字段上不同：
+按 :doc:`Wan RL <../../examples/embodied/wan>` 下载 OpenVLA-OFT checkpoint 和 Wan 权重，然后在 ``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml`` 中设置 ``actor.model.model_path`` 和 ``env.train.wan_wm_hf_ckpt_path``。两种引擎都使用 ``backend: wan``，默认引擎为 ``diffsynth``。PhyAI 示例使用以下配置。
 
 .. code-block:: yaml
 
    env:
      train:
-       backend: phyai_wan
+       backend: wan
+       engine: phyai
        enable_offload: False
        use_cuda_graph: True
        vae_max_batch_size: 8
 
-``backend: phyai_wan`` 选择 PhyAI 世界模型。使用 PhyAI 时，每个 worker 的世界模型约占 16.5 GB 显存，因此 ``enable_offload: False`` 让它与 actor、rollout 一起常驻 GPU，而不是在每轮 rollout 后搬回 CPU。``use_cuda_graph`` 只录制一次去噪循环和视频解码，之后的步骤直接重放。``vae_max_batch_size`` 限制解码器一次处理的视频数量，从而限制其显存占用。
+在该配置下，Wan 在两轮 rollout 之间常驻 GPU。引擎使用 CUDA Graph 执行去噪和视频解码，每次最多解码 8 个视频。
 
 在仓库根目录启动训练：
 
@@ -149,14 +147,27 @@ PhyAI 也可以运行 :doc:`Wan RL <../../examples/embodied/wan>` 中使用的�
 
    rlinf train wan_libero_spatial_grpo_openvlaoft_phyai
 
-与默认后端对比
-~~~~~~~~~~~~~~
+对比 PhyAI 和 DiffSynth
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-以下结果在 NVIDIA H800 80 GB GPU 上使用 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 测得。
+以下结果在 NVIDIA H800 80 GB GPU 上使用 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 测得。不同 nightly 版本的结果可能有差异。
 
-- **精度**：在相同初始帧和动作驱动的 256 步 rollout 中，PhyAI 生成帧与默认后端的平均绝对误差为 0.0069（像素范围 ``[-1, 1]``）。奖励模型输出概率的相关系数为 0.992，逐帧成功标签在 2,048 帧中有 2,044 帧一致（99.8%）。
-- **速度**：单 GPU 上执行一次环境步（每个环境生成 8 帧并计算奖励），8 个环境从 986 ms 降到 628 ms，16 个环境从 1,939 ms 降到 1,244 ms；峰值显存从 31.8 GB 和 41.8 GB 降到约 16.5 GB。
-- **训练**：在四张 GPU 上用 GRPO 训练（64 个环境、每回合 256 步，actor、rollout 和环境 worker 共用 GPU），单个训练步从 199 s 降到 123 s（1.62 倍）。环境交互耗时从 86 s 降到 55 s，前两步的 ``env/success_once`` 与默认后端一致。
+两种引擎使用相同的初始帧和动作，各执行 8 次 256 步的 rollout。共 2,048 帧，其中 2,044 帧的成功判定一致（99.8%）。在 ``[-1, 1]`` 像素范围内，生成帧的平均绝对误差为 0.0069，奖励概率的相关系数为 0.992。
+
+每个环境步为各环境生成 8 帧并计算奖励。下表列出单张 H800 上的耗时和峰值显存。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 环境数
+     - DiffSynth
+     - PhyAI
+   * - 8
+     - 986 ms，31.8 GiB
+     - 628 ms，16.4 GiB
+   * - 16
+     - 1,939 ms，41.8 GiB
+     - 1,244 ms，16.5 GiB
 
 .. _phyai-http-evaluation-zh:
 

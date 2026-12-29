@@ -402,15 +402,49 @@ validate_python_version() {
     fi
 }
 
-# PhyAI build that RLinf tests for each supported --engine phyai recipe; "-"
-# means the model/env pair has no PhyAI path. The Wan world-model plugin first
-# shipped after 0.2.0rc3, so the Wan recipe pins the nightly build that contains it.
+# Keep recipe validation offline. Wan follows nightly until a release ships wan22_wm.
 phyai_version_for_recipe() {
     case "$MODEL:$ENV_NAME" in
         openpi:libero)   echo "0.2.0rc1" ;;
-        openvla-oft:wan) echo "0.2.1.dev20261218" ;;
+        openvla-oft:wan) echo "nightly" ;;
         *)               echo "-" ;;
     esac
+}
+
+latest_phyai_nightly() {
+    python - "$1" <<'PYEOF'
+import sys
+from html.parser import HTMLParser
+from urllib.parse import unquote, urlsplit
+from urllib.request import urlopen
+
+from packaging.utils import parse_wheel_filename
+
+
+class WheelIndex(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.versions = set()
+
+    def handle_starttag(self, tag, attrs):
+        link = dict(attrs)
+        if tag != "a" or "data-yanked" in link:
+            return
+        filename = unquote(urlsplit(link.get("href", "")).path.rsplit("/", 1)[-1])
+        if filename.endswith(".whl"):
+            name, version, _, _ = parse_wheel_filename(filename)
+            if name == "phyai" and version.is_devrelease:
+                self.versions.add(version)
+
+
+index = WheelIndex()
+url = sys.argv[1] + "phyai/"
+with urlopen(url, timeout=30) as response:
+    index.feed(response.read().decode("utf-8"))
+if not index.versions:
+    sys.exit(f"No PhyAI nightly wheel found at {url}")
+print(max(index.versions))
+PYEOF
 }
 
 # OpenVLA-OFT pins tensorflow==2.15.0, sentencepiece==0.1.99, and
@@ -3023,8 +3057,9 @@ EOF
 }
 
 install_phyai_runtime() {
-    local phyai_version
-    phyai_version=$(phyai_version_for_recipe)
+    local recipe phyai_version phyai_index="https://mingti-org.github.io/phyai/simple/"
+    recipe=$(phyai_version_for_recipe)
+    phyai_version="$recipe"
     local cuda_line expected_cuda_major cudart_lib
     cuda_line=$(agentic_cuda_line)
     case "$cuda_line" in
@@ -3061,25 +3096,24 @@ PYEOF
 ) || exit 1
     read -r torch_before transformers_before <<< "$version_output"
 
-    install_engine_requirements "$(agentic_requirements_file phyai "$phyai_version")"
-    env -u UV_TORCH_BACKEND uv pip install --no-deps \
+    install_engine_requirements "$(agentic_requirements_file phyai "$recipe")"
+    if [ "$recipe" = "nightly" ]; then
+        # Resolve once so a publication during installation cannot mix builds.
+        phyai_version=$(latest_phyai_nightly "$phyai_index") || return 1
+        echo "[install.sh] Selected PhyAI nightly $phyai_version"
+    fi
+    env -u UV_TORCH_BACKEND uv pip install --no-deps --refresh \
         "phyai==${phyai_version}" \
         "phyai-kernel==${phyai_version}" \
         "phyai-ext==${phyai_version}" \
-        --index https://mingti-org.github.io/phyai/simple/
+        "phyai-utils-tools==${phyai_version}" \
+        --index "$phyai_index"
     if [ "$MODEL" = "openpi" ]; then
         # PI0.5 also serves HTTP evaluation through the PhyAI Gateway.
         install_engine_requirements "$SCRIPT_DIR/agentic/phyai_${phyai_version}_http.txt"
         env -u UV_TORCH_BACKEND uv pip install --no-deps \
             "phyai-gateway==${phyai_version}" \
-            "phyai-utils-tools==${phyai_version}" \
-            --index https://mingti-org.github.io/phyai/simple/
-    else
-        # wan22_wm reuses PhyAI's Cosmos3 Wan VAE, whose package imports
-        # phyai-utils-tools; the Wan recipe does not need the HTTP Gateway.
-        env -u UV_TORCH_BACKEND uv pip install --no-deps \
-            "phyai-utils-tools==${phyai_version}" \
-            --index https://mingti-org.github.io/phyai/simple/
+            --index "$phyai_index"
     fi
 
     export CUDNN_FRONTEND_CUDART_LIB_NAME="$cudart_lib"

@@ -155,13 +155,8 @@ remaining metrics.
 Run the Wan World Model with PhyAI
 ----------------------------------
 
-PhyAI can also run the action-conditioned Wan world model used in
-:doc:`Wan RL <../../examples/embodied/wan>`. With
-``env.train.backend: phyai_wan``, each environment worker runs PhyAI's
-``wan22_wm`` plugin in its own process. The plugin loads the same
-``RLinf/RLinf-Wan-LIBERO-*`` checkpoint as the default ``wan`` backend and
-runs the denoising loop and video decoding as CUDA Graphs. The OpenVLA-OFT
-policy, the reward model, and GRPO stay unchanged.
+Use PhyAI to run Wan on NVIDIA GPUs for LIBERO-Spatial training.
+DiffSynth and PhyAI use the same Wan checkpoint and reward model.
 
 Install the Wan Environment
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -181,15 +176,8 @@ model, and PhyAI into one virtual environment, then activate it:
      --engine phyai
    source .venv/bin/activate
 
-What this does:
-
-1. Installs RLinf, OpenVLA-OFT, and the Wan world model as for the default
-   Wan recipe. PhyAI needs Python 3.12, and OpenVLA-OFT's TensorFlow 2.15 and
-   ``tensorflow-addons`` dependencies have no Python 3.12 builds, so the
-   installer uses TensorFlow 2.16.1 and skips ``tensorflow-addons``.
-2. Installs the PhyAI packages at the version RLinf is tested with for this
-   recipe, without changing the Torch and Transformers versions OpenVLA-OFT
-   needs.
+The installer selects the latest PhyAI nightly for Wan and logs its version.
+The PI0.5 LIBERO recipe stays on ``0.2.0rc1``.
 
 Configure and Run
 ~~~~~~~~~~~~~~~~~
@@ -198,24 +186,21 @@ Download the OpenVLA-OFT checkpoint and the Wan weights as described in
 :doc:`Wan RL <../../examples/embodied/wan>`, then set ``actor.model.model_path``
 and ``env.train.wan_wm_hf_ckpt_path`` in
 ``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml``.
-The file differs from ``wan_libero_spatial_grpo_openvlaoft.yaml`` only in these
-``env.train`` keys:
+Both recipes use ``backend: wan``. The default engine is ``diffsynth``.
+The PhyAI recipe uses these settings:
 
 .. code-block:: yaml
 
    env:
      train:
-       backend: phyai_wan
+       backend: wan
+       engine: phyai
        enable_offload: False
        use_cuda_graph: True
        vae_max_batch_size: 8
 
-``backend: phyai_wan`` selects the PhyAI world model. With PhyAI, the world
-model uses about 16.5 GB of GPU memory per worker, so ``enable_offload: False``
-keeps it on the GPU next to the actor and rollout instead of moving it to the
-CPU after every rollout. ``use_cuda_graph`` records the denoising loop and
-video decoding once and replays them on later steps. ``vae_max_batch_size``
-caps how many videos the decoder processes at once, which bounds its memory.
+This configuration keeps Wan on the GPU between rollouts. It uses CUDA Graphs
+for denoising and video decoding and decodes up to eight videos at a time.
 
 Launch training from the repository root:
 
@@ -223,26 +208,32 @@ Launch training from the repository root:
 
    rlinf train wan_libero_spatial_grpo_openvlaoft_phyai
 
-Compare with the Default Backend
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Compare PhyAI with DiffSynth
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-These results are measured on NVIDIA H800 80 GB GPUs with
-``RLinf/RLinf-Wan-LIBERO-Spatial``.
+The following H800 80 GB measurements used ``RLinf/RLinf-Wan-LIBERO-Spatial``.
+Results can vary across nightly builds.
 
-- **Accuracy**: over 256-step rollouts driven by the same initial frames and
-  actions, PhyAI frames differ from the default backend by a mean absolute
-  error of 0.0069 on the ``[-1, 1]`` pixel scale. The reward model's
-  probabilities correlate at 0.992, and per-frame success labels agree on
-  2,044 of 2,048 frames (99.8%).
-- **Speed**: on one GPU, one environment step (8 new frames per environment
-  plus their rewards) takes 628 ms instead of 986 ms for 8 environments and
-  1,244 ms instead of 1,939 ms for 16 environments, and peak memory drops from
-  31.8 GB and 41.8 GB to about 16.5 GB.
-- **Training**: in GRPO on four GPUs with 64 environments, 256 steps per
-  episode, and the actor, rollout, and environment workers sharing the GPUs,
-  a training step takes 123 s instead of 199 s (1.62x). The time spent in
-  environment interaction drops from 86 s to 55 s, and ``env/success_once``
-  matches the default backend on the first two steps.
+With the same initial frames and actions, the two engines agreed on success
+for 2,044 of 2,048 frames (99.8%) across eight 256-step rollouts. The mean
+absolute pixel difference was 0.0069 on the ``[-1, 1]`` scale. The correlation
+between reward probabilities was 0.992.
+
+One environment step generates eight frames per environment and scores them.
+The table shows latency and peak GPU memory on one H800.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Environments
+     - DiffSynth
+     - PhyAI
+   * - 8
+     - 986 ms, 31.8 GiB
+     - 628 ms, 16.4 GiB
+   * - 16
+     - 1,939 ms, 41.8 GiB
+     - 1,244 ms, 16.5 GiB
 
 .. _phyai-http-evaluation-en:
 

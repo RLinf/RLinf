@@ -1,9 +1,6 @@
-# Common runtime dependencies for RLinf's in-process PhyAI 0.2.1.dev20261218
-# Wan world-model environment backend (OpenVLA-OFT + Wan).
+# Common dependencies for the PhyAI nightly engine (OpenVLA-OFT + Wan).
 # PhyAI packages are installed separately with --no-deps so their metadata
 # cannot replace the RLinf/OpenVLA-OFT Torch and Transformers stack.
-# This is the first PhyAI build that ships the wan22_wm plugin; replace it with
-# the next PhyAI release once one is tagged.
 
 apache-tvm-ffi==0.1.13.post3
 setproctitle==1.3.7

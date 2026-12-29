@@ -1,5 +1,5 @@
-# PhyAI 0.2.1.dev20261218 on CUDA 13 (Torch 2.11.0+cu130).
--r phyai_0.2.1.dev20261218_common.txt
+# PhyAI nightly on CUDA 13 (Torch 2.11.0+cu130).
+-r phyai_nightly_common.txt
 
 # CUDA 13 FlashInfer closure for Python 3.12 and Torch 2.11.0+cu130.
 flashinfer-python[cu13]==0.7.4
