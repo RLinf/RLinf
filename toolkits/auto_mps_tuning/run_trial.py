@@ -35,10 +35,12 @@ os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment
 from rlinf.config import validate_cfg  # noqa: E402
 from rlinf.runners.embodied_runner import EmbodiedRunner  # noqa: E402
 from rlinf.scheduler import Cluster  # noqa: E402
+from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
+    attached_client_pids,
+)
 from rlinf.utils.placement import EmbodiedComponentPlacement  # noqa: E402
 from rlinf.workers.env.env_worker import EnvWorker  # noqa: E402
 from rlinf.workers.rollout.utils import get_rollout_backend_worker  # noqa: E402
-from toolkits.auto_mps_tuning.mps import attached_client_pids  # noqa: E402
 
 WARMUP_WINDOWS_ENV = "RLINF_MPS_TRIAL_WARMUP_WINDOWS"
 MEASURE_WINDOWS_ENV = "RLINF_MPS_TRIAL_MEASURE_WINDOWS"
@@ -181,8 +183,7 @@ def main(cfg: DictConfig) -> None:
                 {
                     **os.environ,
                     "CUDA_MPS_PIPE_DIRECTORY": cfg.cluster.mps.pipe_directory,
-                },
-                exclude=set(),
+                }
             )
             if len(clients) != expected:
                 raise RuntimeError(

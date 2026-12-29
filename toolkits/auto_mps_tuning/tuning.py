@@ -19,14 +19,15 @@ import json
 import math
 import os
 import select
-import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -41,15 +42,15 @@ os.environ.setdefault("REPO_PATH", str(_REPO_ROOT))
 os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment"))
 
 from rlinf.scheduler.cluster.utils import parse_rank_config  # noqa: E402
-from rlinf.utils.logging import get_logger  # noqa: E402
-from toolkits.auto_mps_tuning.mps import (  # noqa: E402
+from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
+    attached_client_pids,
     check_mps_prerequisites,
     disabled_mps_environment,
-    handle_signals,
-    mps_daemon,
-    run_child,
+    mps_control,
+    start_mps,
     wait_for_mps_clients,
 )
+from rlinf.utils.logging import get_logger  # noqa: E402
 from toolkits.auto_mps_tuning.run_trial import (  # noqa: E402
     MEASURE_WINDOWS_ENV,
     WARMUP_WINDOWS_ENV,
@@ -76,6 +77,124 @@ _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES = frozenset(
 )
 
 _CLI_TUNING_OVERRIDES: dict[str, Any] = {}
+
+
+_MPS_CLIENT_POLL_INTERVAL_S = 0.1
+_CLIENT_SHUTDOWN_GRACE_S = 2.0
+_CLIENT_SHUTDOWN_TERM_S = 5.0
+_CLIENT_SHUTDOWN_KILL_S = 2.0
+
+
+@contextmanager
+def _handle_signals() -> Iterator[None]:
+    """Convert SIGTERM to SystemExit(143) and shield teardown from repeat signals."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+
+    def _on_signal(signum: int, frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if callable(prev_int):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if signum == signal.SIGTERM:
+            raise SystemExit(128 + signal.SIGTERM)
+        if callable(prev_int):
+            prev_int(signum, frame)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    if callable(prev_int):
+        signal.signal(signal.SIGINT, _on_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+
+
+def _run_child(
+    command: list[str],
+    env: dict[str, str],
+    *,
+    stdout: Any = None,
+    stderr: Any = None,
+    timeout: float | None = None,
+) -> int:
+    """Run a child process, sending SIGTERM before escalating to SIGKILL on unwind."""
+    with subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env) as process:
+        try:
+            return process.wait(timeout=timeout)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def _wait_clients_empty(
+    environment: dict[str, str], timeout_s: float, *, exclude: set[int]
+) -> set[int]:
+    """Poll until no attached CUDA clients remain, returning any lingering PIDs."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = attached_client_pids(environment) - exclude
+        if not remaining:
+            return set()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return remaining
+        time.sleep(min(_MPS_CLIENT_POLL_INTERVAL_S, left))
+
+
+def _signal_clients(pids: set[int], sig: signal.Signals) -> None:
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _drain_clients(environment: dict[str, str]) -> None:
+    """Wait briefly for attached CUDA clients to disconnect, then terminate stragglers."""
+    exclude = {os.getpid(), os.getppid()}
+    remaining = _wait_clients_empty(
+        environment, _CLIENT_SHUTDOWN_GRACE_S, exclude=exclude
+    )
+    if not remaining:
+        return
+    get_logger().warning(
+        f"MPS clients {sorted(remaining)} still attached at shutdown; sending SIGTERM"
+    )
+    _signal_clients(remaining, signal.SIGTERM)
+    remaining = _wait_clients_empty(
+        environment, _CLIENT_SHUTDOWN_TERM_S, exclude=exclude
+    )
+    if not remaining:
+        return
+    get_logger().warning(
+        f"MPS clients {sorted(remaining)} ignored SIGTERM; sending SIGKILL"
+    )
+    _signal_clients(remaining, signal.SIGKILL)
+    _wait_clients_empty(environment, _CLIENT_SHUTDOWN_KILL_S, exclude=exclude)
+
+
+@contextmanager
+def _trial_service(log_dir: Path, devices: dict[str, str]) -> Iterator[dict[str, str]]:
+    """Own a short-lived service exclusively for a probe or calibration trial."""
+    with tempfile.TemporaryDirectory(prefix="rlinf-mps-trial-", dir="/tmp") as root:
+        env = start_mps(Path(root), devices, log_dir)
+        try:
+            yield env
+        finally:
+            try:
+                _drain_clients(env)
+            finally:
+                # This temporary pipe belongs exclusively to this trial.
+                mps_control(env, "quit")
 
 
 class _TrialOOMError(RuntimeError):
@@ -235,7 +354,7 @@ def discover_resources(
 ) -> dict[str, Any]:
     """Measure SM limits using fresh CUDA contexts in probe subprocesses."""
     directory.mkdir(parents=True, exist_ok=True)
-    probe_env = disabled_mps_environment(directory)
+    probe_env = disabled_mps_environment()
     probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())
     inventory = _probe(probe_env)["devices"]
     drivers = subprocess.check_output(
@@ -255,7 +374,7 @@ def discover_resources(
         f"{physical_sms} SMs/GPU, {len(inventory)} GPUs, driver={driver}",
     )
     mapping: dict[int, int] = {}
-    with mps_daemon(directory / "mps", devices) as environment:
+    with _trial_service(directory / "mps", devices) as environment:
         for percentage in range(min_percentage, 101):
             environment["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(percentage)
             probe_devices = _probe(environment, mps=True)["devices"]
@@ -567,7 +686,7 @@ def trial_config(
 
 
 def _recommended_yaml_dict(recommendation: Mapping[str, Any]) -> dict[str, Any]:
-    """Build the full reproducible YAML override dict from a recommendation summary."""
+    """Return the settings measured by the tuner, independent of the service path."""
     return {
         "rollout": {
             "pipeline_stage_num": int(recommendation["recommended_pipeline_stage_num"]),
@@ -580,23 +699,18 @@ def _recommended_yaml_dict(recommendation: Mapping[str, Any]) -> dict[str, Any]:
 
 def _format_recommendation(recommendation: dict[str, Any], path: Path) -> str:
     """Format a copy-pasteable YAML recommendation summary for the user."""
-    reason = recommendation["reason"]
-    if reason == "mps_tuned":
-        heading = "For manual setup, point pipe_directory at your running MPS service:"
-    elif reason == "pipeline_1_faster":
-        heading = "One stage without MPS was faster. To apply manually, use:"
+    if recommendation["recommended_mps"]["enabled"]:
+        gpus = ",".join(map(str, recommendation["gpu_indices"]))
+        heading = (
+            f"python rlinf/scheduler/hardware/accelerators/nvidia_mps.py start --gpus {gpus}\n"
+            "Combine the reported pipe_directory with these settings in your training YAML:"
+        )
     else:
-        heading = "Running without MPS was faster. To apply manually, use:"
+        heading = "Run without MPS. Apply these settings to your training YAML:"
     snippet = yaml.safe_dump(
         _recommended_yaml_dict(recommendation), sort_keys=False
     ).rstrip()
-    return (
-        f"MPS auto-tuning complete. Summary saved to {path}\n"
-        "Replace RECIPE with your training configuration.\n"
-        "python toolkits/auto_mps_tuning/launch.py "
-        f"--recommendation {shlex.quote(str(path))} -- rlinf train RECIPE\n"
-        f"{heading}\n{snippet}"
-    )
+    return f"MPS auto-tuning complete. Summary saved to {path}\n{heading}\n{snippet}"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -696,10 +810,10 @@ def tune_config(
             "input",
         ]
         log_path = trial_dir / "run.log"
-        child_env = _child_launch_environment(
-            disabled_mps_environment(trial_dir), active
+        child_env = _child_launch_environment(disabled_mps_environment(), active)
+        daemon = (
+            _trial_service(trial_dir / "mps", devices) if use_mps else nullcontext()
         )
-        daemon = mps_daemon(trial_dir / "mps", devices) if use_mps else nullcontext()
         with daemon as service, log_path.open("w") as log:
             trial = trial_config(
                 cfg,
@@ -710,7 +824,7 @@ def tune_config(
                 pipeline_stage_num=pipeline_stage_num,
             )
             OmegaConf.save(trial, trial_dir / "input.yaml")
-            returncode = run_child(
+            returncode = _run_child(
                 command,
                 child_env,
                 stdout=log,
@@ -742,7 +856,7 @@ def tune_config(
         )
         return measured
 
-    with handle_signals():
+    with _handle_signals():
         native_baseline = measure(FULL_CAPS.copy(), phase="baseline", use_mps=False)
         resources = discover_resources(
             run_dir / "resource_probe",
@@ -853,10 +967,6 @@ def tune_config(
                 "gpu_indices": [int(index) for index in devices],
                 "recommended_mps": {
                     "enabled": True,
-                    "pipe_directory": OmegaConf.select(
-                        cfg, "cluster.mps.pipe_directory"
-                    )
-                    or "/tmp/rlinf-mps",
                     "worker_groups": {
                         env_group: caps["env"],
                         rollout_group: caps["rollout"],

@@ -16,28 +16,19 @@
 
 import json
 import os
-import signal
 import subprocess
-import sys
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-import hydra
 import pytest
 import yaml
 from omegaconf import OmegaConf
 
 from rlinf.scheduler.cluster.config import ClusterConfig
-from rlinf.scheduler.hardware.accelerators.accelerator import (
-    AcceleratorType,
-    AcceleratorUtil,
-)
+from rlinf.scheduler.hardware.accelerators import nvidia_mps
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_mps import MPSConfig
-from toolkits.auto_mps_tuning import launch, tuning
-from toolkits.auto_mps_tuning import mps as nvidia_mps
-from toolkits.auto_mps_tuning.mps import check_mps_prerequisites
+from toolkits.auto_mps_tuning import tuning
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -225,48 +216,26 @@ def test_external_mps_environment(monkeypatch):
         ClusterConfig.from_dict_cfg(cfg.cluster).mps.worker_env(env)
 
 
-def test_mps_examples():
-    for rel_path, expected in (
-        (
-            "examples/embodiment/config/maniskill_ppo_mlp_mps.yaml",
-            {"EnvGroup": 100, "RolloutGroup": 100},
-        ),
-        (
-            "examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml",
-            {"EnvGroup": 100, "RolloutGroup": 89},
-        ),
-        (
-            "tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml",
-            {"EnvGroup": 100, "RolloutGroup": 100},
-        ),
-    ):
-        raw = OmegaConf.load(REPO_ROOT / rel_path)
-        mps = ClusterConfig.from_dict_cfg(raw.cluster).mps
-        assert mps.worker_groups == expected
-        assert mps.pipe_directory == "/tmp/rlinf-mps"
-
-
-def test_host_prerequisites_and_narrow_client_drain(monkeypatch, tmp_path):
-    """Verify cache-independent pipe path cap, GPU checks, quit fallback, and narrow drain."""
-    short_dir = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path("/tmp")
-    monkeypatch.setattr(tempfile, "tempdir", str(short_dir))
-    assert nvidia_mps._short_temp_dir(24) == short_dir.resolve()
-
-    long_tmp = tmp_path / ("a" * 100)
-    long_tmp.mkdir()
-    monkeypatch.setattr(tempfile, "tempdir", str(long_tmp))
-    assert nvidia_mps._short_temp_dir(24) == Path("/tmp")
-    disabled_env = nvidia_mps.disabled_mps_environment(tmp_path)
-    assert (
-        len(disabled_env["CUDA_MPS_PIPE_DIRECTORY"].encode())
-        <= nvidia_mps._MAX_MPS_PIPE_DIR_BYTES
+def test_mps_e2e_config(monkeypatch):
+    monkeypatch.setenv("RLINF_TEST_MPS_PIPE", "/tmp/rlinf-mps")
+    raw = OmegaConf.load(
+        REPO_ROOT / "tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml"
     )
+    mps = ClusterConfig.from_dict_cfg(raw.cluster).mps
+    assert mps.worker_groups == {"EnvGroup": 100, "RolloutGroup": 89}
+    assert mps.pipe_directory == "/tmp/rlinf-mps"
 
-    monkeypatch.setattr(
-        AcceleratorUtil,
-        "get_accelerator_type",
-        staticmethod(lambda: AcceleratorType.NV_GPU),
-    )
+
+def test_mps_prerequisites(monkeypatch):
+    """Check GPU selection and isolation of native trials."""
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/unrelated")
+    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "5")
+    env = nvidia_mps.disabled_mps_environment()
+    pipe = Path(env["CUDA_MPS_PIPE_DIRECTORY"])
+    assert pipe.is_absolute() and not pipe.exists() and len(bytes(pipe)) <= 90
+    assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in env
+    assert env["CUDA_MPS_PIPE_DIRECTORY"] != "/tmp/unrelated"
+
     monkeypatch.setattr(nvidia_mps.shutil, "which", lambda _cmd: "/usr/bin/tool")
     monkeypatch.setattr(
         nvidia_mps.subprocess,
@@ -277,49 +246,11 @@ def test_host_prerequisites_and_narrow_client_drain(monkeypatch, tmp_path):
             stdout="0, GPU-0000, 8.0\n1, MIG-1111, 8.0\n2, GPU-2222, 6.1\n",
         ),
     )
-    check_mps_prerequisites(gpu_indices=(0,))
+    nvidia_mps.check_mps_prerequisites(gpu_indices=(0,))
     with pytest.raises(ValueError, match="MIG"):
-        check_mps_prerequisites(gpu_indices=(1,))
+        nvidia_mps.check_mps_prerequisites(gpu_indices=(1,))
     with pytest.raises(ValueError, match="Volta"):
-        check_mps_prerequisites(gpu_indices=(2,))
-
-    pipe_dir = tmp_path / "mps_pipes"
-    (pipe_dir / "pipes").mkdir(parents=True)
-    env = {**os.environ, "CUDA_MPS_PIPE_DIRECTORY": str(pipe_dir / "pipes")}
-    commands = []
-
-    def fail_query(_env, cmd):
-        commands.append(cmd)
-        if cmd == "get_server_list":
-            raise subprocess.CalledProcessError(1, "nvidia-cuda-mps-control")
-        return ""
-
-    monkeypatch.setattr(nvidia_mps, "mps_control", fail_query)
-    nvidia_mps._stop_daemon_process(env)
-    assert commands == ["get_server_list", "quit"]
-
-    pipe_dir2 = tmp_path / "mps_pipes2"
-    (pipe_dir2 / "pipes").mkdir(parents=True)
-    env2 = {**os.environ, "CUDA_MPS_PIPE_DIRECTORY": str(pipe_dir2 / "pipes")}
-    signalled, calls = [], 0
-
-    def fake_control(_env, cmd):
-        nonlocal calls
-        if cmd == "get_server_list":
-            return "55555"
-        if cmd == "get_client_list 55555":
-            calls += 1
-            return "44444" if calls == 1 else ""
-        return ""
-
-    monkeypatch.setattr(nvidia_mps, "mps_control", fake_control)
-    monkeypatch.setattr(nvidia_mps, "_CLIENT_SHUTDOWN_GRACE_S", 0.0)
-    monkeypatch.setattr(nvidia_mps, "_CLIENT_SHUTDOWN_TERM_S", 0.1)
-    monkeypatch.setattr(
-        nvidia_mps.os, "kill", lambda pid, sig: signalled.append((pid, sig))
-    )
-    nvidia_mps._stop_daemon_process(env2)
-    assert signalled == [(44444, signal.SIGTERM)]
+        nvidia_mps.check_mps_prerequisites(gpu_indices=(2,))
 
 
 def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
@@ -344,11 +275,6 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         "rollout.pipeline_stage_num=2",
     ]
 
-    monkeypatch.setattr(
-        AcceleratorUtil,
-        "get_accelerator_type",
-        staticmethod(lambda: AcceleratorType.NV_GPU),
-    )
     for bad in (
         {"rollout": {"pipeline_stage_num": 1}},
         {
@@ -409,7 +335,7 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
     def private_daemon(log_dir, devices):
         yield {"CUDA_MPS_PIPE_DIRECTORY": str(log_dir / "private")}
 
-    monkeypatch.setattr(tuning, "mps_daemon", private_daemon)
+    monkeypatch.setattr(tuning, "_trial_service", private_daemon)
     scoped = _base_cfg(
         cluster={
             "component_placement": {"env,rollout": "0", "actor": "1"},
@@ -429,7 +355,7 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
     )
     assert rec["reason"] == "mps_tuned"
     assert rec["gpu_indices"] == [0]
-    assert rec["recommended_mps"]["pipe_directory"] == "/tmp/external"
+    assert "pipe_directory" not in rec["recommended_mps"]
     for path in Path(rec["run_dir"]).glob("*/input.yaml"):
         options = OmegaConf.load(path).cluster.mps
         if options.enabled:
@@ -465,10 +391,10 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
     for sample in (
         {
             "reason": "mps_tuned",
+            "gpu_indices": [0],
             "recommended_pipeline_stage_num": 2,
             "recommended_mps": {
                 "enabled": True,
-                "pipe_directory": "/tmp/rlinf-mps",
                 "worker_groups": {"EnvGroup": 100, "RolloutGroup": 89},
             },
         },
@@ -494,145 +420,157 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         assert dict(merged.cluster.mps) == sample["recommended_mps"]
 
 
-@pytest.mark.parametrize(
-    "mode,expected_stages",
-    [("tuned", 2), ("native", 1), ("manual", 3), ("override", 4)],
-)
-@pytest.mark.parametrize(
-    "previous",
-    ["", "  mps: {worker_groups: [Old]}\n", "  mps: {worker_groups: {Old: 10}}\n"],
-)
-def test_launch_mps_training(tmp_path, monkeypatch, mode, expected_stages, previous):
-    (tmp_path / "recipe.yaml").write_text(
-        f"cluster:\n  num_nodes: 1\n{previous}rollout:\n  pipeline_stage_num: 3\n"
-    )
-    enabled = mode != "native"
-    groups = {"EnvGroup": 100, "RolloutGroup": 89}
-    if mode in ("manual", "override"):
-        args = ["--quota", "EnvGroup=100", "--quota", "RolloutGroup=89"]
-        if mode == "manual":
-            args.extend(["--gpus", "2"])
-    else:
-        rec = tmp_path / "recommendation.json"
-        rec.write_text(
-            json.dumps(
-                {
-                    "recommended_pipeline_stage_num": 2 if enabled else 1,
-                    "recommended_mps": {
-                        "enabled": True,
-                        "pipe_directory": "/tmp/external",
-                        "worker_groups": groups,
-                    }
-                    if enabled
-                    else {"enabled": False},
-                    "gpu_indices": [2],
-                }
-            )
-        )
-        args = ["--recommendation", str(rec)]
-    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/external")
-    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "20")
-    monkeypatch.setattr(
-        AcceleratorUtil, "get_accelerator_type", lambda: AcceleratorType.NV_GPU
-    )
-    commands = []
-
-    def nvidia_cli(command, **kwargs):
-        assert enabled
-        if command[0] == "nvidia-smi":
-            output = "0, GPU-0, 8.0\n2, GPU-2, 8.0\n"
-        else:
-            assert command[0] == "nvidia-cuda-mps-control"
-            expected_gpus = "GPU-0,GPU-2" if mode == "override" else "GPU-2"
-            assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == expected_gpus
-            pipe = kwargs["env"]["CUDA_MPS_PIPE_DIRECTORY"]
-            assert pipe != "/tmp/external" and Path(pipe).is_dir()
-            commands.append((kwargs.get("input", "-d").strip(), pipe))
-            output = ""
-        return subprocess.CompletedProcess(command, 0, stdout=output)
-
-    monkeypatch.setattr(subprocess, "run", nvidia_cli)
+@pytest.fixture
+def mps_host(tmp_path, monkeypatch):
+    """Emulate only the NVIDIA executables on a two-GPU host."""
+    monkeypatch.setattr(nvidia_mps, "_SERVICE_BASE", tmp_path)
     monkeypatch.setattr(nvidia_mps.shutil, "which", lambda name: name)
-    out = tmp_path / "child.json"
-    code = launch.main(
-        [
-            *args,
-            "--",
-            sys.executable,
-            "-c",
-            "import json, os, sys\n"
-            "assert 'rlinf-mps-disabled-' in os.environ['CUDA_MPS_PIPE_DIRECTORY']\n"
-            "assert 'CUDA_MPS_ACTIVE_THREAD_PERCENTAGE' not in os.environ\n"
-            "json.dump(sys.argv[2:], open(sys.argv[1], 'w'))\n"
-            "sys.exit(7)\n",
-            str(out),
-            "+note='two words'",
-            *(["rollout.pipeline_stage_num=4"] if mode == "override" else []),
-        ]
-    )
-    assert code == 7
-    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(tmp_path)):
-        cfg = hydra.compose(config_name="recipe", overrides=json.loads(out.read_text()))
-    assert cfg.note == "two words"
-    assert cfg.rollout.pipeline_stage_num == expected_stages
-    if enabled:
-        pipe = cfg.cluster.mps.pipe_directory
-        assert MPSConfig.parse(cfg.cluster.mps) == MPSConfig(pipe, groups)
-        assert commands[0] == ("-d", pipe)
-        assert commands[-1] == ("quit", pipe)
-        assert not Path(pipe).exists()
-    else:
-        assert dict(cfg.cluster.mps) == {"enabled": False}
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", "/tmp/unrelated")
+    monkeypatch.setenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", "5")
+    state = {"commands": [], "clients": "", "running": False, "status": "ACTIVE"}
+
+    def run(command, **kwargs):
+        if command[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(
+                command, 0, "0, GPU-a, 8.0\n2, GPU-b, 8.0\n"
+            )
+        assert command[0] == "nvidia-cuda-mps-control"
+        env = kwargs["env"]
+        assert env["CUDA_MPS_PIPE_DIRECTORY"] != "/tmp/unrelated"
+        assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in env
+        cmd = kwargs.get("input", "-d").strip()
+        state["commands"].append(cmd)
+        output = ""
+        if cmd == "-d":
+            assert not state["running"]
+            state["running"] = True
+            state["uuids"] = env["CUDA_VISIBLE_DEVICES"]
+        elif not state["running"]:
+            return subprocess.CompletedProcess(command, 1, "", "no daemon")
+        elif cmd == "get_server_list":
+            output = "12345"
+        elif cmd == "get_client_list 12345":
+            output = state["clients"]
+        elif cmd == "get_server_status 12345":
+            output = state["status"]
+            state["status"] = "ACTIVE"
+        elif cmd == "quit":
+            state["running"] = False
+        else:
+            assert cmd == f"start_server -uid {os.getuid()}"
+        return subprocess.CompletedProcess(command, 0, output, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return state
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        {"recommended_pipeline_stage_num": True},
-        {"recommended_mps": {"enabled": True, "worker_groups": {"EnvGroup": 101}}},
-        {"gpu_indices": [False]},
-    ],
-)
-def test_launch_rejects_invalid_recommendation(tmp_path, monkeypatch, bad):
-    rec = tmp_path / "recommendation.json"
-    rec.write_text(
-        json.dumps(
-            {
-                "recommended_pipeline_stage_num": 2,
-                "recommended_mps": {
-                    "enabled": True,
-                    "worker_groups": {"EnvGroup": 100},
-                },
-                **bad,
-            }
+def test_service_lifecycle(mps_host, tmp_path, capsys):
+    pipe = tmp_path / f"rlinf-mps-{os.getuid()}" / "default"
+    mps_host["status"] = "INITIALIZING"
+    for _ in range(2):
+        nvidia_mps.main(["start", "--gpus", "2"])
+        assert capsys.readouterr().out == (
+            "Add the following settings to your training YAML:\n"
+            f"cluster:\n  mps:\n    pipe_directory: {pipe}\n"
         )
-    )
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **kw: pytest.fail("unexpected GPU check")
-    )
-    with pytest.raises(SystemExit) as error:
-        launch.main(["--recommendation", str(rec), "--", "rlinf", "train", "recipe"])
-    assert error.value.code == 2
+    assert mps_host["commands"].count("-d") == 1
+    assert mps_host["commands"].count("get_server_status 12345") == 3
+    assert mps_host["uuids"] == "GPU-b"
+    with pytest.raises(SystemExit):
+        nvidia_mps.main(["start", "--gpus", "0"])
+    assert "changing GPUs" in capsys.readouterr().err
+    mps_host["clients"] = "44444\n55555"
+    nvidia_mps.main(["status"])
+    status = capsys.readouterr().out
+    assert "ACTIVE" in status and "GPUs: 2" in status and "44444" in status
+    with pytest.raises(SystemExit):
+        nvidia_mps.main(["stop"])
+    assert "55555" in capsys.readouterr().err
+    assert "quit" not in mps_host["commands"]
+    mps_host["clients"] = ""
+    nvidia_mps.main(["stop"])
+    nvidia_mps.main(["stop"])
+    assert mps_host["commands"].count("quit") == 1
+    assert not pipe.exists()
 
 
-@pytest.mark.parametrize(
-    "args, message",
-    [
-        ([], "required"),
-        (["--quota", "EnvGroup=80", "--recommendation", "result.json"], "not allowed"),
-        (["--quota", "EnvGroup"], "GROUP=PERCENT"),
-        (["--quota", "=80"], "GROUP=PERCENT"),
-        (["--quota", "EnvGroup=80.5"], "GROUP=PERCENT"),
-        (["--quota", "EnvGroup=0"], "[1, 100]"),
-        (["--quota", "EnvGroup=101"], "[1, 100]"),
-        (["--quota", "EnvGroup=80", "--quota", " EnvGroup =90"], "Duplicate"),
-    ],
-)
-def test_launch_rejects_invalid_quotas(args, message, capsys, monkeypatch):
-    monkeypatch.setattr(
-        subprocess, "run", lambda *a, **kw: pytest.fail("unexpected GPU check")
+def test_service_pipe_and_tuning_yaml(mps_host, capsys):
+    nvidia_mps.main(["start", "--name", "job", "--gpus", "0"])
+    settings = yaml.safe_load(capsys.readouterr().out.split("\n", 1)[1])
+    assert settings["cluster"]["mps"]["pipe_directory"].endswith("/job")
+    result = {
+        "reason": "mps_tuned",
+        "gpu_indices": [0],
+        "recommended_mps": {"enabled": True, "worker_groups": {"Sim": 80}},
+        "recommended_pipeline_stage_num": 2,
+    }
+    text = tuning._format_recommendation(result, Path("recommendation.json"))
+    assert "pipe_directory:" not in text and "start --gpus 0" in text
+    cfg = OmegaConf.merge(
+        _base_cfg(), settings, yaml.safe_load(text.split(":\n", 1)[1])
     )
-    with pytest.raises(SystemExit) as error:
-        launch.main([*args, "--", "rlinf", "train", "recipe"])
-    assert error.value.code == 2
-    assert message in capsys.readouterr().err
+    mps = ClusterConfig.from_dict_cfg(cfg.cluster).mps
+    env = {"GROUP_NAME": "Sim", "VISIBLE_DEVICES": "0", "ACCELERATOR_TYPE": "NV_GPU"}
+    assert mps.worker_env(env)["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "80"
+    with pytest.raises(ValueError, match="covers"):
+        mps.worker_env({**env, "VISIBLE_DEVICES": "2"})
+    nvidia_mps.main(["stop", "--name", "job"])
+
+
+def test_service_refuses_unknown_path(mps_host, tmp_path):
+    directory = tmp_path / f"rlinf-mps-{os.getuid()}"
+    directory.mkdir(mode=0o700)
+    (directory / "default").mkdir()
+    for args in [["stop"], ["start"], ["stop", "--name", "../other"]]:
+        with pytest.raises(SystemExit):
+            nvidia_mps.main(args)
+    assert (directory / "default").exists()
+    assert not mps_host["commands"]
+
+
+def test_trial_service_is_temporary(mps_host, tmp_path):
+    with pytest.raises(ValueError, match="test failure"):
+        with tuning._trial_service(tmp_path, {"0": "GPU-a"}) as env:
+            pipe = Path(env["CUDA_MPS_PIPE_DIRECTORY"])
+            assert pipe.is_dir() and mps_host["running"]
+            raise ValueError("test failure")
+    assert not mps_host["running"]
+    assert not pipe.exists()
+
+
+def test_trial_quits_even_if_client_query_fails(mps_host, tmp_path):
+    with pytest.raises(ValueError, match="Cannot query clients"):
+        with tuning._trial_service(tmp_path, {"0": "GPU-a"}):
+            mps_host["clients"] = "Cannot query clients"
+    assert not mps_host["running"]
+
+
+def test_failed_start_and_stale_pipe(mps_host, capsys):
+    mps_host["status"] = "FAULT"
+    with pytest.raises(SystemExit):
+        nvidia_mps.main(["start"])
+    failed = capsys.readouterr()
+    assert not failed.out and "FAULT" in failed.err
+    assert not mps_host["running"]
+    nvidia_mps.main(["status"])
+    assert capsys.readouterr().out == "STOPPED\n"
+    nvidia_mps.main(["start"])
+    assert mps_host["uuids"] == "GPU-a,GPU-b"
+    nvidia_mps.main(["stop"])
+
+
+@pytest.mark.parametrize("gpu", ["9", "-1", "abc", "0,"])
+def test_invalid_gpu_does_not_start_daemon(mps_host, gpu):
+    with pytest.raises(SystemExit):
+        nvidia_mps.main(["start", "--gpus", gpu])
+    assert not mps_host["commands"]
+
+
+def test_unreadable_client_list_blocks_stop(mps_host):
+    nvidia_mps.main(["start", "--gpus", "0"])
+    mps_host["clients"] = "Cannot query clients"
+    with pytest.raises(SystemExit):
+        nvidia_mps.main(["stop"])
+    assert "quit" not in mps_host["commands"]
+    mps_host["clients"] = ""
+    nvidia_mps.main(["stop"])

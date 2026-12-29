@@ -587,7 +587,7 @@ Cluster MPS 配置
    cluster:
      num_nodes: 1
      mps:
-       pipe_directory: /tmp/rlinf-mps
+       pipe_directory: /tmp/rlinf-mps-1000/default
        worker_groups:
          EnvGroup: 100
          RolloutGroup: 89

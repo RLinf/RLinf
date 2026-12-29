@@ -624,7 +624,7 @@ See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>` for setup and tuning.
    cluster:
      num_nodes: 1
      mps:
-       pipe_directory: /tmp/rlinf-mps
+       pipe_directory: /tmp/rlinf-mps-1000/default
        worker_groups:
          EnvGroup: 100
          RolloutGroup: 89

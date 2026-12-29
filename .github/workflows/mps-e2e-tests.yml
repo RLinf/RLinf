@@ -30,13 +30,20 @@ jobs:
             --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps \
             runner.logger.log_path=../results
 
-      - name: Train with the tuning recommendation
+      - name: Train against a private MPS service
         timeout-minutes: 10
         run: |
           unset PYTHONPATH
-          .venv/bin/python toolkits/auto_mps_tuning/launch.py \
-            --recommendation ../results/mps_tuning/recommendation.json -- \
-            rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
+          export RAY_ADDRESS=local
+          set -o pipefail
+          mps=rlinf/scheduler/hardware/accelerators/nvidia_mps.py
+          name="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          settings=$(.venv/bin/python "$mps" start --gpus 0 --name "$name")
+          trap '.venv/bin/python "$mps" stop --name "$name"' EXIT
+          RLINF_TEST_MPS_PIPE=$(echo "$settings" | awk '/pipe_directory:/ {print $2}')
+          export RLINF_TEST_MPS_PIPE
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
+          .venv/bin/python "$mps" status --name "$name" | grep -q ACTIVE
 
       - name: Clean up
         if: always()
