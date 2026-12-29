@@ -21,12 +21,12 @@ from .base import (
     CoWWorkspaceMixin,
     ExecResult,
     IsolationLevel,
-    LeaseSpec,
     LocalWorkspaceSandbox,
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
     SandboxMode,
+    SandboxSpec,
 )
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
@@ -42,7 +42,6 @@ __all__ = [
     "ContainerSandbox",
     "ExecResult",
     "IsolationLevel",
-    "LeaseSpec",
     "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
@@ -52,4 +51,5 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxMode",
     "SandboxRegistry",
+    "SandboxSpec",
 ]

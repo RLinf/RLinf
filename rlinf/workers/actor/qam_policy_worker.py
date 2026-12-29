@@ -306,8 +306,8 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
     def set_global_step(self, step):
         self.global_step = int(step)
 
-    def get_rollout_sync_version(self):
-        return self.global_step
+    def get_rollout_policy_step(self) -> int:
+        return int(self.global_step)
 
     def get_rollout_state_dict(self):
         if self._use_fsdp_wrap:
@@ -328,6 +328,7 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
             "step": self.global_step,
             "seed": self.seed,
             "rank": self._rank,
+            "world_size": self._world_size,
             "config": OmegaConf.to_container(self.cfg, resolve=True),
         }
         if self._use_fsdp_wrap:
@@ -365,13 +366,10 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
             if self._use_fsdp_wrap
             else f"seed_{self.seed}.pt"
         )
+        shard_dir = fsdp_path / "local_shard_checkpoint"
         required = [metadata]
         if self._use_fsdp_wrap:
-            required.append(
-                fsdp_path
-                / "local_shard_checkpoint"
-                / f"checkpoint_rank_{self._rank}.pt"
-            )
+            required.append(shard_dir / f"checkpoint_rank_{self._rank}.pt")
         error = None
         try:
             missing = [str(file) for file in required if not file.is_file()]
@@ -382,6 +380,26 @@ class QAMPolicyWorker(EmbodiedFSDPActor):
                 raise ValueError(
                     f"{metadata}: expected seed {self.seed}, found {state['seed']}"
                 )
+            if "world_size" in state:
+                if state["world_size"] != self._world_size:
+                    raise ValueError(
+                        f"{metadata}: expected actor world size {self._world_size}, "
+                        f"found {state['world_size']}"
+                    )
+            elif self._use_fsdp_wrap:
+                # Legacy FSDP checkpoints have one metadata file and one shard per rank.
+                ranks = range(self._world_size)
+                metadata_files = {file.name for file in path.glob("state_rank_*.pt")}
+                shard_files = {
+                    file.name for file in shard_dir.glob("checkpoint_rank_*.pt")
+                }
+                if metadata_files != {
+                    f"state_rank_{rank}.pt" for rank in ranks
+                } or shard_files != {f"checkpoint_rank_{rank}.pt" for rank in ranks}:
+                    raise ValueError(
+                        f"{path}: legacy FSDP checkpoint does not contain "
+                        f"exactly the metadata and shards for {self._world_size} actor ranks"
+                    )
         except Exception as exc:
             error = f"rank {self._rank}: {type(exc).__name__}: {exc}"
         errors = [error]

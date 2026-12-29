@@ -320,6 +320,7 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -353,6 +354,7 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -1884,6 +1886,10 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     from omegaconf import OmegaConf
     from transformers import DeepseekV3Config, Glm4MoeLiteConfig, Qwen3_5Config
 
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+        _CpuOffloadStaging,
+    )
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 
     model_type, load_mtp, loss_scale = request.param
@@ -1921,6 +1927,8 @@ def mtp_configured_actor(request, tmp_path, monkeypatch):
     actor.mbridge = True
     actor.is_dedicated_critic_model = False
     actor.lm_head_chunk_size = 0
+    actor._cpu_staging = _CpuOffloadStaging()
+    actor._checkpoint_task = MegatronCheckpointTask()
 
     class ProviderReady(Exception):
         pass
@@ -3990,7 +3998,6 @@ def test_ma_megatron_run_training_pack_traj_valid_token_scale_reset(tmp_path):
                 "_training_setup",
                 "_gather_weights_among_dp",
                 "get_rollout_metrics_group",
-                "_compute_rollout_metrics",
             ):
                 setattr(actor, attr, _noop)
             actor._pad_ragged_rows = lambda b: b
@@ -4554,6 +4561,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
         actor.model = model_list
         actor._mm_processor = None
         actor._mm_image_cache = {}
+        actor._blob_client_pool = None
         actor._payload_channels = [_StubPayloadChannel("Payload", {9: mm_payload})]
         with pytest.raises(NotImplementedError, match="Megatron-Bridge Qwen3VLModel"):
             actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
@@ -4739,6 +4747,7 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     actor._payload_channels = [payload_channel]
     actor._mm_processor = None
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
 
     assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
     assert isinstance(assembled, DynamicRolloutResult)
@@ -5192,6 +5201,8 @@ def test_offload_megatron_optimizer_skips_ddp_aliased_master_param(monkeypatch):
 
     mgr = MegatronModelManager.__new__(MegatronModelManager)
     mgr.model = [ddp_chunk]
+    mgr._cpu_staging = mmm_mod._CpuOffloadStaging()
+    mgr._checkpoint_task = mmm_mod.MegatronCheckpointTask()
     mgr.is_optimizer_offloaded = False
     mgr.offload_megatron_copy_params = lambda opt: None
     mgr.load_megatron_copy_params = lambda opt: None
@@ -5332,3 +5343,100 @@ def test_mbridge_vlm_rejects_overlap_grad_reduce_when_vision_unfrozen(monkeypatc
             "fake_sched",
         )
     assert provide_calls == 3
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "padding"),
+    [(1, 1, None), (2, 1, 16), (2, 2, 16)],
+)
+def test_preprocess_ragged_seqs_padding_seqlen_matches_dense_and_roundtrips(
+    monkeypatch, tp, cp, padding
+):
+    pytest.importorskip("megatron.core")
+    from rlinf.hybrid_engines.megatron.utils import (
+        postprocess_ragged_seqs,
+        preprocess_packed_seqs,
+        preprocess_ragged_seqs,
+    )
+
+    rows = [
+        torch.arange(1, 6, dtype=torch.long),
+        torch.arange(10, 19, dtype=torch.long),
+        torch.arange(20, 24, dtype=torch.long),
+    ]
+    raw_lengths = [len(row) for row in rows]
+    max_len = max(raw_lengths)
+    dense_ids = torch.zeros((len(rows), max_len), dtype=torch.long)
+    dense_mask = torch.zeros((len(rows), max_len), dtype=torch.bool)
+    for i, row in enumerate(rows):
+        dense_ids[i, : len(row)] = row
+        dense_mask[i, : len(row)] = True
+
+    shards = []
+    params = None
+    for cp_rank in range(cp):
+        _parallel_groups(monkeypatch, tp, cp, cp_rank)
+        ragged_packed, ragged_params = preprocess_ragged_seqs(
+            rows, padding_seqlen=padding
+        )
+        dense_packed, dense_params = preprocess_packed_seqs(
+            dense_ids, dense_mask, padding_seqlen=padding
+        )
+        assert torch.equal(ragged_packed, dense_packed)
+        assert torch.equal(ragged_params.cu_seqlens_q, dense_params.cu_seqlens_q)
+        assert ragged_params.max_seqlen_q == dense_params.max_seqlen_q
+        if padding is not None:
+            assert ragged_packed.shape == (1, padding * len(rows) // cp)
+        shards.append(ragged_packed)
+        params = ragged_params
+
+    # Round-trip recovery ignores trailing zero padding.
+    _parallel_groups(monkeypatch, tp, cp, 0)
+    if cp > 1:
+        from megatron.core import parallel_state
+
+        monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: None)
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather",
+            lambda out_list, tensor, group=None: [
+                out.copy_(shard) for out, shard in zip(out_list, shards)
+            ],
+        )
+    restored = postprocess_ragged_seqs(shards[0], params, raw_lengths)
+    for got, expected in zip(restored, rows):
+        assert torch.equal(got, expected)
+
+    if padding is not None:
+        from rlinf.hybrid_engines.megatron import utils as mg_utils
+
+        with pytest.raises(ValueError, match="smaller than aligned packed token count"):
+            preprocess_ragged_seqs(rows, padding_seqlen=1)
+        alignment = tp * cp * 2 if cp > 1 else tp
+        if alignment > 1:
+            misaligned = (
+                12 if (tp == 2 and cp == 2) else 15
+            )  # 12 % (tp*cp) == 0 but 12 % (tp*cp*2) != 0
+            with pytest.raises(ValueError, match="must be divisible by alignment"):
+                preprocess_ragged_seqs(rows, padding_seqlen=misaligned)
+
+        # Model-owned packing path (prepare_ragged_model_inputs -> prepare_full_model_inputs)
+        # must enforce identical padding_seqlen bounds and alignment checks.
+        monkeypatch.setattr(mg_utils, "model_packs_inputs", lambda _model: True)
+        dummy_model = object()
+        full_tokens, full_mask, full_positions, full_params = (
+            mg_utils.prepare_ragged_model_inputs(
+                rows, dummy_model, padding_seqlen=padding
+            )
+        )
+        assert full_positions is None
+        assert full_tokens.shape == full_mask.shape
+        assert full_params.cu_seqlens_q[-1].item() == padding * len(rows)
+        with pytest.raises(ValueError, match="smaller than aligned packed token count"):
+            mg_utils.prepare_ragged_model_inputs(rows, dummy_model, padding_seqlen=1)
+        if alignment > 1:
+            misaligned = 12 if (tp == 2 and cp == 2) else 15
+            with pytest.raises(ValueError, match="must be divisible by alignment"):
+                mg_utils.prepare_ragged_model_inputs(
+                    rows, dummy_model, padding_seqlen=misaligned
+                )

@@ -25,11 +25,11 @@ import torch
 from rlinf.data.datasets.openpi.behavior.behavior_sft_dataset import (
     BehaviorSftDataset,
 )
-from rlinf.data.datasets.openpi.transform_fn import DataTransformFn, compose
 from rlinf.data.storage.lerobot import (
     resolve_lerobot_repo_id,
 )
 from rlinf.models.embodiment.openpi.modules.model import Observation
+from rlinf.models.embodiment.openpi.transforms.core import DataTransformFn, compose
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
     build_openpi_transforms,
 )

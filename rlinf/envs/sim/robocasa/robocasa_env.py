@@ -30,6 +30,8 @@ from rlinf.envs.sim.robocasa.utils import (
 )
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
     to_tensor,
 )
 from rlinf.envs.vector_env import BatchVectorEnv
@@ -74,6 +76,7 @@ class RobocasaEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     @property
     def camera_names(self):
@@ -126,9 +129,18 @@ class RobocasaEnv(gym.Env):
         env_fns = self.get_env_fns()
 
         # Use subprocess isolation to avoid OpenGL context sharing
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
         self.env = BatchVectorEnv(
             [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
         )
 
     def get_env_fns(self):
@@ -370,7 +382,7 @@ class RobocasaEnv(gym.Env):
         infos = {}
         return obs, infos
 
-    def step(self, actions=None, auto_reset=True):
+    def step(self, actions=None, auto_reset=True, _skip_obs_wrap: bool = False):
         if actions is None:
             assert self._is_start, "Actions must be provided after the first reset."
         if self.is_start:
@@ -404,7 +416,7 @@ class RobocasaEnv(gym.Env):
             [info.get("success", False) for info in info_lists]
         ).astype(bool)
         truncations = self._elapsed_steps >= self.cfg.max_episode_steps
-        obs = self._wrap_obs(raw_obs, info_lists)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs, info_lists)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -436,17 +448,38 @@ class RobocasaEnv(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        rendering_disabled = False
+        try:
+            for i in range(chunk_size):
+                skip_this_step = (
+                    self.skip_intermediate_renders
+                    and (i < chunk_size - 1)
+                    and not self.is_start
+                )
+                if skip_this_step and not rendering_disabled:
+                    self.env.set_camera_rendering(False)
+                    rendering_disabled = True
+                elif not skip_this_step and rendering_disabled:
+                    self.env.set_camera_rendering(True)
+                    rendering_disabled = False
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=skip_this_step,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(

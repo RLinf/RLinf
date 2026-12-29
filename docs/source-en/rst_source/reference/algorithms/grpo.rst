@@ -103,3 +103,4 @@ An example configuration for LLM math reasoning is shown below:
 - Always batch prompts with multiple completions (≥ 2 per prompt).  
 - Use higher sampling temperature (0.7–1.0) to encourage diverse candidate responses.  
 - Rewards must be comparable within the same prompt group, since the advantage is computed relatively.  
+- For multi-turn rollouts, ``algorithm.advantage_mode`` controls group normalization granularity: ``"turn"`` (default) normalizes all turns in a prompt group together so longer trajectories carry more samples in the group statistics, whereas ``"trajectory"`` averages rewards per trajectory first so every trajectory has equal weight before broadcasting to its turns. Both modes are identical for single-turn tasks.

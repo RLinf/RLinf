@@ -356,7 +356,7 @@ class PolarisEnv(IsaaclabBaseEnv):
 
         raw = context.to_numpy(raw_chunk_actions, copy=True)
         chunk_actions = torch.from_numpy(raw) if isinstance(raw, np.ndarray) else raw
-        if SupportedModel(context.model_type) in (
+        if SupportedModel.models.get(context.model_type) in (
             SupportedModel.OPENVLA,
             SupportedModel.OPENVLA_OFT,
         ):

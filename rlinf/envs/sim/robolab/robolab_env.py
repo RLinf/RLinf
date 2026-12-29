@@ -119,7 +119,6 @@ class RoboLabEnv:
         self._process = None
         self._closed = False
         self.auto_reset = bool(cfg.auto_reset)
-        self.rewards_at_chunk_end = self.auto_reset
         self.ignore_terminations = bool(cfg.ignore_terminations)
 
         if self.ignore_terminations:
@@ -212,7 +211,7 @@ class RoboLabEnv:
         }
         info = {"episode": episode}
         executed_steps = result.get("executed_steps")
-        if executed_steps is not None and not self.cfg.get("is_eval", False):
+        if executed_steps is not None:
             info["valid_action_mask"] = valid_action_mask_from_counts(
                 np.array(executed_steps, copy=True), actions.shape[1]
             )

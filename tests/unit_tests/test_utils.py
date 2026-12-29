@@ -31,6 +31,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -62,6 +63,11 @@ from rlinf.utils.metric_utils import (
     compute_evaluate_metrics,
     compute_rollout_metrics,
     compute_staleness_metrics,
+)
+from rlinf.utils.runner_utils import (
+    CheckpointManager,
+    checkpoint_resume_step,
+    is_temporary_checkpoint,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
@@ -819,6 +825,53 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
     assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(8.0e-4)
 
 
+def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatch):
+    monkeypatch.setattr(
+        "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
+    )
+    worker = object.__new__(EmbodiedFSDPActor)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "model": {"model_type": "psi0", "action_dim": 2},
+            },
+            "algorithm": {
+                "logprob_type": "chunk_level",
+                "max_recompute_logprob_gap": 0.5,
+            },
+            "rollout": {},
+        }
+    )
+    worker.device = torch.device("cpu")
+    worker.amp_context = nullcontext()
+    worker.is_weight_offloaded = False
+    worker.model = _ReplayModel(offset=0.0)
+
+    recomputed = torch.zeros(2, 4, 2, dtype=torch.float32)
+    rollout = torch.zeros(2, 4, 2, dtype=torch.float32)
+    # Executed slots have a tiny 0.05 gap per element; unexecuted slots [0, 2:] have a
+    # huge 100.0 gap that must be masked out by valid_action_mask.
+    rollout[:, :2, :] = -0.05
+    rollout[0, 2:, :] = -100.0
+    rollout[1, 2:, :] = -0.05
+    valid_action_mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
+    )
+    batch = {
+        "prev_logprobs": rollout,
+        "forward_inputs": {"expected_logprobs": recomputed},
+        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
+        "valid_action_mask": valid_action_mask,
+    }
+
+    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+
+    # Row 0 has 4 valid elements (0.20 joint gap); row 1 has 8 valid elements (0.40).
+    assert metrics["actor/rollout_train_logprob_gap"] == pytest.approx(0.05)
+    assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(0.40)
+
+
 @pytest.mark.parametrize(
     (
         "logprob_type",
@@ -1495,15 +1548,17 @@ class _StubRunner:
         self.critic = critic
 
     _is_complete_checkpoint = ReasoningRunner._is_complete_checkpoint
+    _save_checkpoint = ReasoningRunner._save_checkpoint
+    _stop_rollouts = ReasoningRunner._stop_rollouts
 
 
 class _ImmediateHandle:
     def wait(self):
-        return None
+        return [False]
 
 
 class _Actor:
-    def save_checkpoint(self, path: str, _step: int):
+    def save_checkpoint(self, path: str, _step: int, *, is_temporary: bool):
         os.makedirs(path, exist_ok=True)
         return _ImmediateHandle()
 
@@ -1540,8 +1595,11 @@ def _resolve_auto_resume(log_path: Path, *, critic=None) -> str | None:
     return cfg.runner.resume_dir
 
 
-def _saving_runner(tmp_path: Path) -> _StubRunner:
+def _saving_runner(tmp_path: Path, *, max_ckpt_to_keep=None) -> _StubRunner:
     runner = _StubRunner()
+    runner._checkpoint_manager = CheckpointManager(
+        max_ckpt_to_keep=max_ckpt_to_keep, is_complete_fn=runner._is_complete_checkpoint
+    )
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -1589,6 +1647,201 @@ def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     assert not _StubRunner(critic=object())._is_complete_checkpoint(str(checkpoint))
 
 
+@pytest.mark.parametrize(
+    "task,options,error",
+    [
+        ("sft", {"runner.enable_per_step_save": True}, "enable_per_step_save"),
+        ("reasoning", {"runner.enable_per_step_save": 1}, "must be a boolean"),
+        (
+            "embodied",
+            {"actor.training_backend": "fsdp", "actor.fsdp_config.async_save": True},
+            "actor.fsdp_config.async_save",
+        ),
+        (
+            "sft",
+            {"actor.training_backend": "megatron", "actor.megatron.async_save": True},
+            "actor.megatron.async_save",
+        ),
+        (
+            "reasoning",
+            {
+                "critic.use_critic_model": True,
+                "critic.training_backend": "fsdp",
+                "critic.fsdp_config.async_save": True,
+            },
+            "only for the actor",
+        ),
+    ],
+)
+def test_checkpoint_options_reject_unsupported_tasks_and_roles(task, options, error):
+    from rlinf.config import validate_cfg
+
+    cfg = OmegaConf.create({"cluster": {}, "runner": {"task_type": task}})
+    for key, value in options.items():
+        OmegaConf.update(cfg, key, value)
+    with pytest.raises(ValueError, match=error):
+        validate_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({}, None),
+        ({"use_dist_ckpt": False}, "use_dist_ckpt=True"),
+        ({"ckpt_format": "torch"}, "ckpt_format='torch_dist'"),
+        ({"async_strategy": "nvrx"}, "async_strategy='mcore'"),
+    ],
+)
+def test_megatron_async_checkpoint_options(overrides, error):
+    from rlinf.config import validate_megatron_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "model": {
+                "model_type": "qwen2.5",
+                "precision": "bf16",
+                "activation": "swiglu",
+                "normalization": "rmsnorm",
+            },
+            "optim": {},
+            "lr_sched": {},
+            "megatron": {
+                "use_hf_ckpt": True,
+                "async_save": True,
+                "use_dist_ckpt": True,
+                **overrides,
+            },
+        }
+    )
+    if error is not None:
+        with pytest.raises(AssertionError, match=error):
+            validate_megatron_cfg(cfg)
+        return
+
+    pytest.importorskip("megatron.training")
+    options = validate_megatron_cfg(cfg).megatron
+    assert options.async_strategy == "mcore"
+    assert options.ckpt_format == "torch_dist"
+    assert options.save_hf_ckpt is True
+
+
+def test_per_step_checkpoint_retains_the_last_scheduled_save(tmp_path):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    root = tmp_path / "experiment" / "checkpoints"
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=False)
+    assert not root.exists()
+
+    runner.cfg.runner.enable_per_step_save = True
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=True)
+    scheduled = root / "global_step_8"
+    assert not is_temporary_checkpoint(scheduled)
+
+    for step in (9, 10):
+        runner.global_steps = step
+        ReasoningRunner._maybe_save_checkpoint(runner, save_model=False)
+        temporary = root / f"global_step_{step}"
+        assert is_temporary_checkpoint(temporary)
+        assert set(root.iterdir()) == {scheduled, temporary}
+        assert _resolve_auto_resume(root.parent) == str(temporary)
+
+    runner.global_steps = 11
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=True)
+    assert list(root.iterdir()) == [root / "global_step_11"]
+    assert not is_temporary_checkpoint(root / "global_step_11")
+
+
+@pytest.fixture
+def async_actor():
+    # One rank saved synchronously and the other still has an outstanding write.
+    actor = MagicMock()
+    actor.save_checkpoint.return_value.wait.return_value = [False, True]
+    return actor
+
+
+def test_async_checkpoint_publishes_only_after_all_ranks_finish(tmp_path, async_actor):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    root = tmp_path / "experiment" / "checkpoints"
+    previous = _write_checkpoint(root, 7, complete=True)
+    current = root / "global_step_8"
+    runner.actor = async_actor
+    runner.actor.poll_checkpoint.return_value.wait.side_effect = [
+        [True, False],
+        [True, True],
+    ]
+    manager = runner._checkpoint_manager
+    try:
+        runner._save_checkpoint()
+        assert (current / "data" / "data.pt").is_file()
+        assert not manager.poll()
+        assert _resolve_auto_resume(root.parent) == str(previous)
+        with pytest.raises(RuntimeError, match="incomplete checkpoint"):
+            checkpoint_resume_step(str(current))
+
+        assert manager.poll()
+        assert checkpoint_resume_step(str(current)) == 8
+        assert _resolve_auto_resume(root.parent) == str(current)
+    finally:
+        manager.close()
+    assert list(root.iterdir()) == [current]
+
+
+@pytest.mark.parametrize("failure", ["poll", "next_save", "close"])
+def test_failed_async_checkpoint_preserves_last_recovery_point(
+    tmp_path, async_actor, failure
+):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    runner._save_checkpoint(is_temporary=True)
+    root = tmp_path / "experiment" / "checkpoints"
+    runner.global_steps = 9
+    runner.actor = async_actor
+    runner._save_checkpoint()
+    manager = runner._checkpoint_manager
+    error = OSError("disk full")
+    with pytest.raises(OSError, match="disk full"):
+        if failure == "poll":
+            runner.actor.poll_checkpoint.return_value.wait.side_effect = error
+            manager.poll()
+        elif failure == "next_save":
+            runner.actor.wait_checkpoint.return_value.wait.side_effect = error
+            runner.global_steps = 10
+            runner._save_checkpoint()
+        else:
+            runner.actor.close_checkpoint.return_value.wait.side_effect = error
+            manager.close()
+
+    manager.close()
+    assert not (root / "global_step_10").exists()
+    assert not runner._is_complete_checkpoint(str(root / "global_step_9"))
+    assert _resolve_auto_resume(root.parent) == str(root / "global_step_8")
+
+
+def test_async_checkpoint_closes_before_rollout_shutdown_at_step_limit(
+    tmp_path, async_actor
+):
+    from rlinf.utils.metric_logger import MetricLogger
+
+    runner = _saving_runner(tmp_path)
+    runner.epoch = 0
+    runner.cfg.runner.max_epochs = 2
+    runner.cfg.runner.logger = {"logger_backends": []}
+    runner.metric_logger = MetricLogger(runner.cfg)
+    runner.max_steps = runner.global_steps
+    runner.actor = async_actor
+    runner.rollout = MagicMock()
+    runner._save_checkpoint()
+    current = tmp_path / "experiment" / "checkpoints" / "global_step_8"
+    assert not runner._is_complete_checkpoint(str(current))
+
+    def stop():
+        assert checkpoint_resume_step(str(current)) == 8
+        return _ImmediateHandle()
+
+    runner.rollout.stop.side_effect = stop
+    ReasoningRunner.run(runner)
+    runner.rollout.stop.assert_called_once()
+    runner.rollout.rollout.assert_not_called()
+
+
 def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     runner = _saving_runner(tmp_path)
     written_paths = []
@@ -1609,8 +1862,13 @@ def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     assert runner._is_complete_checkpoint(str(checkpoint))
 
 
-def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("async_save", [False, True])
+def test_interrupted_dataloader_save_does_not_publish_completion(
+    tmp_path, monkeypatch, async_actor, async_save
+):
     runner = _saving_runner(tmp_path)
+    if async_save:
+        runner.actor = async_actor
 
     def interrupted_save(_state, path):
         Path(path).write_bytes(b"partial")
@@ -1621,7 +1879,12 @@ def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monke
     with pytest.raises(RuntimeError, match="interrupted"):
         ReasoningRunner._save_checkpoint(runner)
 
+    runner._checkpoint_manager.close()
+    if async_save:
+        async_actor.abort_checkpoint.return_value.wait.assert_called_once()
     checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
+    with pytest.raises(RuntimeError, match="incomplete checkpoint"):
+        checkpoint_resume_step(str(checkpoint))
     final_path = checkpoint / "data" / "data.pt"
     assert not final_path.exists()
     assert not Path(f"{final_path}.tmp").exists()
@@ -2083,6 +2346,271 @@ def test_loss_weights_count_every_step_of_an_unmasked_trajectory_and_keep_filter
     assert batch["loss_mask"] is reward_filter
     assert batch["loss_mask_sum"].unique().tolist() == [3]
     assert torch.allclose(batch["loss_mask_ratio"], torch.full((3, 2, 1), 0.25))
+
+
+def test_action_level_gae_and_loss_mask_align_with_mid_chunk_valid_action_mask():
+    from rlinf.utils.utils import (
+        add_loss_weights,
+        compute_trajectory_loss_mask,
+        preprocess_embodied_batch,
+    )
+
+    # 2 chunks x 4 actions, 1 env, auto_reset=True:
+    # Chunk 0 ends at slot 1 (reward 1.0 + gamma*bootstrap 0.45 = 1.45); slots 2-3 are padding.
+    # Chunk 1 is a fresh episode that runs all 4 slots and bootstraps from V_final = 0.2.
+    gamma = 0.9
+    gae_lambda = 0.95
+    rewards = torch.tensor(
+        [
+            [[0.0, 1.45, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    dones = torch.tensor(
+        [
+            [[False, False, False, False]],
+            [[False, True, False, False]],
+            [[False, False, False, False]],
+        ],
+        dtype=torch.bool,
+    )
+    valid_action_mask = torch.tensor(
+        [
+            [[True, True, False, False]],
+            [[True, True, True, True]],
+        ],
+        dtype=torch.bool,
+    )
+    values = torch.tensor(
+        [
+            [[0.3, 0.4, 9.0, 9.0]],  # 9.0 are ghost predictions on padded slots
+            [[0.5, 0.6, 0.7, 0.8]],
+            [[0.2, 0.0, 0.0, 0.0]],  # final_prev_values
+        ],
+        dtype=torch.float32,
+    )
+
+    batch = preprocess_embodied_batch(
+        {
+            "rewards": rewards.clone(),
+            "dones": dones.clone(),
+            "prev_values": values.clone(),
+            "valid_action_mask": valid_action_mask.clone(),
+        },
+        rollout_epoch=1,
+        auto_reset=True,
+        ignore_terminations=False,
+        reward_type="action_level",
+        filter_rewards=False,
+        group_size=1,
+    )
+    assert torch.equal(batch["loss_mask"], valid_action_mask)
+    assert batch["loss_mask_sum"].unique().tolist() == [6]
+
+    out = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=batch["rewards"],
+        dones=batch["dones"],
+        values=batch["prev_values"],
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        reward_type="action_level",
+        loss_mask=batch["loss_mask"],
+        loss_mask_sum=batch["loss_mask_sum"],
+        valid_action_mask=batch["valid_action_mask"],
+        normalize_advantages=False,
+    )
+    ret = out["returns"]
+    adv = out["advantages"]
+
+    # Slot 1 sees exact terminal target 1.45 (no ghost V=9.0 or chunk 1 bleed).
+    assert ret[0, 0, 1].item() == pytest.approx(1.45)
+    delta1 = 1.45 - 0.4
+    delta0 = 0.0 + gamma * 0.4 - 0.3
+    expected_adv0 = delta0 + gamma * gae_lambda * delta1
+    assert adv[0, 0, 1].item() == pytest.approx(delta1)
+    assert adv[0, 0, 0].item() == pytest.approx(expected_adv0)
+    assert ret[0, 0, 0].item() == pytest.approx(expected_adv0 + 0.3)
+
+    # Padded slots 2 and 3 are strictly zero.
+    assert ret[0, 0, 2:].tolist() == [0.0, 0.0]
+    assert adv[0, 0, 2:].tolist() == [0.0, 0.0]
+
+    # Normalized advantages exclude padded slots from mean/std and stay zero on padding.
+    out_norm = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=batch["rewards"],
+        dones=batch["dones"],
+        values=batch["prev_values"],
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        reward_type="action_level",
+        loss_mask=batch["loss_mask"],
+        loss_mask_sum=batch["loss_mask_sum"],
+        valid_action_mask=batch["valid_action_mask"],
+        normalize_advantages=True,
+    )
+    assert out_norm["advantages"][0, 0, 2:].tolist() == [0.0, 0.0]
+    assert out_norm["advantages"][valid_action_mask].mean().item() == pytest.approx(
+        0.0, abs=1e-5
+    )
+
+    # Action-level loss weights normalize by executed steps (6 / 8 = 0.75).
+    weighted_action = add_loss_weights(
+        dict(batch),
+        reward_type="action_level",
+        reference_length=8.0,
+        loss_weight=1.0,
+    )
+    torch.testing.assert_close(
+        weighted_action["loss_mask_ratio"], torch.full((2, 1, 4), 0.75)
+    )
+
+    # Chunk-level keeps both executed chunks valid with weight 1.0 (8 / 8) and matches folded chunk-end.
+    chunk_mask, chunk_sum = compute_trajectory_loss_mask(
+        torch.zeros_like(dones), "chunk_level", valid_action_mask=valid_action_mask
+    )
+    assert chunk_mask.tolist() == [[[True]], [[True]]]
+    assert chunk_sum.unique().tolist() == [8]
+    chunk_values = torch.tensor([[[0.4]], [[0.5]], [[0.2]]], dtype=torch.float32)
+    chunk_out = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=rewards,
+        dones=dones,
+        values=chunk_values,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        reward_type="chunk_level",
+        loss_mask=chunk_mask,
+        loss_mask_sum=chunk_sum,
+        valid_action_mask=valid_action_mask,
+        normalize_advantages=False,
+    )
+    folded_dones = torch.tensor(
+        [
+            [[False, False, False, False]],
+            [[False, False, False, True]],
+            [[False, False, False, False]],
+        ],
+        dtype=torch.bool,
+    )
+    folded_rewards = torch.tensor(
+        [[[0.0, 0.0, 0.0, 1.45]], [[0.0, 0.0, 0.0, 0.0]]], dtype=torch.float32
+    )
+    folded_out = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=folded_rewards,
+        dones=folded_dones,
+        values=chunk_values,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        reward_type="chunk_level",
+        normalize_advantages=False,
+    )
+    torch.testing.assert_close(chunk_out["returns"], folded_out["returns"])
+    torch.testing.assert_close(chunk_out["advantages"], folded_out["advantages"])
+
+    # auto_reset=False GRPO stops loss_mask at slot 1 and preserves exact score.
+    grpo_rewards = torch.tensor(
+        [
+            [[0.0, 5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    grpo_dones = torch.tensor(
+        [
+            [[False, False, False, False], [False, False, False, False]],
+            [[False, True, False, False], [False, False, False, False]],
+            [[False, False, False, False], [False, False, False, True]],
+        ],
+        dtype=torch.bool,
+    )
+    grpo_valid = torch.tensor(
+        [
+            [[True, True, False, False], [True, True, True, True]],
+            [[False, False, False, False], [True, True, True, True]],
+        ],
+        dtype=torch.bool,
+    )
+    grpo_batch = preprocess_embodied_batch(
+        {
+            "rewards": grpo_rewards,
+            "dones": grpo_dones,
+            "valid_action_mask": grpo_valid,
+        },
+        rollout_epoch=1,
+        auto_reset=False,
+        ignore_terminations=False,
+        reward_type="action_level",
+        filter_rewards=False,
+        group_size=2,
+    )
+    assert torch.equal(grpo_batch["loss_mask"], grpo_valid)
+    assert grpo_batch["loss_mask_sum"][0, :, 0].tolist() == [2, 8]
+    grpo_out = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="grpo",
+        rewards=grpo_batch["rewards"],
+        dones=grpo_batch["dones"],
+        group_size=2,
+        reward_type="action_level",
+        loss_mask=grpo_batch["loss_mask"],
+        loss_mask_sum=grpo_batch["loss_mask_sum"],
+        valid_action_mask=grpo_batch["valid_action_mask"],
+    )
+    assert (grpo_out["advantages"][0, 0, :2] > 0).all()
+    assert grpo_out["advantages"][0, 0, 2:].tolist() == [0.0, 0.0]
+    assert grpo_out["advantages"][1, 0].tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert (grpo_out["advantages"][:, 1] < 0).all()
+
+    # Non-terminal shortened chunk (e.g. multi-env early chunk stop) keeps GAE
+    # and critic bootstrapping intact across padded slots until an explicit done.
+    nonterm_rewards = torch.zeros((2, 2, 4), dtype=torch.float32)
+    nonterm_rewards[0, 0, 1] = 2.0  # env 0 terminates mid-chunk
+    nonterm_rewards[1, 1, 0] = 1.0  # env 1 continues into chunk 1
+    nonterm_dones = torch.zeros((3, 2, 4), dtype=torch.bool)
+    nonterm_dones[1, 0, 1] = True
+    nonterm_valid = torch.ones((2, 2, 4), dtype=torch.bool)
+    nonterm_valid[0, :, 2:] = False
+    nonterm_values = torch.zeros((3, 2, 4), dtype=torch.float32)
+    nonterm_values[0, 1, 2:] = 999.0  # garbage on padded slots must be skipped
+    nonterm_values[1, 1, 0] = 10.0  # next valid state for env 1 after padding
+
+    gae_prop = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=nonterm_rewards,
+        dones=nonterm_dones,
+        values=torch.zeros_like(nonterm_values),
+        gamma=1.0,
+        gae_lambda=1.0,
+        reward_type="action_level",
+        valid_action_mask=nonterm_valid,
+        normalize_advantages=False,
+    )
+    assert gae_prop["returns"][0, 0].tolist() == [2.0, 2.0, 0.0, 0.0]
+    assert gae_prop["returns"][0, 1].tolist() == [1.0, 1.0, 0.0, 0.0]
+
+    td_boot = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=nonterm_rewards,
+        dones=nonterm_dones,
+        values=nonterm_values,
+        gamma=0.5,
+        gae_lambda=0.0,
+        reward_type="action_level",
+        valid_action_mask=nonterm_valid,
+        normalize_advantages=False,
+    )
+    assert td_boot["returns"][0, 0].tolist() == [0.0, 2.0, 0.0, 0.0]
+    assert td_boot["returns"][0, 1].tolist() == [0.0, 5.0, 0.0, 0.0]
 
 
 def test_decoupled_loss_counts_dropped_steps_as_zero_and_logs_versions():
@@ -2664,6 +3192,39 @@ def megatron_cpu(monkeypatch, tmp_path):
         yield make_worker, parallel_state
     finally:
         torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_megatron_async_checkpoint_finalizes_only_on_success(
+    megatron_cpu, monkeypatch, tmp_path, abort
+):
+    from megatron.core.dist_checkpointing.strategies.async_utils import (
+        AsyncCallsQueue,
+        AsyncRequest,
+    )
+    from megatron.training import async_utils, global_vars
+
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+    )
+
+    args = SimpleNamespace(async_save=True, async_strategy="mcore")
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
+    monkeypatch.setattr(async_utils, "_async_calls_queue", AsyncCallsQueue())
+
+    # A rank with no local shards still participates in distributed finalization.
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    async_utils.schedule_async_save(AsyncRequest(None, (), [tracker.touch]))
+    task = MegatronCheckpointTask()
+    task.pending = True
+    assert not tracker.exists()
+    if abort:
+        task.abort()
+    else:
+        task.close()
+
+    assert async_utils.is_empty_async_queue()
+    assert tracker.exists() is not abort
 
 
 @pytest.mark.parametrize("role", ["actor", "critic"])
@@ -3292,7 +3853,7 @@ def test_source_dp_normalization_preserves_unredistributed_weights(
 
 def _empty_rollout_metrics_process(rank, empty_rank, init_file):
     from rlinf.scheduler import Worker
-    from rlinf.utils.distributed import compute_rollout_metrics_dynamic
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
 
     dist.init_process_group(
         "gloo",
@@ -3313,8 +3874,8 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
             "is_end": torch.tensor([] if empty else [True], dtype=torch.bool),
             "idx_to_traj": [] if empty else [0],
         }
-        metrics, prompts, responses = compute_rollout_metrics_dynamic(
-            batch, 8, 8, dist.group.WORLD
+        metrics, prompts, responses = compute_unified_rollout_metrics(
+            batch, data_parallel_group=dist.group.WORLD
         )
         assert metrics["total_num_sequence"] == 1
         assert metrics["reward_scores_traj"] == 1.0
@@ -4312,6 +4873,96 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
     assert probe._reference is None
     assert probe._captured == []
     assert probe._remaining == 0
+
+
+def test_update_kl_probe_masks_unexecuted_action_slots(monkeypatch):
+    import rlinf.models.embodiment.openpi.kl as kl_mod
+
+    class _NoOpWork:
+        def wait(self) -> None:
+            return None
+
+    def _local_all_reduce(tensor, group=None, async_op=False):
+        return _NoOpWork() if async_op else None
+
+    monkeypatch.setattr(kl_mod.dist, "all_reduce", _local_all_reduce)
+
+    shift = 0.0
+
+    def _score(inputs):
+        return {
+            "mean": inputs["delta"] * shift,
+            "std": inputs["std"],
+            "probe_inputs": inputs,
+        }
+
+    probe = OpenPIUpdateKLProbe(_score, target_kl=10.0, group=None)
+    # Row 0: slot 0 valid (delta=2 -> KL=0.5*4=2.0), slot 1 padded (huge delta=100 ignored)
+    # Row 1: all slots padded -> excluded from valid_count even with loss_mask=True
+    inputs = {
+        "delta": torch.tensor([[[2.0, 0.0], [100.0, 0.0]], [[50.0, 0.0], [50.0, 0.0]]]),
+        "std": torch.ones(2, 2, 2),
+    }
+    loss_mask = torch.ones(2, 1, dtype=torch.bool)
+    valid_action_mask = torch.tensor([[True, False], [False, False]])
+
+    probe.begin_round(2)
+    probe.capture_reference(
+        _score(inputs), loss_mask, valid_action_mask=valid_action_mask
+    )
+    probe.finish_reference()
+    assert probe.valid_count == 1
+
+    shift = 1.0
+    with probe.check():
+        pass
+    assert probe.last_kl == pytest.approx(2.0)
+    assert not probe.stopped
+    probe.end_round()
+
+    probe.begin_round(2)
+    with pytest.raises(ValueError, match="valid_action_mask shape"):
+        probe.capture_reference(
+            _score(inputs),
+            loss_mask,
+            valid_action_mask=torch.ones(2, 3, dtype=torch.bool),
+        )
+
+    # OpenPIKLController also masks padded slots in gaussian_transition_kl & _apply_kl_clip.
+    controller = kl_mod.OpenPIKLController(kl_clip_target=2.0, probe=None)
+    controller.begin_round(2)
+    fwd_inputs, _, kl_state = controller.before_forward(
+        {
+            kl_mod.KL_CLIP_TRANSITION_MEAN: torch.zeros(2, 2, 2),
+            kl_mod.KL_CLIP_TRANSITION_STD: torch.ones(2, 2, 2),
+        }
+    )
+    assert kl_mod.KL_CLIP_TRANSITION_MEAN not in fwd_inputs
+    out_dict = {
+        "transition_stats": {
+            "mean": inputs["delta"],
+            "std": inputs["std"],
+        }
+    }
+    loss_kwargs = {
+        "logprobs": torch.tensor(
+            [[[-0.5, -0.5], [999.0, 999.0]], [[50.0, 50.0], [50.0, 50.0]]]
+        ),
+        "old_logprobs": torch.tensor(
+            [[[-0.5, -0.5], [-999.0, -999.0]], [[0.0, 0.0], [0.0, 0.0]]]
+        ),
+        "advantages": torch.tensor([[1.0], [1.0]]),
+        "loss_mask": loss_mask,
+        "valid_action_mask": valid_action_mask,
+        "clip_ratio_low": 0.2,
+        "clip_ratio_high": 0.2,
+    }
+    controller.after_forward(out_dict, loss_kwargs, kl_state)
+    # Row 0 has valid KL == 2.0 == target_kl -> scale == 1.0 (padded delta=100 ignored).
+    assert loss_kwargs["clip_ratio_high"][0].item() == pytest.approx(0.2)
+    assert controller._kl_clip_totals[0].item() == pytest.approx(2.0)
+    assert controller._kl_clip_totals[2].item() == pytest.approx(1.0)
+    probe.end_round()
 
 
 def test_policy_loss_spec_and_case_insensitive_lookup():
@@ -7613,3 +8264,1031 @@ def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: 
 
     with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
         _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
+
+
+def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
+    from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pg = torch.distributed.group.WORLD
+        # Case 1: both ranks have multi-turn data with distinct traj vs turn rewards
+        if rank == 0:
+            batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3, 4]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([9.0, 9.0, 1.0, 3.0]),
+                    torch.tensor([9.0, 9.0, 9.0, 9.0, 5.0, 7.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.0, 0.2, 0.4]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 0.6, 0.8]),
+                ],
+                "prompt_lengths": torch.tensor([2, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 1.0]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [0, 0],
+            }
+        else:
+            batch = {
+                "input_ids": [torch.tensor([7, 8, 9, 10, 11])],
+                "response_mask": [
+                    torch.tensor([False, True, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([-5.0, 2.0, 4.0, 6.0, 8.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.1, 0.3, 0.5, 0.7]),
+                ],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([4], dtype=torch.int32),
+                "rewards": torch.tensor([0.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+
+        metrics, total_prompts, total_decodes = compute_unified_rollout_metrics(
+            batch, data_parallel_group=pg
+        )
+        assert total_prompts.tolist() == [2, 4, 1]
+        assert total_decodes.tolist() == [2, 2, 4]
+        assert metrics["total_num_sequence"] == 3.0
+        assert metrics["avg_turns_per_traj"] == pytest.approx(1.5)
+        assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+        assert metrics["reward_scores_turn"] == pytest.approx(2.0 / 3.0)
+        assert metrics["max_prompt_length"] == 4
+        assert metrics["max_response_length"] == 4
+        assert metrics["min_response_length"] == 2
+        assert metrics["max_total_length"] == 6
+        assert metrics["var_response_length"] == pytest.approx(
+            torch.tensor([2.0, 2.0, 4.0]).var().item()
+        )
+        assert metrics["advantages_mean"] == pytest.approx(4.5)
+        assert metrics["advantages_max"] == pytest.approx(8.0)
+        assert metrics["advantages_min"] == pytest.approx(1.0)
+        assert metrics["values_mean"] == pytest.approx(0.45)
+        assert metrics["values_max"] == pytest.approx(0.8)
+        assert metrics["values_min"] == pytest.approx(0.1)
+
+        norm_adv = normalize_ragged_advantages(
+            batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+        )
+        global_valid = torch.tensor(
+            [1.0, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float64
+        )
+        expected_mean = global_valid.mean()
+        expected_rstd = torch.rsqrt(global_valid.var(unbiased=False) + 1e-5)
+        for adv_in, mask, adv_out in zip(
+            batch["advantages"], batch["response_mask"], norm_adv
+        ):
+            expected_row = torch.where(
+                mask,
+                ((adv_in.double() - expected_mean) * expected_rstd).float(),
+                torch.zeros_like(adv_in),
+            )
+            torch.testing.assert_close(adv_out, expected_row, atol=1e-5, rtol=1e-5)
+
+        # Case 2: rank 1 has zero rows AND omits "values" while rank 0 carries
+        # "values"; collectives must stay symmetric with no deadlock or NaN.
+        if rank == 1:
+            empty_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+            empty_norm = normalize_ragged_advantages(
+                empty_batch["advantages"],
+                empty_batch["response_mask"],
+                dp_group=pg,
+                device="cpu",
+            )
+            assert empty_norm == []
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                empty_batch, data_parallel_group=pg
+            )
+        else:
+            _ = normalize_ragged_advantages(
+                batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+            )
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                batch, data_parallel_group=pg
+            )
+        assert empty_metrics["total_num_sequence"] == 2.0
+        assert empty_metrics["min_response_length"] == 2
+        assert empty_metrics["values_max"] == pytest.approx(0.8)
+        assert empty_metrics["values_min"] == pytest.approx(0.2)
+
+        # Case 3: multi-rank REINFORCE++ via prepare_actor_step_batch with a
+        # constant-reward rank preserves cross-DP relative signal (does not zero
+        # rank 0 before global normalization).
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        reinpp_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.tensor([1.0, 1.0] if rank == 0 else [0.0, 0.0]),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+        }
+        reinpp_cfg = OmegaConf.create(
+            {
+                "adv_type": "reinpp",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": True,
+                "use_valid_token_scale": False,
+            }
+        )
+        reinpp_prepared, reinpp_metrics = prepare_actor_step_batch(
+            reinpp_batch,
+            algorithm_cfg=reinpp_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=2,
+            compute_metrics=(rank == 0),
+            metrics_group=None,
+        )
+        expected_sign = 1.0 if rank == 0 else -1.0
+        for adv_row in reinpp_prepared["advantages"]:
+            assert adv_row[0].item() == 0.0
+            assert adv_row[1].item() == pytest.approx(expected_sign, abs=1e-4)
+            assert adv_row[2].item() == pytest.approx(expected_sign, abs=1e-4)
+        # metrics_group=None computes local-only metrics even when distributed is initialized
+        # (so idle ranks skipping compute_metrics never deadlock).
+        if rank == 0:
+            assert reinpp_metrics is not None
+            assert reinpp_metrics["total_num_sequence"] == 2.0
+        else:
+            assert reinpp_metrics is None
+
+        # Case 4: non-zero-based and gapped idx_to_traj must count only present
+        # trajectories (not max(idx_to_traj) + 1).
+        if rank == 0:
+            gapped_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([0.8, 0.8]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [1, 1],
+            }
+        else:
+            gapped_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2]),
+                    torch.tensor([3, 4, 5]),
+                    torch.tensor([6, 7, 8]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([1, 2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 0.4, 0.4]),
+                "is_end": torch.tensor([True, False, True]),
+                "idx_to_traj": [0, 2, 2],
+            }
+        gapped_metrics, _, _ = compute_unified_rollout_metrics(
+            gapped_batch, data_parallel_group=pg
+        )
+        assert gapped_metrics["total_num_sequence"] == 5.0
+        assert gapped_metrics["avg_turns_per_traj"] == pytest.approx(5.0 / 3.0)
+        assert gapped_metrics["reward_scores_traj"] == pytest.approx(2.2 / 3.0)
+        assert gapped_metrics["reward_scores_turn"] == pytest.approx(3.4 / 5.0)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(tmp_path):
+    init_file = str(tmp_path / "dist_norm_metrics")
+    torch.multiprocessing.spawn(
+        _worker_normalize_and_metrics,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
+    import rlinf.utils.actor_batch_ops as batch_ops_mod
+    from rlinf.utils.actor_batch_ops import balance_ragged_samples
+    from rlinf.utils.distributed import _exchange_chunked_all_to_all
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    orig_exchange = batch_ops_mod._exchange_chunked_all_to_all
+    try:
+        pg = torch.distributed.group.WORLD
+        # Skewed lengths on rank 0 vs rank 1, including multimodal, topk, and 2D extra tensor.
+        if rank == 0:
+            lengths = [20, 18]
+            batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in lengths],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([4, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([16, 14], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 2.0]),
+                "is_end": torch.tensor([True, False]),
+                "multi_modal_inputs": [{"pixel_values": torch.full((2, 3), 1.0)}, None],
+                "rollout_topk_ids": [
+                    torch.zeros((16, 2), dtype=torch.long),
+                    torch.ones((14, 2), dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((16, 2), -0.5),
+                    torch.full((14, 2), -0.25),
+                ],
+                "extra:vec": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+            }
+        else:
+            lengths = [4, 2]
+            batch = {
+                "input_ids": [
+                    torch.arange(100, 100 + n, dtype=torch.long) for n in lengths
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([3, 1], dtype=torch.int32),
+                "rewards": torch.tensor([3.0, 4.0]),
+                "is_end": torch.tensor([True, True]),
+                "rollout_topk_ids": [
+                    torch.full((3, 2), 2, dtype=torch.long),
+                    torch.full((1, 2), 3, dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((3, 2), -0.1),
+                    torch.full((1, 2), -0.2),
+                ],
+                "extra:vec": torch.tensor([[5.0, 6.0], [7.0, 8.0]]),
+            }
+
+        # Force tiny chunk_bytes via the shared internal exchange helper to
+        # exercise multi-round chunked all_to_all_single.
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=64
+            )
+        )
+        balanced = balance_ragged_samples(batch, pg)
+        local_lengths = [len(row) for row in balanced["input_ids"]]
+        assert len(local_lengths) == 2
+        assert sum(local_lengths) == 22  # {20, 2} and {18, 4}
+        assert balanced["extra:vec"].shape == (2, 2)
+        for row_ids, adv, topk_ids, resp_len in zip(
+            balanced["input_ids"],
+            balanced["advantages"],
+            balanced["rollout_topk_ids"],
+            balanced["response_lengths"].tolist(),
+        ):
+            assert adv[0].item() == float(len(row_ids))
+            assert topk_ids.shape == (resp_len, 2)
+
+        # Uneven total rows (3 rows across 2 ranks, with rank 1 starting empty).
+        if rank == 0:
+            uneven_batch = {
+                "input_ids": [
+                    torch.arange(10, dtype=torch.long),
+                    torch.arange(6, dtype=torch.long),
+                    torch.arange(4, dtype=torch.long),
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in (10, 6, 4)],
+                "rewards": torch.tensor([1.0, 2.0, 3.0]),
+            }
+        else:
+            uneven_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+            }
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=32
+            )
+        )
+        balanced_uneven = balance_ragged_samples(uneven_batch, pg)
+        assert sum(len(row) for row in balanced_uneven["input_ids"]) == 10
+
+        # Single row total across 2 ranks: empty receiver must omit multi_modal_inputs.
+        if rank == 0:
+            single_mm_batch = {
+                "input_ids": [torch.arange(5, dtype=torch.long)],
+                "response_mask": [torch.ones(5, dtype=torch.bool)],
+                "rewards": torch.tensor([1.0]),
+                "multi_modal_inputs": [{"pixel_values": torch.ones(1, 3)}],
+            }
+        else:
+            single_mm_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "multi_modal_inputs": [],
+            }
+        balanced_single = balance_ragged_samples(single_mm_batch, pg)
+        if rank == 1:
+            assert balanced_single["input_ids"] == []
+            assert "multi_modal_inputs" not in balanced_single
+
+        # group_level + dp_balance_mode="sample" must preserve uniform 1/B_global
+        # effective row weights across DP ranks when pre-balance counts differ.
+        from rlinf.algorithms.registry import get_loss_scales
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        gl_cfg = OmegaConf.create(
+            {
+                "adv_type": "grpo",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        if rank == 0:
+            gl_lengths = [10, 8, 6, 6, 4, 4]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(6, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.ones(6, dtype=torch.bool),
+                "idx_to_traj": list(range(6)),
+            }
+        else:
+            gl_lengths = [12, 2]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(2, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.ones(2, dtype=torch.bool),
+                "idx_to_traj": [0, 1],
+            }
+        gl_prepared, _ = prepare_actor_step_batch(
+            gl_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            dp_balance_mode="sample",
+        )
+        assert len(gl_prepared["input_ids"]) == 4
+        assert not any(key.startswith("extra:") for key in gl_prepared)
+        # B_global = 4 * 2 = 8; dp_world_size = 2; post_n = 4 =>
+        # effective weight (1 / dp_world_size) * (1 / post_n) * adv = 1 / 8 => adv == 1.0.
+        for adv_row, mask_row, scale_row in zip(
+            gl_prepared["advantages"],
+            gl_prepared["response_mask"],
+            gl_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            torch.testing.assert_close(eff_row, torch.ones_like(eff_row))
+
+        # Same check with pack_traj=True folding 6 -> 4 rows on rank 0 vs 2 -> 2 on rank 1.
+        if rank == 0:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                    torch.tensor([10, 11, 12]),
+                    torch.tensor([10, 11, 12, 13, 14, 15]),
+                    torch.tensor([20, 21, 22]),
+                    torch.tensor([30, 31, 32]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 4, 1, 4, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2, 2, 2, 2, 2], dtype=torch.int32),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.tensor([False, True, False, True, True, True]),
+                "idx_to_traj": [0, 0, 1, 1, 2, 3],
+            }
+        else:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([40, 41, 42]),
+                    torch.tensor([50, 51, 52]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.tensor([True, True]),
+                "idx_to_traj": [0, 1],
+            }
+        fold_prepared, _ = prepare_actor_step_batch(
+            fold_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            pack_traj=True,
+            dp_balance_mode="sample",
+        )
+        assert len(fold_prepared["input_ids"]) == 3
+        # B_global = 8, dp_world_size = 2, post_n = 3 =>
+        # 1-turn row (2 valid tokens): adv * scale = 3 * 2 / 8 = 0.75 (weight 1/8);
+        # 2-turn folded row (4 valid tokens, 2 per turn): adv * scale = 1.5 (weight 2/8).
+        for adv_row, mask_row, scale_row in zip(
+            fold_prepared["advantages"],
+            fold_prepared["response_mask"],
+            fold_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            expected_val = 1.5 if int(mask_row.sum().item()) == 4 else 0.75
+            torch.testing.assert_close(eff_row, torch.full_like(eff_row, expected_val))
+
+        # Combining prior cross-rank group DP balancing (extra:source_dp) with
+        # dp_balance_mode="sample" + group_level must fail symmetrically across
+        # ALL ranks even when only rank 1 holds a remote row (no deadlock).
+        conflict_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "advantages": [
+                torch.tensor([0.0, 1.0, 1.0]),
+                torch.tensor([0.0, 1.0, 1.0]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.ones(2, dtype=torch.float32),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+            "extra:source_dp": torch.tensor(
+                [0, 0] if rank == 0 else [0, 1], dtype=torch.long
+            ),
+        }
+        with pytest.raises(ValueError, match="extra:source_dp"):
+            prepare_actor_step_batch(
+                conflict_batch,
+                algorithm_cfg=gl_cfg,
+                task_type="reasoning",
+                device="cpu",
+                dp_group=pg,
+                dp_world_size=2,
+                rollout_batch_size=2,
+                loss_scale_fns=get_loss_scales(["group_level"]),
+                dp_balance_mode="sample",
+            )
+
+        # Empty rank with an extra empty placeholder column must not inject that
+        # column into post-exchange schema or cause spurious schema mismatch errors.
+        if rank == 0:
+            empty_extra_col_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6, 7])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0, 1.0]),
+                ],
+            }
+        else:
+            empty_extra_col_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "returns": [],
+            }
+        balanced_no_spurious = balance_ragged_samples(empty_extra_col_batch, pg)
+        assert len(balanced_no_spurious["input_ids"]) == 1
+        assert "returns" not in balanced_no_spurious
+
+        # Cross-rank non-multimodal schema mismatch in balance_ragged_samples raises.
+        mismatch_batch = {
+            "input_ids": [torch.tensor([1, 2, 3])],
+            "response_mask": [torch.tensor([False, True, True])],
+            "advantages": [torch.tensor([0.0, 1.0, 1.0])],
+        }
+        if rank == 0:
+            mismatch_batch["returns"] = [torch.tensor([0.0, 2.0, 2.0])]
+        with pytest.raises(ValueError, match="Cross-rank schema mismatch"):
+            balance_ragged_samples(mismatch_batch, pg)
+
+        # Empty rank with critic-backed adv_type="gae" initializes returns=[].
+        if rank == 0:
+            gae_empty_rank_batch = {
+                "input_ids": [torch.tensor([1, 2, 3])],
+                "response_mask": [torch.tensor([False, True, True])],
+                "values": [torch.tensor([0.0, 0.2, 0.3])],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+        else:
+            gae_empty_rank_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "values": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+        gae_cfg = OmegaConf.create(
+            {
+                "adv_type": "gae",
+                "group_size": 1,
+                "n_minibatches": 1,
+                "gamma": 0.99,
+                "gae_lambda": 0.95,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        gae_prepared, _ = prepare_actor_step_batch(
+            gae_empty_rank_batch,
+            algorithm_cfg=gae_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=1,
+            dp_balance_mode="none",
+        )
+        assert "returns" in gae_prepared
+        if rank == 1:
+            assert gae_prepared["returns"] == []
+    finally:
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_balance_ragged_samples_chunked(tmp_path):
+    init_file = str(tmp_path / "dist_balance_samples")
+    torch.multiprocessing.spawn(
+        _worker_balance_ragged_samples,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
+    from rlinf.utils.actor_batch_ops import (
+        prepare_actor_step_batch,
+        receive_step_groups,
+        restore_ragged_order,
+        split_ragged_microbatches,
+    )
+
+    class _LocalChannel:
+        is_local = True
+
+        def __init__(self, items):
+            self._iter = iter(items)
+
+        def get(self):
+            return next(self._iter)
+
+    single_turn = RolloutResult(
+        num_sequence=2,
+        group_size=2,
+        prompt_lengths=[2, 2],
+        prompt_ids=[[1, 2], [3, 4]],
+        response_lengths=[2, 3],
+        response_ids=[[5, 6], [7, 8, 9]],
+        is_end=[True, True],
+        rewards=[1.0, 0.0],
+        rollout_logprobs=[[-0.2, -0.3], [-0.4, -0.5, -0.6]],
+    )
+    results = receive_step_groups(
+        _LocalChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert len(results) == 1
+    assert isinstance(results[0], DynamicRolloutResult)
+    batch = results[0].to_actor_batch()
+
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "grpo",
+            "group_size": 2,
+            "n_minibatches": 1,
+            "normalize_advantages": True,
+            "use_valid_token_scale": False,
+        }
+    )
+    prepared, metrics = prepare_actor_step_batch(
+        batch,
+        algorithm_cfg=algo_cfg,
+        task_type="reasoning",
+        device="cpu",
+        dp_world_size=1,
+        rollout_batch_size=1,
+        loss_scale_fns=get_loss_scales(["group_level"]),
+        pack_traj=True,
+        dp_balance_mode="none",
+        compute_metrics=True,
+    )
+    assert "idx_to_traj" not in prepared
+    assert not any(key.startswith("extra:") for key in prepared)
+    assert metrics is not None
+    assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+    assert metrics["avg_turns_per_traj"] == pytest.approx(1.0)
+    assert metrics["min_response_length"] == 2
+    assert metrics["max_response_length"] == 3
+
+    # Fixed split and dynamic batch size split + restore_ragged_order.
+    fixed_iter, total_seqlen, num_mbs, dbs_indices = split_ragged_microbatches(
+        prepared, enable_dynamic_batch_size=False, split_num=2
+    )
+    assert total_seqlen == 9
+    assert num_mbs == 2
+    assert dbs_indices is None
+    assert sum(len(mb["input_ids"]) for mb in fixed_iter) == 2
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{tmp_path / 'single_rank_dbs'}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        dbs_iter, _, dbs_count, dbs_idx = split_ragged_microbatches(
+            prepared,
+            enable_dynamic_batch_size=True,
+            max_tokens_per_mbs=8,
+            alignment=2,
+        )
+        assert dbs_count >= 1
+        emitted = [row for mb in dbs_iter for row in mb["input_ids"]]
+        restored = restore_ragged_order(emitted, dbs_idx)
+        for got, expected in zip(restored, prepared["input_ids"]):
+            assert torch.equal(got, expected)
+    finally:
+        torch.distributed.destroy_process_group()
+
+    with pytest.raises(ValueError, match="dp_balance_mode"):
+        receive_step_groups(_LocalChannel([]), count=0, dp_balance_mode="invalid")
+
+    # Non-local channel without dp_group/dp_rank must not write source_dp=[None, ...].
+    class _RemoteChannel(_LocalChannel):
+        is_local = False
+
+    remote_results = receive_step_groups(
+        _RemoteChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert "source_dp" not in remote_results[0].extra_fields_train
+    assert len(remote_results[0].to_actor_batch()["input_ids"]) == 2
+
+    with pytest.raises(ValueError, match="cfg is required"):
+        receive_step_groups(_LocalChannel([]), count=0, payload_channels=[])
+
+    with pytest.raises(ValueError, match="rollout_batch_size is required"):
+        prepare_actor_step_batch(
+            results[0].to_actor_batch(),
+            algorithm_cfg=algo_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_world_size=1,
+            rollout_batch_size=None,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+        )
+
+
+def test_policy_loss_and_entropy_respect_valid_action_mask():
+    from rlinf.algorithms.losses import (
+        compute_ppo_actor_loss,
+        compute_ppo_critic_loss,
+    )
+    from rlinf.algorithms.registry import policy_loss
+    from rlinf.algorithms.utils import huber_loss, preprocess_loss_inputs
+
+    valid_action_mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
+    )
+    chunk_loss_mask = torch.ones((2, 1), dtype=torch.bool)
+    advantages = torch.tensor([[1.5], [-0.5]], dtype=torch.float32)
+    values = torch.tensor([[0.2], [0.8]], dtype=torch.float32)
+    prev_values = torch.tensor([[0.1], [0.7]], dtype=torch.float32)
+    returns = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+
+    # 1. chunk_level logprob (Psi0 / OpenPI): unexecuted slots must contribute zero to
+    # summed logprobs, loss, and gradients for both 3D [B, C, A] and 2D [B, C*A].
+    base_old = torch.full((2, 4, 3), -0.5, dtype=torch.float32)
+    base_new = torch.full((2, 4, 3), -0.49, dtype=torch.float32)
+    corrupted_old = base_old.clone()
+    corrupted_new = base_new.clone()
+    corrupted_old[0, 2:, :] = -999.0
+    corrupted_new[0, 2:, :] = 777.0
+
+    ref_old = base_old.masked_fill(~valid_action_mask.unsqueeze(-1), 0.0)
+    ref_new = base_new.masked_fill(~valid_action_mask.unsqueeze(-1), 0.0)
+    ref_loss, _ = policy_loss(
+        task_type="embodied",
+        loss_type="actor_critic",
+        logprobs=ref_new,
+        old_logprobs=ref_old,
+        advantages=advantages,
+        values=values,
+        prev_values=prev_values,
+        returns=returns,
+        loss_mask=chunk_loss_mask,
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=3,
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        value_clip=0.2,
+        huber_delta=10.0,
+    )
+
+    for shape in ((2, 4, 3), (2, 12)):
+        lp = corrupted_new.reshape(shape).clone().detach().requires_grad_(True)
+        loss, _ = policy_loss(
+            task_type="embodied",
+            loss_type="actor_critic",
+            logprobs=lp,
+            old_logprobs=corrupted_old.reshape(shape),
+            advantages=advantages,
+            values=values,
+            prev_values=prev_values,
+            returns=returns,
+            loss_mask=chunk_loss_mask,
+            valid_action_mask=valid_action_mask,
+            logprob_type="chunk_level",
+            reward_type="chunk_level",
+            single_action_dim=3,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            value_clip=0.2,
+            huber_delta=10.0,
+        )
+        assert float(loss.detach()) == pytest.approx(float(ref_loss.detach()), rel=1e-6)
+        loss.backward()
+        grad_3d = lp.grad.reshape(2, 4, 3)
+        assert torch.equal(grad_3d[0, 2:], torch.zeros(2, 3))
+        assert grad_3d[0, :2].abs().sum().item() > 0.0
+
+    # 2. chunk_level reward + token_level / action_level logprob with actor_critic and
+    # decoupled_actor_critic: actor masks out unexecuted slots (including corrupted
+    # proximal_logprobs for behav_weight) while critic keeps chunk mask.
+    corrupted_prox = base_old.clone()
+    corrupted_prox[0, 2:, :] = 500.0
+    expected_critic = huber_loss(returns - values, 10.0).mean()
+    for loss_type in ("actor_critic", "decoupled_actor_critic"):
+        for logprob_type in ("token_level", "action_level"):
+            lp = corrupted_new.clone().detach().requires_grad_(True)
+            extra = (
+                {"proximal_logprobs": corrupted_prox}
+                if loss_type == "decoupled_actor_critic"
+                else {}
+            )
+            loss, metrics = policy_loss(
+                task_type="embodied",
+                loss_type=loss_type,
+                logprobs=lp,
+                old_logprobs=corrupted_old,
+                advantages=advantages,
+                values=values,
+                prev_values=prev_values,
+                returns=returns,
+                loss_mask=chunk_loss_mask,
+                valid_action_mask=valid_action_mask,
+                logprob_type=logprob_type,
+                reward_type="chunk_level",
+                single_action_dim=3,
+                clip_ratio_low=0.2,
+                clip_ratio_high=0.2,
+                value_clip=0.2,
+                huber_delta=10.0,
+                **extra,
+            )
+            assert torch.isfinite(loss)
+            loss.backward()
+            assert torch.equal(lp.grad[0, 2:], torch.zeros(2, 3))
+            assert lp.grad[0, :2].abs().sum().item() > 0.0
+            assert metrics["critic/value_loss"] == pytest.approx(
+                float(expected_critic), rel=1e-6
+            )
+
+    # 3. compute_entropy_loss applies valid_action_mask across 3D, 2D token, and action_level
+    # layouts while leaving per-chunk [B, 1] OpenPI entropy intact.
+    ent_3d = torch.full((2, 4, 3), 2.0, dtype=torch.float32)
+    ent_3d[0, 2:, :] = 100.0
+    assert float(
+        compute_entropy_loss(
+            ent_3d,
+            "token_level",
+            chunk_loss_mask,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=valid_action_mask,
+        )
+    ) == pytest.approx(2.0, rel=1e-6)
+    assert float(
+        compute_entropy_loss(
+            ent_3d.reshape(2, 12),
+            "token_level",
+            chunk_loss_mask,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=valid_action_mask,
+        )
+    ) == pytest.approx(2.0, rel=1e-6)
+    assert float(
+        compute_entropy_loss(
+            ent_3d.reshape(2, 12),
+            "action_level",
+            chunk_loss_mask,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=valid_action_mask,
+        )
+    ) == pytest.approx(6.0, rel=1e-6)
+    openpi_ent = torch.tensor([[1.0], [3.0]], dtype=torch.float32)
+    assert float(
+        compute_entropy_loss(
+            openpi_ent,
+            "token_level",
+            chunk_loss_mask,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=valid_action_mask,
+        )
+    ) == pytest.approx(2.0, rel=1e-6)
+    # 2D flattened [B, C*A] entropy with action_level loss_mask [B, C] must not crash.
+    assert float(
+        compute_entropy_loss(
+            ent_3d.reshape(2, 12),
+            "token_level",
+            valid_action_mask,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=valid_action_mask,
+        )
+    ) == pytest.approx(2.0, rel=1e-6)
+    # 2D flattened [B, C*A] chunk_level entropy excludes unexecuted slots and empty rows.
+    partial_and_empty_mask = torch.tensor(
+        [[True, True, False, False], [False, False, False, False]], dtype=torch.bool
+    )
+    assert float(
+        compute_entropy_loss(
+            ent_3d.reshape(2, 12),
+            "chunk_level",
+            None,
+            action_dim=3,
+            batch_size=2,
+            valid_action_mask=partial_and_empty_mask,
+        )
+    ) == pytest.approx(12.0, rel=1e-6)
+
+    # Per-chunk [B, 1] entropy excludes all-False valid_action_mask rows for both
+    # chunk_level and token_level even when loss_mask is None.
+    per_chunk_ent = torch.tensor([[1.0], [100.0]], dtype=torch.float32)
+    for ent_mode in ("chunk_level", "token_level"):
+        assert float(
+            compute_entropy_loss(
+                per_chunk_ent,
+                ent_mode,
+                None,
+                action_dim=3,
+                batch_size=2,
+                valid_action_mask=partial_and_empty_mask,
+            )
+        ) == pytest.approx(1.0, rel=1e-6)
+
+    # 4. preprocess_loss_inputs masks all-False valid_action_mask rows across all three
+    # logprob_type modes even when loss_mask is None so neither actor nor critic leaks.
+    chunk_lp = torch.zeros((2, 4, 3), dtype=torch.float32)
+    for lp_mode in ("chunk_level", "action_level", "token_level"):
+        processed = preprocess_loss_inputs(
+            logprobs=chunk_lp,
+            old_logprobs=chunk_lp.clone(),
+            advantages=torch.tensor([[1.0], [100.0]]),
+            values=torch.zeros((2, 1)),
+            prev_values=torch.zeros((2, 1)),
+            returns=torch.tensor([[1.0], [100.0]]),
+            loss_mask=None,
+            valid_action_mask=partial_and_empty_mask,
+            logprob_type=lp_mode,
+            reward_type="chunk_level",
+            single_action_dim=3,
+        )
+        actor_loss, _ = compute_ppo_actor_loss(
+            logprobs=processed["logprobs"],
+            old_logprobs=processed["old_logprobs"],
+            advantages=processed["advantages"],
+            loss_mask=processed["loss_mask"],
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+        )
+        critic_loss, _ = compute_ppo_critic_loss(
+            values=processed["values"],
+            prev_values=processed["prev_values"],
+            returns=processed["returns"],
+            loss_mask=processed["loss_mask"],
+            value_clip=0.2,
+            huber_delta=10.0,
+            **(
+                {"critic_loss_mask": processed["critic_loss_mask"]}
+                if "critic_loss_mask" in processed
+                else {}
+            ),
+        )
+        expected_actor = -3.0 if lp_mode == "token_level" else -1.0
+        assert actor_loss.item() == pytest.approx(expected_actor)
+        assert critic_loss.item() == pytest.approx(0.5)

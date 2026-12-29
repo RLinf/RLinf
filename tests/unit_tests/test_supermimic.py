@@ -792,8 +792,9 @@ def test_flat_tensor_packer_round_trips_plain_module():
 
     src_packer = FlatTensorPacker(src, names)
     dst_packer = FlatTensorPacker(dst, names)
-    dst_packer.buffer.copy_(src_packer.pack())
-    dst_packer.unpack()
+    for version in (1, 2, 4):
+        dst_packer.buffer.copy_(src_packer.pack(version))
+        assert dst_packer.unpack() == version
 
     for name in names:
         assert torch.equal(src.state_dict()[name], dst.state_dict()[name]), name
@@ -819,8 +820,8 @@ def test_flat_tensor_packer_round_trips_actor_weights_and_norm_buffers():
 
     src_packer = FlatTensorPacker(src, names)
     dst_packer = FlatTensorPacker(dst, names)
-    dst_packer.buffer.copy_(src_packer.pack())
-    dst_packer.unpack()
+    dst_packer.buffer.copy_(src_packer.pack(7))
+    assert dst_packer.unpack() == 7
 
     src_sd, dst_sd = src.state_dict(), dst.state_dict()
     for name in names:

@@ -18,7 +18,7 @@ LIBERO 强化学习
 - :ref:`LIBERO-Pro / LIBERO-Plus <zh-liberopro-plus-benchmark>`：通过反记忆扰动检验泛化能力。
 - :ref:`LIBERO-Mem <zh-libero-mem-benchmark>`：包含有序操作任务，为 OpenPI short memory 提供显式观测历史。
 
-硬件运行步骤按模型组织：:ref:`AMD／昇腾上的 OpenVLA-OFT <openvla-oft-hardware>`、:ref:`昇腾上的 GR00T N1.5 <gr00t-hardware>` 和 :ref:`摩尔线程 MUSA 上的 π₀.₅ <pi0-hardware>`。这些组合覆盖标准 LIBERO 套件；LIBERO-Pro、LIBERO-Plus 和 LIBERO-Mem 需要单独验证。
+硬件运行步骤按模型组织：:ref:`AMD／昇腾／昆仑芯 XPU 上的 OpenVLA-OFT <openvla-oft-hardware>`、:ref:`昇腾／昆仑芯 XPU 上的 GR00T N1.5 <gr00t-hardware>` 和 :ref:`摩尔线程 MUSA／昆仑芯 XPU 上的 π₀.₅ <pi0-hardware>`。这些组合覆盖标准 LIBERO 套件；LIBERO-Pro、LIBERO-Plus 和 LIBERO-Mem 需要单独验证。
 
 概览
 ----------------------------------------
@@ -46,7 +46,7 @@ LIBERO 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA
+      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU
 
 | **你将完成：** 安装依赖 → 下载基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已下载的基座检查点（见下文步骤）。
@@ -347,6 +347,12 @@ LIBERO 强化学习
               - 相对当前帧的秒数，当前帧为零。填充位置也使用零，由 mask 排除。
 
          **成功指标解读：** 有序任务要求完成整个子目标序列并保留最终目标状态。``strict_success`` 表示当前控制步是否满足该条件（含 fork 的 overshoot 检查），各任务评测统计以回合结束时的 ``strict_success`` 为准（``success_at_end`` 记录同一条件）。``success_once`` 在任意一步成功后保持为真，即使之后失去最终状态也是如此。诊断进度可查看 episode info 中的 ``subgoals_completed``、``subgoals_total``、``subgoal_progress``\ （已完成数 / 总数）与 ``overshot``；进度每控制步推进一次并在重置时清空（重置稳定步骤不计入）。
+
+.. note::
+
+   LIBERO 训练阶段默认跳过动作 chunk 内部中间步的相机渲染（\ ``skip_intermediate_renders: True``\ ），开启 ``short_memory``、数据采集或评测录视频时会自动关闭跳帧。使用 ``online_lerobot`` 或需要训练阶段逐控制步录视频时，显式设为 ``False``。
+
+   在缺少硬件图形接口的主机（如 AMD CDNA 或华为昇腾）上，RLinf 自动配置 OSMesa、Mesa 着色器缓存、子进程单线程数值库与 NUMA 本地绑核。设置 ``rollout.pipeline_stage_num=2`` 可让仿真与推理并行，保持 ``runner.overlap_env_bootstrap=True`` 可将回合重置隐藏在 actor 更新阶段。
 
 **LIBERO 上的其他支持模型：** :doc:`OpenPI π₀ / π₀.₅ <pi0>` · :doc:`GR00T <gr00t>` · :doc:`Dexbotic <dexbotic>` · :doc:`ABot-M0 <abot_m0>` · :doc:`StarVLA <starvla>`
 

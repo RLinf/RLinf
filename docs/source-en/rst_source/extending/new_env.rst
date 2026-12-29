@@ -54,6 +54,12 @@ Interfaces to Implement
    * - ``step(action)``
      - Yes
      - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
+   * - ``chunk_step(actions)``
+     - Optional
+     - Execute a sequence or 1D+ array/tensor of actions in one round-trip, stopping early on termination or truncation (defaults to calling ``step`` in a loop).
+   * - ``on_release()``
+     - Optional
+     - Run lightweight per-episode cleanup when a client releases a warm instance without closing the environment (host-local; never exposed over RPC).
    * - ``SandboxedEnv``
      - Optional
      - Subclass ``SandboxedEnv`` instead of ``Env`` when the environment needs an injected command/file sandbox (``self.sandbox`` is bound automatically before ``__init__``).
@@ -65,7 +71,7 @@ Interfaces to Implement
      - Snapshot and restore episode state for branching (``fork``) or child-process respawn offload.
    * - ``static_spec(cfg)``
      - Optional
-     - Return static metadata (such as schemas) that clients read on connect, before the first ``reset``.
+     - Return static metadata (such as schemas or ``{"group_pinned": True}`` for deterministic ``group_id`` shard routing) that clients read on connect, before the first ``reset``.
    * - Custom public methods
      - Optional
      - Every public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
@@ -161,7 +167,7 @@ Call Flow
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
 2. Depending on whether the class subclasses ``SandboxedEnv`` or plain ``Env``, the server either injects a command/file sandbox into ``self.sandbox`` or hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``).
 3. ``EnvClient`` connects, occupies an exclusive instance (or addresses one directly with ``client[i]``), and calls ``reset``, ``step``, ``evaluate``, and custom public methods directly.
-4. Closing the client releases the instance immediately so subsequent episodes can reuse it (and returns healthy recyclable sandboxes to the warm pool).
+4. Closing or releasing the client frees the instance immediately for subsequent episodes, runs ``on_release`` on warm instances (retiring the instance if cleanup fails, without respawning offloaded ``ProcessSandbox`` instances), and returns healthy recyclable sandboxes to the warm pool.
 
 Multi-Process CPU Env (BatchVectorEnv)
 --------------------------------------
@@ -178,7 +184,7 @@ Key Interfaces
    * - Interface
      - Role
    * - ``BatchVectorEnv(env_fns, ...)``
-     - Accepts either one factory with ``num_envs=N`` or a list of ``N`` factories, plus optional ``process=ProcessConfig(...)`` (pass ``in_process=True`` for single-process debugging).
+     - Accepts one factory with ``num_envs=N`` or a list of ``N`` factories, optional ``process=ProcessConfig(...)``, and optional ``worker_offset``, ``total_local_workers``, and ``render_api`` (``"opengl"`` or ``"vulkan"``) for host-aware thread caps, NUMA-local core affinity, and software rendering setup (pass ``in_process=True`` for single-process debugging).
    * - ``reset`` / ``step`` / ``chunk_step``
      - Run all workers (or ``env_ids``) in parallel and stack homogeneous NumPy arrays, PyTorch tensors, or nested dicts.
    * - ``vec[i].method(...)``
@@ -247,13 +253,15 @@ Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` treats your wrapper class like any regular ``VectorEnv`` and runs it in-process unless you attach a sandbox.
-2. Inside the wrapper, ``BatchVectorEnv`` spawns ``N`` persistent worker processes, applies ``ProcessConfig`` (threads, affinity, env vars) inside each worker, and connects over local shared-memory IPC.
+2. Inside the wrapper, ``BatchVectorEnv`` resolves per-worker ``ProcessConfig`` values from ``HostCapabilities`` (capping multi-worker numeric threads to ``1``, partitioning NUMA-local CPU spans on multi-NUMA hosts, and configuring software rendering when hardware graphics are absent), spawns ``N`` persistent worker processes, and connects over local shared-memory IPC.
 3. Vectorized calls scatter inputs across workers in parallel and stack homogeneous observations before returning; subset calls (``vec[i]`` and ``vec.on(ids)``) touch only the addressed workers.
 
 Native Batched Simulator Env
 ----------------------------
 
-Use this path when a simulator already steps a batch of ``num_envs`` scenes at once, such as a GPU physics engine (ManiSkill or IsaacLab).
+Use this path when a simulator already steps a batch of ``num_envs`` scenes at once, such as a GPU physics engine (ManiSkill or IsaacLab), or manages its own worker pool or simulator subprocesses (such as RoboTwin or RMBench).
+
+Before initializing OpenGL or Vulkan rendering on hosts that may lack hardware graphics, call ``ProcessConfig.apply_software_render_env("opengl" | "vulkan", ...)`` to configure OSMesa or Mesa lavapipe, shader caching, and ``LP_NUM_THREADS`` automatically. On compute-only hosts it replaces stale parent EGL or hardware Vulkan ICD defaults unless pinned via ``process.env_vars``, while preserving user-set thread limits.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~

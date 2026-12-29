@@ -15,7 +15,9 @@
 
 import copy
 import io
+from unittest.mock import Mock
 
+import pytest
 import torch
 from omegaconf import OmegaConf
 
@@ -152,3 +154,49 @@ def test_target_ema_with_different_source_and_target_shards(tmp_path):
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
     )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("saved_world_size", [1, 2])
+def test_fsdp_checkpoint_validates_actor_world_size(tmp_path, legacy, saved_world_size):
+    from rlinf.data.datasets.ogbench import OGBenchDataset
+    from rlinf.workers.actor.qam_policy_worker import QAMPolicyWorker
+
+    worker = object.__new__(QAMPolicyWorker)
+    worker._use_fsdp_wrap = True
+    worker._rank = 0
+    worker._world_size = 1
+    worker.seed = 19
+    worker.global_step = 0
+    worker.generator = torch.Generator().manual_seed(worker.seed)
+    worker.dataset = OGBenchDataset({key: [0.0] for key in OGBenchDataset.keys})
+    worker.model = torch.nn.Linear(1, 1)
+    worker.optimizer = torch.optim.Adam(worker.model.parameters())
+    worker._strategy = Mock()
+
+    shard_dir = tmp_path / "qam_model" / "local_shard_checkpoint"
+    shard_dir.mkdir(parents=True)
+    for rank in range(saved_world_size):
+        state = {
+            "step": 4,
+            "seed": worker.seed,
+            "rank": rank,
+            "generator": worker.generator.get_state(),
+            "replay": worker.dataset.state_dict(),
+        }
+        if not legacy:
+            state["world_size"] = saved_world_size
+        torch.save(state, tmp_path / f"state_rank_{rank}.pt")
+        (shard_dir / f"checkpoint_rank_{rank}.pt").touch()
+
+    if saved_world_size != worker._world_size:
+        with pytest.raises(
+            RuntimeError, match="actor world size|legacy FSDP checkpoint"
+        ):
+            worker.load_checkpoint(tmp_path)
+        worker._strategy.load_checkpoint.assert_not_called()
+        assert worker.global_step == 0
+    else:
+        assert worker.load_checkpoint(tmp_path) == 4
+        worker._strategy.load_checkpoint.assert_called_once()
+        assert worker.get_rollout_policy_step() == 4
