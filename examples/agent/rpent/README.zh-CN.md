@@ -93,6 +93,8 @@ RLinf 每 13 步保存一次 checkpoint。请为 Stage 2 保留完整的 `$RPENT
 
 [评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#choose-a-checkpoint)可用 `actor/hf_checkpoint/` 或 Hugging Face 上的 BF16 权重。单独下载的权重不含续训所需的优化器状态。
 
+[四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)取 LIBERO、LIBERO-PRO、RoboLab-120 和 RoboTwin 2.0 成功率的算术平均值。论文的九项均分见[表 2](../../../README.zh-CN.md#论文结果)。
+
 **中断后恢复训练**时，保留原配置和实验名，在训练命令末尾加上 `runner.resume_dir=auto`。它会读取最近一个同时包含 `actor/` 和 `data/data.pt` 的完整 checkpoint。找不到时会从基座模型开始。
 
 ## Stage 2

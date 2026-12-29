@@ -93,6 +93,8 @@ RLinf saves a checkpoint every 13 steps. Keep the full `$RPENT_ROOT/runs/rua-sta
 
 For [evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#choose-a-checkpoint), use `actor/hf_checkpoint/` or the released BF16 weights. These weights alone lack the optimizer state needed to resume training.
 
+The [four-benchmark evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) averages the success rates on LIBERO, LIBERO-PRO, RoboLab-120 and RoboTwin 2.0. For the nine-benchmark score, see [Table 2](../../../README.md#paper-results).
+
 **Resume after interruption** · Repeat the same command with `runner.resume_dir=auto` to load the latest checkpoint with both `actor/` and `data/data.pt`. Without a complete checkpoint, training starts from the base model.
 
 ## Stage 2
