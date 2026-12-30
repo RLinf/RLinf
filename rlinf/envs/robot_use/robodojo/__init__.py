@@ -34,17 +34,18 @@ if TYPE_CHECKING:
     resources=ResourceSpec(cpu=4.0, memory_mb=16384),
 )
 def load_robot_use_robodojo(_env_cfg: Any = None) -> type[Any]:
-    """Lazily import :class:`RoboDojoRobotUseEnv`."""
-    from rlinf.envs.robot_use.robodojo.env import RoboDojoRobotUseEnv
+    """Return a server-scoped :class:`RoboDojoRobotUseEnv` subclass sharing one cohort pool."""
+    from rlinf.envs.robot_use.robodojo.env import make_scoped_robodojo_env_cls
 
-    return RoboDojoRobotUseEnv
+    return make_scoped_robodojo_env_cls()
 
 
 def __getattr__(name: str) -> Any:
     if name == "RoboDojoRobotUseEnv":
-        value = load_robot_use_robodojo()
-        globals()[name] = value
-        return value
+        from rlinf.envs.robot_use.robodojo.env import RoboDojoRobotUseEnv
+
+        globals()[name] = RoboDojoRobotUseEnv
+        return RoboDojoRobotUseEnv
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

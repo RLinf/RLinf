@@ -126,7 +126,6 @@ class _CohortHandle:
     local_idx: int
     cohort_size: int
     actor: Any
-    prefetched_open: list[dict[str, Any]] | None = None
     healthy: bool = True
     # Consecutive respawns without completing a group; reset after every group the
     # cohort serves end-to-end so only crash loops (not sporadic hangs) exhaust the cap.
@@ -172,15 +171,12 @@ class _GroupCohortSession:
         if should_return:
             await self.pool._return_group_cohort(self)
 
-    async def join_and_open(
+    async def reserve_slot(
         self,
         session_id: str,
         spec: dict[str, Any],
-        *,
-        barrier_timeout_s: float | None = None,
-    ) -> dict[str, Any]:
-        """Assign a slot in this group's cohort and wait for the batch reset."""
-        trigger_reset = False
+    ) -> tuple[int, bool]:
+        """Atomically validate capacity/duplicate and reserve a slot for ``session_id``."""
         async with self.lock:
             if self.closed or self.open_failed is not None:
                 raise self.open_failed or RuntimeError(
@@ -199,10 +195,21 @@ class _GroupCohortSession:
             self.alive_slots.add(slot)
             layout_id = int(spec.get("layout_id", spec.get("reset_state_id", 0)))
             self.seeds.append(layout_id)
+            trigger_reset = False
             if len(self.session_to_slot) == self.expected_size:
                 self.barrier_ready.set()
                 trigger_reset = True
+            return slot, trigger_reset
 
+    async def await_open(
+        self,
+        session_id: str,
+        slot: int,
+        *,
+        trigger_reset: bool,
+        barrier_timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Wait for siblings and the batch reset after ``reserve_slot`` succeeded."""
         if trigger_reset:
             reset_task = asyncio.create_task(self._run_open_reset())
             self.pool._bg_tasks.add(reset_task)
@@ -315,24 +322,21 @@ class _GroupCohortSession:
                 await self._reclaim_orphan_cohort_if_closed()
                 return
 
-            prefetched = cohort.prefetched_open
-            if prefetched is not None:
-                cohort.prefetched_open = None
-                encoded = prefetched
-                self.pool._stats["eager_reset_hits"] += 1
-            else:
-                seeds = list(self.seeds)
-                while len(seeds) < cohort.cohort_size:
-                    seeds.append(seeds[-1] if seeds else 0)
-                raw_list = await self.pool._call_cohort_reset_with_retry(
-                    cohort,
-                    seeds,
-                    should_abort=lambda: self.closed or self.open_failed is not None,
-                )
-                encoded = await self.pool._encode_macro_results(raw_list)
+            seeds = list(self.seeds)
+            while len(seeds) < cohort.cohort_size:
+                seeds.append(seeds[-1] if seeds else 0)
+            raw_list = await self.pool._call_cohort_reset_with_retry(
+                cohort,
+                seeds,
+                should_abort=lambda: self.closed or self.open_failed is not None,
+            )
+            encoded = await self.pool._encode_macro_results(raw_list)
             async with self.lock:
                 if self.open_failed is None and not self.closed:
                     self.open_results = encoded
+                    for slot_idx in list(self.alive_slots):
+                        if slot_idx < len(encoded) and encoded[slot_idx].get("done"):
+                            self.alive_slots.discard(slot_idx)
                     self.opened = True
         except BaseException as exc:
             async with self.lock:
@@ -412,6 +416,10 @@ class _GroupCohortSession:
                     "outcome": "already_done",
                     "native_steps": 0,
                 }
+            if self.cohort is not None and not self.cohort.healthy:
+                raise CohortProcessError(
+                    f"group {self.group_id!r} cohort {self.cohort.cohort_id} is unhealthy"
+                )
             if slot in self.pending_actions or slot in self.pending_futures:
                 raise RuntimeError(
                     f"duplicate concurrent execute() for session {session_id!r} "
@@ -496,10 +504,25 @@ class _GroupCohortSession:
                 for fut in futures.values():
                     if not fut.done():
                         fut.set_exception(err)
+                more_ready = False
                 async with self.lock:
-                    self.stepping = False
+                    if not cohort.healthy or self.closed:
+                        for q_fut in self.pending_futures.values():
+                            if not q_fut.done():
+                                q_fut.set_exception(err)
+                        self.pending_actions.clear()
+                        self.pending_futures.clear()
+                        self.stepping = False
+                    else:
+                        more_ready = bool(self.alive_slots) and len(
+                            self.pending_actions
+                        ) >= len(self.alive_slots)
+                        if not more_ready:
+                            self.stepping = False
                 await self._end_worker_op()
-                return
+                if not more_ready:
+                    return
+                continue
 
             async with self.lock:
                 for slot, fut in futures.items():
@@ -528,47 +551,34 @@ class _GroupCohortSession:
         async with self.lock:
             slot = self.session_to_slot.get(session_id)
             if slot is None:
-                if not self.opened and not self.open_event.is_set():
-                    self.open_failed = RuntimeError(
-                        f"group {self.group_id!r} aborted before open "
-                        f"(session {session_id!r} cancelled)"
+                return
+            self.alive_slots.discard(slot)
+            fut = self.pending_futures.pop(slot, None)
+            self.pending_actions.pop(slot, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(
+                    RuntimeError(
+                        f"group {self.group_id!r} session {session_id!r} closed"
                     )
-                    trigger_open_abort = True
-                if (
-                    not self.alive_slots
-                    and not self.closed
-                    and (trigger_open_abort or self.open_failed is not None)
-                ):
-                    self.closed = True
-                    release_cohort = True
-            else:
-                self.alive_slots.discard(slot)
-                fut = self.pending_futures.pop(slot, None)
-                self.pending_actions.pop(slot, None)
-                if fut is not None and not fut.done():
-                    fut.set_exception(
-                        RuntimeError(
-                            f"group {self.group_id!r} session {session_id!r} closed"
-                        )
-                    )
-                if not self.opened and not self.open_event.is_set():
-                    self.open_failed = RuntimeError(
-                        f"group {self.group_id!r} aborted before open "
-                        f"(session {session_id!r} closed early)"
-                    )
-                    trigger_open_abort = True
-                if (
-                    not self.closed
-                    and self.opened
-                    and self.alive_slots
-                    and not self.stepping
-                    and len(self.pending_actions) >= len(self.alive_slots)
-                ):
-                    self.stepping = True
-                    should_flush = True
-                if not self.alive_slots and not self.closed:
-                    self.closed = True
-                    release_cohort = True
+                )
+            if not self.opened and not self.open_event.is_set():
+                self.open_failed = RuntimeError(
+                    f"group {self.group_id!r} aborted before open "
+                    f"(session {session_id!r} closed early)"
+                )
+                trigger_open_abort = True
+            if (
+                not self.closed
+                and self.opened
+                and self.alive_slots
+                and not self.stepping
+                and len(self.pending_actions) >= len(self.alive_slots)
+            ):
+                self.stepping = True
+                should_flush = True
+            if not self.alive_slots and not self.closed:
+                self.closed = True
+                release_cohort = True
             if (
                 trigger_open_abort
                 and self._acquire_task is not None
@@ -620,7 +630,6 @@ class RoboDojoGroupCohortPool:
         task_config: dict[str, Any] | None = None,
         cohort_python: str | None = None,
         png_compress_level: int = 1,
-        eager_reset: bool = False,
         enable_depth_tools: bool = True,
         enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
@@ -632,7 +641,6 @@ class RoboDojoGroupCohortPool:
         request_timeout_s: float = 300.0,
         open_barrier_timeout_s: float | None = None,
         curobo_cuda_graph: bool | None = None,
-        actor_factory: Callable[[str, int, int, dict[str, Any]], Any] | None = None,
     ) -> None:
         if not tasks:
             raise ValueError("RoboDojoGroupCohortPool requires at least one task name")
@@ -710,9 +718,6 @@ class RoboDojoGroupCohortPool:
         # None keeps RoboDojo's default (CUDA graphs on); False runs cuRobo IK eagerly
         # to avoid sporadic CUDA-graph sync hangs when many cohorts share one GPU.
         self._curobo_cuda_graph = curobo_cuda_graph
-        self.eager_reset = bool(eager_reset) and bool(
-            self.base_task_config.get("random", False)
-        )
         if self.base_task_config.get("random", False) and self.cohort_size > 1:
             logger.warning(
                 "RoboDojo task_config.random=True with cohort_size=%d: RoboDojo's "
@@ -720,7 +725,6 @@ class RoboDojoGroupCohortPool:
                 "which breaks identical-initial-state GRPO unless random=False is used.",
                 self.cohort_size,
             )
-        self._actor_factory = actor_factory
 
         self._all_cohorts: list[_CohortHandle] = []
         self._dying_cohorts: list[_CohortHandle] = []
@@ -731,6 +735,7 @@ class RoboDojoGroupCohortPool:
         self._group_create_lock: asyncio.Lock | None = None
         self._session_to_group: dict[str, Hashable] = {}
         self._encode_executor: ThreadPoolExecutor | None = None
+        self._spawn_executor: ThreadPoolExecutor | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._start_task: asyncio.Task[None] | None = None
         self._cleanup_lock = threading.Lock()
@@ -744,7 +749,6 @@ class RoboDojoGroupCohortPool:
             "completed_steps": 0,
             "completed_queries": 0,
             "unstable_retries": 0,
-            "eager_reset_hits": 0,
             "actor_respawns": 0,
         }
 
@@ -781,8 +785,6 @@ class RoboDojoGroupCohortPool:
     ) -> Any:
         del local_idx
         cfg = self._build_cohort_task_config(task_name, gpu_id, cohort_id)
-        if self._actor_factory is not None:
-            return self._actor_factory(task_name, gpu_id, self.cohort_size, cfg)
         cuda_selector = resolve_visible_gpu_selector(gpu_id)
         env_vars = build_robodojo_runtime_env_vars(
             self.assets_path,
@@ -804,6 +806,14 @@ class RoboDojoGroupCohortPool:
             request_timeout_s=self._request_timeout_s,
             stop_event=self._stop_event,
         )
+
+    def _get_spawn_executor(self) -> ThreadPoolExecutor:
+        if self._spawn_executor is None:
+            self._spawn_executor = ThreadPoolExecutor(
+                max_workers=max(2, self.total_cohorts),
+                thread_name_prefix="robodojo-spawn",
+            )
+        return self._spawn_executor
 
     def _kill_handles(self, handles: list[_CohortHandle]) -> None:
         for handle in handles:
@@ -923,22 +933,37 @@ class RoboDojoGroupCohortPool:
             return actor
 
         try:
-            if self.assets_path and self._actor_factory is None:
-                await asyncio.to_thread(create_curobo_configs, self.assets_path)
+            loop = asyncio.get_running_loop()
+            spawn_executor = self._get_spawn_executor()
+            if self.assets_path:
+                await loop.run_in_executor(
+                    spawn_executor, create_curobo_configs, self.assets_path
+                )
             if self._stopped or self._stop_event.is_set():
                 raise RuntimeError("RoboDojoGroupCohortPool stopped during start()")
 
-            if self._actor_factory is not None:
-                for task_name, gpu_id, local_idx, cohort_id in spawn_specs:
-                    if self._stopped or self._stop_event.is_set():
-                        raise RuntimeError(
-                            "RoboDojoGroupCohortPool stopped during start()"
-                        )
-                    actor = self._spawn_actor_for_slot(
-                        task_name, gpu_id, local_idx, cohort_id
+            spawn_results = await asyncio.gather(
+                *(
+                    loop.run_in_executor(
+                        spawn_executor,
+                        _spawn_guarded,
+                        task_name,
+                        gpu_id,
+                        local_idx,
+                        cohort_id,
                     )
-                    with spawned_lock:
-                        spawned_actors.append(actor)
+                    for task_name, gpu_id, local_idx, cohort_id in spawn_specs
+                ),
+                return_exceptions=True,
+            )
+            first_err: BaseException | None = None
+            for (task_name, gpu_id, local_idx, cohort_id), res in zip(
+                spawn_specs, spawn_results
+            ):
+                if isinstance(res, BaseException):
+                    if first_err is None:
+                        first_err = res
+                elif res is not None:
                     handles.append(
                         _CohortHandle(
                             cohort_id=cohort_id,
@@ -946,43 +971,11 @@ class RoboDojoGroupCohortPool:
                             gpu_id=gpu_id,
                             local_idx=local_idx,
                             cohort_size=self.cohort_size,
-                            actor=actor,
+                            actor=res,
                         )
                     )
-            else:
-                spawn_results = await asyncio.gather(
-                    *(
-                        asyncio.to_thread(
-                            _spawn_guarded,
-                            task_name,
-                            gpu_id,
-                            local_idx,
-                            cohort_id,
-                        )
-                        for task_name, gpu_id, local_idx, cohort_id in spawn_specs
-                    ),
-                    return_exceptions=True,
-                )
-                first_err: BaseException | None = None
-                for (task_name, gpu_id, local_idx, cohort_id), res in zip(
-                    spawn_specs, spawn_results
-                ):
-                    if isinstance(res, BaseException):
-                        if first_err is None:
-                            first_err = res
-                    elif res is not None:
-                        handles.append(
-                            _CohortHandle(
-                                cohort_id=cohort_id,
-                                task_name=task_name,
-                                gpu_id=gpu_id,
-                                local_idx=local_idx,
-                                cohort_size=self.cohort_size,
-                                actor=res,
-                            )
-                        )
-                if first_err is not None:
-                    raise first_err
+            if first_err is not None:
+                raise first_err
 
             # Guard against stop()/astop() racing with start() before committing state.
             if self._stopped or self._stop_event.is_set():
@@ -1136,7 +1129,10 @@ class RoboDojoGroupCohortPool:
             return actor_obj
 
         try:
-            actor = await asyncio.to_thread(_spawn_guarded)
+            loop = asyncio.get_running_loop()
+            actor = await loop.run_in_executor(
+                self._get_spawn_executor(), _spawn_guarded
+            )
             with spawned_lock:
                 if (
                     actor is None
@@ -1231,12 +1227,17 @@ class RoboDojoGroupCohortPool:
                 raise RuntimeError(
                     f"RoboDojo session {session_id!r} cancelled before group registration"
                 )
+            if session_id in self._session_to_group:
+                raise RuntimeError(
+                    f"RoboDojo session {session_id!r} is already active in pool"
+                )
             if (
                 isinstance(barrier_key, tuple)
                 and barrier_key in self._aborted_group_tokens
             ):
                 raise self._aborted_group_tokens[barrier_key]
             group = self._groups.get(barrier_key)
+            created_new = False
             if group is None:
                 group = _GroupCohortSession(
                     group_id=group_id,
@@ -1247,16 +1248,32 @@ class RoboDojoGroupCohortPool:
                     pool=self,
                 )
                 self._groups[barrier_key] = group
-            elif group.expected_size != group_size:
-                raise ValueError(
-                    f"group {group_id!r} expected group_size={group.expected_size}, "
-                    f"got conflicting group_size={group_size}"
-                )
+                created_new = True
+            else:
+                if group.task_name != task_name:
+                    raise ValueError(
+                        f"group {group_id!r} is bound to task {group.task_name!r}, "
+                        f"got mismatched task_name={task_name!r}"
+                    )
+                if group.expected_size != group_size:
+                    raise ValueError(
+                        f"group {group_id!r} expected group_size={group.expected_size}, "
+                        f"got conflicting group_size={group_size}"
+                    )
+            try:
+                slot, trigger_reset = await group.reserve_slot(session_id, spec)
+            except BaseException:
+                if created_new and self._groups.get(barrier_key) is group:
+                    self._groups.pop(barrier_key, None)
+                raise
             self._session_to_group[session_id] = barrier_key
 
         try:
-            return await group.join_and_open(
-                session_id, spec, barrier_timeout_s=barrier_timeout_s
+            return await group.await_open(
+                session_id,
+                slot,
+                trigger_reset=trigger_reset,
+                barrier_timeout_s=barrier_timeout_s,
             )
         except BaseException:
             await asyncio.shield(self.close_session(session_id))
@@ -1327,29 +1344,8 @@ class RoboDojoGroupCohortPool:
             if group.opened:
                 self._stats["completed_groups"] += 1
                 cohort.respawn_count = 0
-            if self.eager_reset and self._started and not self._stopped:
-                task = asyncio.create_task(self._background_pre_reset(cohort))
-                self._bg_tasks.add(task)
-                task.add_done_callback(self._bg_tasks.discard)
-            elif self._started and not self._stopped:
+            if self._started and not self._stopped:
                 await self._idle_by_task[group.task_name].put(cohort)
-
-    async def _background_pre_reset(self, cohort: _CohortHandle) -> None:
-        try:
-            seeds = list(range(cohort.cohort_size))
-            raw_list = await self._call_cohort_reset_with_retry(cohort, seeds)
-            cohort.prefetched_open = await self._encode_macro_results(raw_list)
-        except asyncio.CancelledError:
-            cohort.prefetched_open = None
-            return
-        except Exception as exc:
-            cohort.prefetched_open = None
-            if _is_dead_worker_error(exc):
-                cohort.healthy = False
-                self._schedule_dead_cohort_recovery(cohort)
-                return
-        if self._started and not self._stopped and cohort.healthy:
-            await self._idle_by_task[cohort.task_name].put(cohort)
 
     def _next_retry_seeds(
         self, task_name: str, initial_seeds: list[int], attempt: int
@@ -1384,10 +1380,6 @@ class RoboDojoGroupCohortPool:
                 else self._next_retry_seeds(cohort.task_name, initial_seeds, attempt)
             )
             try:
-                if self._actor_factory is not None:
-                    return await asyncio.to_thread(
-                        cohort.actor.reset_macro, current_seeds
-                    )
                 return await asyncio.to_thread(
                     cohort.actor.reset_macro,
                     current_seeds,
@@ -1409,8 +1401,6 @@ class RoboDojoGroupCohortPool:
         actions: list[dict[str, Any] | None],
     ) -> list[dict[str, Any]]:
         try:
-            if self._actor_factory is not None:
-                return await asyncio.to_thread(cohort.actor.step_macro, actions)
             return await asyncio.to_thread(
                 cohort.actor.step_macro,
                 actions,
@@ -1476,7 +1466,12 @@ class RoboDojoGroupCohortPool:
 
     def _detach_for_stop(
         self,
-    ) -> tuple[list[_CohortHandle], asyncio.Task[None] | None, list[asyncio.Task]]:
+    ) -> tuple[
+        list[_CohortHandle],
+        asyncio.Task[None] | None,
+        list[asyncio.Task],
+        ThreadPoolExecutor | None,
+    ]:
         self._stop_event.set()
         stop_err = RuntimeError("RoboDojoGroupCohortPool stopped")
         for group in list(self._groups.values()):
@@ -1502,24 +1497,29 @@ class RoboDojoGroupCohortPool:
         if self._encode_executor is not None:
             self._encode_executor.shutdown(wait=False)
             self._encode_executor = None
-        return cohorts, start_task, bg_tasks
+        spawn_executor, self._spawn_executor = self._spawn_executor, None
+        return cohorts, start_task, bg_tasks, spawn_executor
 
     def stop(self) -> None:
         """Synchronously close and terminate all persistent cohort worker processes."""
-        cohorts, _start_task, _bg_tasks = self._detach_for_stop()
+        cohorts, _start_task, _bg_tasks, spawn_executor = self._detach_for_stop()
         self._kill_handles(cohorts)
+        if spawn_executor is not None:
+            spawn_executor.shutdown(wait=True)
         self._join_cleanup_threads(timeout_s=10.0)
 
     async def astop(self) -> None:
         """Asynchronously close and terminate all cohort worker processes off-loop."""
-        cohorts, start_task, bg_tasks = self._detach_for_stop()
+        cohorts, start_task, bg_tasks, spawn_executor = self._detach_for_stop()
         if start_task is not None and not start_task.done():
             with contextlib.suppress(BaseException):
                 await start_task
         if bg_tasks:
             with contextlib.suppress(BaseException):
                 await asyncio.gather(*bg_tasks, return_exceptions=True)
-        # Re-drain any cohorts added right before cancellation completed.
+        if spawn_executor is not None:
+            await asyncio.to_thread(spawn_executor.shutdown, wait=True)
+        # Re-drain any cohorts added right before cancellation / spawn threads finished.
         if self._all_cohorts or self._dying_cohorts:
             extra, self._all_cohorts = self._all_cohorts, []
             dying, self._dying_cohorts = self._dying_cohorts, []

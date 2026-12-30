@@ -188,13 +188,6 @@ def measure_quantities(
     return values
 
 
-def observe_state(env: Any) -> dict[str, dict[str, float]]:
-    """Return the rounded arm and gripper state of one LIBERO environment."""
-    scene = _robosuite_env(env)
-    observation = scene._get_observations()
-    return _round_state(measure_quantities(scene, observation))
-
-
 class MotionController:
     """Closed-loop OSC execution of one embodied motion tool command.
 

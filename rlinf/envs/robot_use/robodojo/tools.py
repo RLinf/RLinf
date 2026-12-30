@@ -30,8 +30,6 @@ import numpy as np
 from rlinf.envs.robot_use.geometry import (
     crop_zoom_region,
     infer_gripper_status,
-    matrix_to_rpy,
-    rpy_to_matrix,
 )
 
 ROBODOJO_SCHEMA: dict[str, tuple[str, ...]] = {
@@ -259,7 +257,9 @@ def translate_tool_cmd_to_macro_action(
             for axis in ("roll", "pitch", "yaw"):
                 if target.get(axis) is not None:
                     val = _require_finite_float(target[axis], f"{arm}.{axis}")
-                    out_arm[axis] = val - float(cur[axis])
+                    out_arm[axis] = (
+                        (val - float(cur[axis]) + math.pi) % (2.0 * math.pi)
+                    ) - math.pi
         return macro, gripper_cmds
 
     if tool == "move_delta":
@@ -516,9 +516,7 @@ __all__ = [
     "crop_robodojo_zoom",
     "infer_robodojo_gripper_status",
     "is_raw_macro_action",
-    "matrix_to_rpy",
     "project_robodojo_pixel_to_3d",
-    "rpy_to_matrix",
     "translate_tool_cmd_to_macro_action",
     "validate_raw_macro_action",
     "validate_tool_command",

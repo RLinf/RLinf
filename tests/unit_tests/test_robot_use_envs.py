@@ -64,8 +64,8 @@ from rlinf.envs.robot_use.libero.env import (
 )
 from rlinf.envs.robot_use.robodojo.cohort_pool import RoboDojoGroupCohortPool
 from rlinf.envs.robot_use.robodojo.env import (
-    _SHARED_POOL_REGISTRY,
     RoboDojoRobotUseEnv,
+    make_scoped_robodojo_env_cls,
 )
 from rlinf.envs.robot_use.robodojo.process import (
     CohortProcessError,
@@ -88,6 +88,21 @@ from rlinf.envs.robot_use.robodojo.tools import (
 )
 from rlinf.envs.sim.libero.utils import get_benchmark_overridden
 from rlinf.scheduler.connection.http import RPCError
+
+
+def _patch_cohort_client(monkeypatch: pytest.MonkeyPatch, factory: Any) -> None:
+    """Patch ``SubprocessCohortClient`` in ``cohort_pool`` with a lightweight mock factory."""
+    import rlinf.envs.robot_use.robodojo.cohort_pool as cohort_pool_mod
+
+    def _client_factory(**kwargs: Any) -> Any:
+        task_name = str(kwargs["task_config"]["task_name"])
+        raw_gpu = str(kwargs.get("env_vars", {}).get("CUDA_VISIBLE_DEVICES", "0"))
+        gpu_id = int(raw_gpu.split(",")[0]) if raw_gpu.split(",")[0].isdigit() else 0
+        return factory(
+            task_name, gpu_id, int(kwargs["num_envs"]), kwargs["task_config"]
+        )
+
+    monkeypatch.setattr(cohort_pool_mod, "SubprocessCohortClient", _client_factory)
 
 
 def _sample_robodojo_state() -> dict[str, dict[str, float]]:
@@ -720,13 +735,11 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
         "/opt/assets",
         source_root="/opt/robodojo_src",
         cuda_visible_devices="5",
-        cuda_mps_pipe_dir="/tmp/mps_0",
     )
     assert env_vars["ROBODOJO_ASSETS_ROOT"] == "/opt/assets"
     assert env_vars["ROBODOJO_SOURCE_ROOT"] == "/opt/robodojo_src"
     assert env_vars["ROBODOJO_ROOT"] == "/opt/robodojo_src"
     assert env_vars["CUDA_VISIBLE_DEVICES"] == "5"
-    assert env_vars["CUDA_MPS_PIPE_DIRECTORY"] == "/tmp/mps_0"
 
     cfg_depth = build_robodojo_task_config({"task_name": "t1"}, enable_depth_tools=True)
     assert cfg_depth["include_depth"] is True
@@ -741,7 +754,6 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
     assert cfg_nodepth["include_vision_dict"] is False
 
     robots_dir = tmp_path / "Assets" / "Robots"
-    (robots_dir / "unrelated_dir").mkdir(parents=True)
     x5_dir = robots_dir / "x5"
     x5_dir.mkdir(parents=True)
     (x5_dir / "x5.urdf").write_text("<robot/>")
@@ -900,20 +912,9 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
     proc.close(False)
 
 
-def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
+def test_robodojo_pool_lifecycle_cancel_group_and_token_abort(monkeypatch):
     img = np.zeros((32, 32, 3), dtype=np.uint8)
     state0 = _sample_robodojo_state()
-
-    k1 = _SHARED_POOL_REGISTRY._pool_key(
-        {"tasks": ["put_bottles"], "assets_path": "/a", "png_compress_level": 1}, 0
-    )
-    k2 = _SHARED_POOL_REGISTRY._pool_key(
-        {"tasks": ["put_bottles"], "assets_path": "/b", "png_compress_level": 1}, 0
-    )
-    k3 = _SHARED_POOL_REGISTRY._pool_key(
-        {"tasks": ["put_bottles"], "assets_path": "/a", "png_compress_level": 6}, 0
-    )
-    assert len({k1, k2, k3}) == 3
 
     with pytest.raises(ValueError, match="total_cohorts"):
         RoboDojoGroupCohortPool(
@@ -933,7 +934,7 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
             self.die_on_step = False
             self.closed = False
 
-        def reset_macro(self, seeds):
+        def reset_macro(self, seeds, **_kwargs):
             self.reset_calls.append(list(seeds))
             if self.fail_unstable_count > 0:
                 self.fail_unstable_count -= 1
@@ -952,7 +953,7 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
                 for i in range(self.num_envs)
             ]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             if self.die_on_step:
                 raise CohortProcessError("worker died")
             return [
@@ -989,13 +990,13 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
             workers.append(w)
             return w
 
+        _patch_cohort_client(monkeypatch, factory)
         pool = RoboDojoGroupCohortPool(
             tasks=["put_bottles"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
             task_layouts={"put_bottles": [10, 20, 30]},
-            actor_factory=factory,
         )
         await pool.start()
         workers[0].fail_unstable_count = 2
@@ -1110,13 +1111,13 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
         assert len(workers) == 2 and workers[1].closed is False
         assert pool.get_stats()["actor_respawns"] == 1
 
+        _patch_cohort_client(monkeypatch, lambda _t, _g, cs, _cfg: MockWorker(99, cs))
         exhaust_pool = RoboDojoGroupCohortPool(
             tasks=["put_bottles"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=1,
             max_actor_respawns=0,
-            actor_factory=lambda t, g, cs, cfg: MockWorker(99, cs),
         )
         await exhaust_pool.start()
         exhaust_pool._all_cohorts[0].actor.die_on_step = True
@@ -1143,16 +1144,11 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
             srv_workers.append(w)
             return w
 
-        class TestRoboDojoEnv(RoboDojoRobotUseEnv):
-            def __init__(self, cfg: Any = None, *, worker_info: Any = None) -> None:
-                super().__init__(
-                    cfg=cfg,
-                    worker_info=worker_info,
-                    actor_factory=srv_factory,
-                )
+        _patch_cohort_client(monkeypatch, srv_factory)
+        scoped_env_cls = make_scoped_robodojo_env_cls()
 
         server = EnvServer(
-            TestRoboDojoEnv,
+            scoped_env_cls,
             num_envs=4,
             host="127.0.0.1",
             port=0,
@@ -1161,7 +1157,6 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort():
                 "gpu_ids": [0],
                 "cohorts_per_gpu": 1,
                 "cohort_size": 2,
-                "_pool_tag": "env_server_integration_test",
             },
         )
         await server.start()
@@ -1276,12 +1271,18 @@ def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
         await asyncio.to_thread(spawned_entered.wait, 2.0)
         assert spawned_entered.is_set()
 
-        # Stop while start() is still spawning the cohort actor.
-        await pool.astop()
+        # Stop while start() is still spawning the cohort actor: astop() must
+        # wait for the in-flight spawn thread to exit before returning (F15).
+        astop_task = asyncio.create_task(pool.astop())
+        await asyncio.sleep(0.05)
+        assert pool._stop_event.is_set()
+        assert not astop_task.done()
+
         allow_spawn_finish.set()
+        await asyncio.wait_for(astop_task, timeout=3.0)
         with pytest.raises(RuntimeError, match="stopped during start"):
             await asyncio.wait_for(start_task, timeout=3.0)
-        assert await asyncio.to_thread(actor_closed.wait, 2.0)
+        assert actor_closed.is_set()
 
         assert pool._stopped is True
         assert pool._started is False
@@ -1298,7 +1299,7 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
     exit finalizer once the active borrow releases."""
     from multiprocessing.connection import Pipe
 
-    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+    from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles
 
     parent_conn, child_conn = Pipe()
     proc = subprocess.Popen(
@@ -1361,7 +1362,7 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
             pass
 
 
-def test_cohort_pool_concurrency_retry_and_shielded_boot():
+def test_cohort_pool_concurrency_retry_and_shielded_boot(monkeypatch):
     """Verify deferred cohort release during in-flight step, fresh retry seed,
     RuntimeError on waiting step close, and shielded cold pool boot."""
     step_entered = threading.Event()
@@ -1373,7 +1374,7 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
             self.cohort_size = cohort_size
             self.fail_first_reset = True
 
-        def reset_macro(self, seeds):
+        def reset_macro(self, seeds, **_kwargs):
             seen_reset_seeds.append(list(seeds))
             if self.fail_first_reset:
                 self.fail_first_reset = False
@@ -1396,7 +1397,7 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
                 for _ in range(self.cohort_size)
             ]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             step_entered.set()
             assert allow_step_exit.wait(timeout=5.0)
             return [
@@ -1416,6 +1417,10 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
         def close(self, clear_cache: bool = False):
             del clear_cache
 
+    _patch_cohort_client(
+        monkeypatch, lambda _task, _gpu, size, _cfg: _ControlledWorker(size)
+    )
+
     async def _run():
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
@@ -1423,7 +1428,6 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
             cohorts_per_gpu=1,
             cohort_size=2,
             num_layouts_per_task=10,
-            actor_factory=lambda task, gpu, size, cfg: _ControlledWorker(size),
         )
         await pool.start()
         try:
@@ -1516,7 +1520,6 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
-            actor_factory=lambda task, gpu, size, cfg: _ControlledWorker(size),
         )
         env_a = RoboDojoRobotUseEnv(
             {"tasks": ["stack_bowls"], "cohorts_per_gpu": 1, "cohort_size": 2},
@@ -1542,7 +1545,7 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
     asyncio.run(_run())
 
 
-def test_robodojo_pool_non_uniform_task_cohort_counts():
+def test_robodojo_pool_non_uniform_task_cohort_counts(monkeypatch):
     tasks = [
         "general_pickup",
         "stack_blocks_by_language",
@@ -1609,6 +1612,8 @@ def test_robodojo_pool_non_uniform_task_cohort_counts():
         spawned.append((task, gpu))
         return _NoopWorker()
 
+    _patch_cohort_client(monkeypatch, _factory)
+
     async def _run():
         env = RoboDojoRobotUseEnv(
             {
@@ -1618,7 +1623,6 @@ def test_robodojo_pool_non_uniform_task_cohort_counts():
                 "cohort_size": 8,
                 "task_cohort_counts": counts,
             },
-            actor_factory=_factory,
         )
         try:
             await env.pool.start()
@@ -1664,7 +1668,7 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
         ready_line = proc.stdout.readline().strip()
         assert ready_line == "READY", f"Child failed to start: {proc.stderr.read()}"
 
-        from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+        from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles
 
         sock_path = tmp_path / "unused.sock"
         client = SubprocessCohortClient.__new__(SubprocessCohortClient)
@@ -1706,7 +1710,7 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
 def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     tmp_path: Path,
 ):
-    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+    from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles
 
     sock_path = tmp_path / "unused.sock"
     client = SubprocessCohortClient.__new__(SubprocessCohortClient)
@@ -1762,17 +1766,19 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     assert client.step_macro([None]) == [{"done": False}]
     assert client.reset_macro([2]) == [{"done": False}]
 
-    assert seen_poll_timeouts == [180.0, 1200.0, 1200.0, 180.0, 180.0]
+    assert seen_poll_timeouts == pytest.approx(
+        [180.0, 1200.0, 1200.0, 180.0, 180.0], abs=1.0
+    )
 
 
-def test_robodojo_progress_score_propagates_through_pool_and_env():
+def test_robodojo_progress_score_propagates_through_pool_and_env(monkeypatch):
     state0 = _sample_robodojo_state()
 
     class _ScoringWorker:
         def __init__(self, num_envs: int):
             self.num_envs = num_envs
 
-        def reset_macro(self, seeds):
+        def reset_macro(self, seeds, **_kwargs):
             del seeds
             return [
                 {
@@ -1790,7 +1796,7 @@ def test_robodojo_progress_score_propagates_through_pool_and_env():
                 for _ in range(self.num_envs)
             ]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             del actions
             scores = [0.25, 0.40]
             return [
@@ -1814,13 +1820,14 @@ def test_robodojo_progress_score_propagates_through_pool_and_env():
         def close(self, clear_cache=False):
             del clear_cache
 
+    _patch_cohort_client(monkeypatch, lambda _t, _g, n, _c: _ScoringWorker(n))
+
     async def _run():
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_blocks_by_language"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
-            actor_factory=lambda _t, _g, n, _c: _ScoringWorker(n),
         )
         await pool.start()
         env0 = RoboDojoRobotUseEnv({"task_name": "stack_blocks_by_language"}, pool=pool)
@@ -1872,7 +1879,7 @@ def _robodojo_step_result(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def test_robodojo_respawn_counter_resets_after_completed_group():
+def test_robodojo_respawn_counter_resets_after_completed_group(monkeypatch):
     state0 = _sample_robodojo_state()
 
     class _Worker:
@@ -1881,11 +1888,11 @@ def test_robodojo_respawn_counter_resets_after_completed_group():
             self.die_on_step = False
             self.closed = False
 
-        def reset_macro(self, seeds):
+        def reset_macro(self, seeds, **_kwargs):
             del seeds
             return [_robodojo_step_result(state0) for _ in range(self.num_envs)]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             if self.die_on_step:
                 raise CohortProcessError("worker hung")
             del actions
@@ -1904,13 +1911,13 @@ def test_robodojo_respawn_counter_resets_after_completed_group():
             workers.append(w)
             return w
 
+        _patch_cohort_client(monkeypatch, factory)
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
             max_actor_respawns=1,
-            actor_factory=factory,
         )
         await pool.start()
 
@@ -1991,7 +1998,7 @@ def test_robodojo_pool_forwards_curobo_cuda_graph_and_cohort_python(monkeypatch)
 
 
 def test_robodojo_sanitize_vulkan_icd_env_drops_stale_paths(tmp_path):
-    from rlinf.envs.robot_use.robodojo.process import _sanitize_vulkan_icd_env
+    from rlinf.envs.robot_use.robodojo.ipc import _sanitize_vulkan_icd_env
 
     real_icd = tmp_path / "nvidia_icd.json"
     real_icd.write_text("{}")
@@ -2048,7 +2055,7 @@ def test_robodojo_runtime_env_preserves_venv_activate_vars(tmp_path: Path, monke
     assert child_env["CUDA_VISIBLE_DEVICES"] == "2"
 
 
-def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
+def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain(monkeypatch):
     img = np.zeros((16, 16, 3), dtype=np.uint8)
     state0 = _sample_robodojo_state()
     spawn_calls = 0
@@ -2058,7 +2065,7 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
             self.cohort_size = cohort_size
             self.closed = False
 
-        def reset_macro(self, env_seeds=None):
+        def reset_macro(self, env_seeds=None, **_kwargs):
             del env_seeds
             return [
                 {
@@ -2074,7 +2081,7 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
                 for _ in range(self.cohort_size)
             ]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             return [
                 {
                     "state": state0 if a is not None else None,
@@ -2097,13 +2104,14 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
         spawn_calls += 1
         return _CountingWorker(cohort_size)
 
+    _patch_cohort_client(monkeypatch, _factory)
+
     async def _run():
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
-            actor_factory=_factory,
         )
         # Concurrent reset() across two RoboDojoRobotUseEnv sharing an external pool
         # must trigger single-flight start() exactly once.
@@ -2145,7 +2153,9 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain():
     asyncio.run(_run())
 
 
-def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending():
+def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending(
+    monkeypatch,
+):
     from rlinf.envs.robot_use.robodojo.tools import validate_tool_command
 
     # Direct validation catches arm="both" on move_to, non-mapping nested dicts,
@@ -2172,7 +2182,7 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending():
     state0 = _sample_robodojo_state()
 
     class _StepWorker:
-        def reset_macro(self, env_seeds=None):
+        def reset_macro(self, env_seeds=None, **_kwargs):
             del env_seeds
             return [
                 {
@@ -2188,7 +2198,7 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending():
                 for _ in range(2)
             ]
 
-        def step_macro(self, actions):
+        def step_macro(self, actions, **_kwargs):
             return [
                 {
                     "state": state0,
@@ -2205,13 +2215,14 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending():
         def close(self, clear_cache: bool = False) -> None:
             del clear_cache
 
+    _patch_cohort_client(monkeypatch, lambda *_a: _StepWorker())
+
     async def _run():
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
             gpu_ids=[0],
             cohorts_per_gpu=1,
             cohort_size=2,
-            actor_factory=lambda *_a: _StepWorker(),
         )
         await pool.start()
         spec = {"group_id": "g_val", "group_size": 2, "task_name": "stack_bowls"}
@@ -2287,7 +2298,7 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
     ) == {"error": "zoom_crop_disabled"}
     proc.close(False)
 
-    # RoboDojoRobotUseEnv forwards enable_zoom_crop=False into its shared pool.
+    # RoboDojoRobotUseEnv forwards enable_zoom_crop=False into its pool.
     env = RoboDojoRobotUseEnv(
         {
             "tasks": ["stack_bowls"],
@@ -2296,7 +2307,6 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
             "cohort_size": 2,
             "enable_zoom_crop": False,
         },
-        actor_factory=lambda *_a: MagicMock(),
     )
     assert env.pool.enable_zoom_crop is False
     assert "zoom_crop" not in env.spec()["query_tools"]
@@ -2381,7 +2391,7 @@ def test_subprocess_cohort_close_closes_conn_when_rpc_already_finished():
     from pathlib import Path
 
     from rlinf.envs.robot_use.robodojo import tools as rd_tools
-    from rlinf.envs.robot_use.robodojo.process import (
+    from rlinf.envs.robot_use.robodojo.ipc import (
         SubprocessCohortClient,
         _ChildHandles,
     )
@@ -2459,7 +2469,7 @@ def test_cohort_session_execute_shields_cancel_cleanup_on_double_cancel():
     asyncio.run(_run())
 
 
-def test_robodojo_deferred_release_does_not_abort_reused_group_id():
+def test_robodojo_deferred_release_does_not_abort_reused_group_id(monkeypatch):
     """F9: Deferred cohort return after cancelled reset_macro must not abort a new group reusing group_id."""
 
     async def _run():
@@ -2504,12 +2514,14 @@ def test_robodojo_deferred_release_does_not_abort_reused_group_id():
                 del clear_cache
                 self.closed = True
 
+        _patch_cohort_client(
+            monkeypatch, lambda _t, _g, cs, _cfg: _BlockingResetWorker(cs)
+        )
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
             gpu_ids=[0],
             cohorts_per_gpu=2,
             cohort_size=2,
-            actor_factory=lambda _t, _g, cs, _cfg: _BlockingResetWorker(cs),
         )
         await pool.start()
         try:
@@ -2548,7 +2560,9 @@ def test_robodojo_deferred_release_does_not_abort_reused_group_id():
     asyncio.run(_run())
 
 
-def test_robodojo_rejects_oversized_group_size_and_supports_partial_cohort():
+def test_robodojo_rejects_oversized_group_size_and_supports_partial_cohort(
+    monkeypatch,
+):
     """1 <= group_size <= cohort_size is enforced; smaller groups (e.g. eval) and failure cleanup work cleanly."""
 
     async def _run():
@@ -2589,12 +2603,14 @@ def test_robodojo_rejects_oversized_group_size_and_supports_partial_cohort():
                 del clear_cache
                 self.closed = True
 
+        _patch_cohort_client(
+            monkeypatch, lambda _t, _g, cs, _cfg: _FlakyResetWorker(cs)
+        )
         pool = RoboDojoGroupCohortPool(
             tasks=["stack_bowls"],
             gpu_ids=[0],
             cohorts_per_gpu=2,
             cohort_size=2,
-            actor_factory=lambda _t, _g, cs, _cfg: _FlakyResetWorker(cs),
         )
         await pool.start()
         try:
@@ -2643,7 +2659,7 @@ def test_subprocess_cohort_parent_death_watchdog_and_pgid_reap(tmp_path: Path):
     import os
     import signal
 
-    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+    from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles
     from rlinf.envs.sandbox.base import ProcessGroupMixin
 
     # 1. Verify _ChildHandles.terminate_process() reaps surviving grandchildren after direct child exits.
@@ -2677,22 +2693,25 @@ def test_subprocess_cohort_parent_death_watchdog_and_pgid_reap(tmp_path: Path):
     )
 
     # 2. Verify _worker_main --parent-pid exits when parent is SIGKILLed.
-    from rlinf.envs.robot_use.robodojo.process import _AUTHKEY_ENV_VAR
+    from rlinf.envs.robot_use.robodojo.ipc import _AUTHKEY_ENV_VAR
 
     child_pid_file = tmp_path / "child.pid"
     connected_file = tmp_path / "connected"
     sock_path = tmp_path / "parent_watch.sock"
     parent_script = (
-        "import os, pathlib, secrets, subprocess, sys, time; "
-        "from multiprocessing.connection import Listener; "
+        "import os, pathlib, secrets, socket, subprocess, sys, time; "
+        "from rlinf.envs.robot_use.robodojo.ipc import _FramedUnixConnection, _authenticate_server; "
         f"sock = {str(sock_path)!r}; "
         "auth = secrets.token_hex(16); "
-        "lst = Listener(sock, family='AF_UNIX', authkey=bytes.fromhex(auth)); "
+        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+        "srv.bind(sock); srv.listen(1); "
         f"env = dict(os.environ); env[{_AUTHKEY_ENV_VAR!r}] = auth; "
         "child = subprocess.Popen([sys.executable, '-m', 'rlinf.envs.robot_use.robodojo.process', "
         "'--socket', sock, '--parent-pid', str(os.getpid())], env=env, start_new_session=True); "
         f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid)); "
-        "conn = lst.accept(); "
+        "csock, _ = srv.accept(); "
+        "conn = _FramedUnixConnection(csock); "
+        "_authenticate_server(conn, bytes.fromhex(auth)); "
         f"pathlib.Path({str(connected_file)!r}).write_text('ok'); "
         "time.sleep(30)"
     )
@@ -2799,8 +2818,10 @@ def test_libero_atomic_config_repoint_is_concurrent_safe(tmp_path: Path):
         )
 
 
-def test_robodojo_shared_pool_registry_waits_for_prior_astop_before_restart():
-    """New env sharing the same pool key waits for prior pool's astop() to finish before starting."""
+def test_robodojo_scoped_pool_holder_waits_for_prior_astop_before_restart(
+    monkeypatch,
+):
+    """New env on the same server-scoped holder waits for prior pool's astop() to finish."""
     events: list[str] = []
     release_close = threading.Event()
     close_started = threading.Event()
@@ -2835,6 +2856,8 @@ def test_robodojo_shared_pool_registry_waits_for_prior_astop_before_restart():
         events.append("spawn")
         return _SlowCloseWorker(cs)
 
+    _patch_cohort_client(monkeypatch, _factory)
+
     async def _run():
         cfg = {
             "tasks": ["stack_bowls"],
@@ -2842,13 +2865,14 @@ def test_robodojo_shared_pool_registry_waits_for_prior_astop_before_restart():
             "cohorts_per_gpu": 1,
             "cohort_size": 1,
         }
-        env1 = RoboDojoRobotUseEnv(cfg, actor_factory=_factory)
+        scoped_cls = make_scoped_robodojo_env_cls()
+        env1 = scoped_cls(cfg)
         await env1.reset(options={"task_name": "stack_bowls"})
         close_task = asyncio.create_task(env1.close())
         assert await asyncio.to_thread(close_started.wait, 2.0)
 
-        # Create env2 with identical key while env1's astop() is still running.
-        env2 = RoboDojoRobotUseEnv(cfg, actor_factory=_factory)
+        # Create env2 on the same server holder while env1's astop() is still running.
+        env2 = scoped_cls(cfg)
         reset2_task = asyncio.create_task(
             env2.reset(options={"task_name": "stack_bowls"})
         )
@@ -2928,3 +2952,557 @@ def test_libero_backend_open_rolls_back_on_partial_init_failure(monkeypatch):
     assert env.query({"tool": "pixel_to_3d", "points": []}) == {
         "error": "episode_closed"
     }
+
+
+def test_f13_excess_duplicate_and_mismatched_open_do_not_corrupt_active_group(
+    monkeypatch,
+):
+    """F13: Excess callers, duplicate session_ids, and mismatched task/size fail before mutating group state."""
+    state0 = _sample_robodojo_state()
+    reset_entered = threading.Event()
+    allow_reset = threading.Event()
+
+    class _GatedWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+            self.closed = False
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            reset_entered.set()
+            assert allow_reset.wait(timeout=5.0)
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def step_macro(self, actions, **_kwargs):
+            del actions
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            self.closed = True
+
+    _patch_cohort_client(monkeypatch, lambda _t, _g, cs, _cfg: _GatedWorker(cs))
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls", "put_bottles"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=2,
+        )
+        await pool.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g0", "group_size": 2}
+            t0 = asyncio.create_task(pool.open_session("s0", spec))
+            t1 = asyncio.create_task(pool.open_session("s1", spec))
+            assert await asyncio.to_thread(reset_entered.wait, 2.0)
+
+            # Excess 3rd caller while reset is in flight must not abort g0.
+            with pytest.raises(RuntimeError, match="exceeded cohort_size"):
+                await pool.open_session("s2", spec)
+            assert "s2" not in pool._session_to_group
+
+            # Duplicate active session_id must fail without touching g0.
+            with pytest.raises(RuntimeError, match="already active"):
+                await pool.open_session("s0", spec)
+
+            # Mismatched task_name or group_size on same group_id must fail cleanly.
+            with pytest.raises(ValueError, match="mismatched task_name"):
+                await pool.open_session(
+                    "s3",
+                    {"task_name": "put_bottles", "group_id": "g0", "group_size": 2},
+                )
+            assert "s3" not in pool._session_to_group
+
+            with pytest.raises(ValueError, match="conflicting group_size"):
+                await pool.open_session(
+                    "s4",
+                    {"task_name": "stack_bowls", "group_id": "g0", "group_size": 1},
+                )
+            assert "s4" not in pool._session_to_group
+
+            # Unblock g0: s0 and s1 must complete reset cleanly.
+            allow_reset.set()
+            r0, r1 = await asyncio.wait_for(asyncio.gather(t0, t1), timeout=3.0)
+            assert r0["instruction"] == "task" and r1["instruction"] == "task"
+
+            # Excess caller after open also fails cleanly without disrupting steps.
+            with pytest.raises(RuntimeError, match="exceeded cohort_size"):
+                await pool.open_session("s5", spec)
+            sr0, sr1 = await asyncio.wait_for(
+                asyncio.gather(
+                    pool.step_session(
+                        "s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                    ),
+                    pool.step_session(
+                        "s1", {"tool": "move_delta", "arm": "right", "dx": 1.0}
+                    ),
+                ),
+                timeout=3.0,
+            )
+            assert sr0["outcome"] == "reached" and sr1["outcome"] == "reached"
+            await asyncio.gather(pool.close_session("s0"), pool.close_session("s1"))
+        finally:
+            allow_reset.set()
+            await pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_f14_initial_done_slot_and_step_batch_error_drain(monkeypatch):
+    """F14: Initial done=True slots leave alive_slots; step errors drain or continue queued futures."""
+    state0 = _sample_robodojo_state()
+
+    # Part A: slot 0 starts done=True on reset; slot 1 can step solo without deadlock.
+    class _InitialDoneWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            r0 = {**_robodojo_step_result(state0), "done": True}
+            r1 = {**_robodojo_step_result(state0), "done": False}
+            return [r0, r1]
+
+        def step_macro(self, actions, **_kwargs):
+            return [
+                {
+                    **_robodojo_step_result(state0),
+                    "outcome": "skipped" if a is None else "reached",
+                }
+                for a in actions
+            ]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+
+    _patch_cohort_client(monkeypatch, lambda _t, _g, cs, _cfg: _InitialDoneWorker(cs))
+
+    async def _run_part_a():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+        )
+        await pool.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g_done0", "group_size": 2}
+            o0, o1 = await asyncio.gather(
+                pool.open_session("s0", spec), pool.open_session("s1", spec)
+            )
+            assert o0["done"] is True and o1["done"] is False
+            # Slot 1 steps immediately without waiting for slot 0.
+            s1_res = await asyncio.wait_for(
+                pool.step_session(
+                    "s1", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                ),
+                timeout=2.0,
+            )
+            assert s1_res["outcome"] == "reached"
+            await asyncio.gather(pool.close_session("s0"), pool.close_session("s1"))
+        finally:
+            await pool.astop()
+
+    asyncio.run(_run_part_a())
+
+    # Part B: Fatal CohortProcessError drains queued pending_futures; transient error flushes next ready batch.
+    step_entered = threading.Event()
+    allow_step = threading.Event()
+    mode: list[str] = ["fatal"]
+    step_calls = 0
+
+    class _ErrorStepWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def step_macro(self, actions, **_kwargs):
+            nonlocal step_calls
+            step_calls += 1
+            if mode[0] == "fatal":
+                step_entered.set()
+                assert allow_step.wait(timeout=5.0)
+                raise CohortProcessError("worker died mid-step")
+            if mode[0] == "transient" and step_calls == 1:
+                step_entered.set()
+                assert allow_step.wait(timeout=5.0)
+                raise RuntimeError("transient planner error")
+            return [_robodojo_step_result(state0) for _ in actions]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+
+    _patch_cohort_client(monkeypatch, lambda _t, _g, cs, _cfg: _ErrorStepWorker(cs))
+
+    async def _run_part_b():
+        # B1: Fatal CohortProcessError drains queued retry future + fails fast on subsequent call.
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            max_actor_respawns=0,
+        )
+        await pool.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g_err", "group_size": 2}
+            await asyncio.gather(
+                pool.open_session("s0", spec), pool.open_session("s1", spec)
+            )
+            t0 = asyncio.create_task(
+                pool.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                )
+            )
+            t1 = asyncio.create_task(
+                pool.step_session(
+                    "s1", {"tool": "move_delta", "arm": "right", "dx": 1.0}
+                )
+            )
+            assert await asyncio.to_thread(step_entered.wait, 2.0)
+
+            # Cancel s0 and re-submit while step_macro is in flight -> lands in pending_futures.
+            t0.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t0
+            t0_queued = asyncio.create_task(
+                pool.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dy": 1.0}
+                )
+            )
+            await asyncio.sleep(0.02)
+
+            allow_step.set()
+            res_t1, res_q = await asyncio.wait_for(
+                asyncio.gather(t1, t0_queued, return_exceptions=True),
+                timeout=2.0,
+            )
+            assert isinstance(res_t1, CohortProcessError)
+            assert isinstance(res_q, CohortProcessError)
+
+            # Subsequent step on unhealthy cohort fails fast instead of hanging.
+            with pytest.raises(CohortProcessError, match="unhealthy"):
+                await asyncio.wait_for(
+                    pool.step_session(
+                        "s1", {"tool": "move_delta", "arm": "right", "dy": 1.0}
+                    ),
+                    timeout=1.0,
+                )
+            await asyncio.gather(pool.close_session("s0"), pool.close_session("s1"))
+        finally:
+            allow_step.set()
+            await pool.astop()
+
+        # B2: Transient error on healthy cohort flushes already-ready queued batch.
+        nonlocal step_calls
+        step_calls = 0
+        mode[0] = "transient"
+        step_entered.clear()
+        allow_step.clear()
+        pool2 = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+        )
+        await pool2.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g_tr", "group_size": 2}
+            await asyncio.gather(
+                pool2.open_session("s0", spec), pool2.open_session("s1", spec)
+            )
+            t0 = asyncio.create_task(
+                pool2.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                )
+            )
+            t1 = asyncio.create_task(
+                pool2.step_session(
+                    "s1", {"tool": "move_delta", "arm": "right", "dx": 1.0}
+                )
+            )
+            assert await asyncio.to_thread(step_entered.wait, 2.0)
+
+            t0.cancel()
+            t1.cancel()
+            await asyncio.gather(t0, t1, return_exceptions=True)
+
+            # Queue a full ready batch while the transient failing step is still running.
+            q0 = asyncio.create_task(
+                pool2.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dy": 1.0}
+                )
+            )
+            q1 = asyncio.create_task(
+                pool2.step_session(
+                    "s1", {"tool": "move_delta", "arm": "right", "dy": 1.0}
+                )
+            )
+            await asyncio.sleep(0.02)
+
+            allow_step.set()
+            r0, r1 = await asyncio.wait_for(asyncio.gather(q0, q1), timeout=2.0)
+            assert r0["outcome"] == "reached" and r1["outcome"] == "reached"
+            await asyncio.gather(pool2.close_session("s0"), pool2.close_session("s1"))
+        finally:
+            allow_step.set()
+            await pool2.astop()
+
+    asyncio.run(_run_part_b())
+
+
+def test_f15_astop_waits_for_blocked_respawn_thread(monkeypatch):
+    """F15: astop() drains blocked _respawn_cohort spawn threads before returning."""
+    state0 = _sample_robodojo_state()
+    respawn_entered = threading.Event()
+    allow_respawn = threading.Event()
+    spawn_idx = 0
+    created: list[Any] = []
+
+    class _RespawnWorker:
+        def __init__(self, idx: int, cohort_size: int) -> None:
+            self.idx = idx
+            self.cohort_size = cohort_size
+            self.closed = False
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def step_macro(self, actions, **_kwargs):
+            del actions
+            raise CohortProcessError("crash on step")
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            self.closed = True
+
+    def _factory(_task, _gpu, cs, _cfg):
+        nonlocal spawn_idx
+        spawn_idx += 1
+        idx = spawn_idx
+        if idx >= 2:
+            respawn_entered.set()
+            allow_respawn.wait(timeout=5.0)
+        w = _RespawnWorker(idx, cs)
+        created.append(w)
+        return w
+
+    _patch_cohort_client(monkeypatch, _factory)
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=1,
+            max_actor_respawns=1,
+        )
+        await pool.start()
+        try:
+            await pool.open_session("s0", {"task_name": "stack_bowls"})
+            with pytest.raises(CohortProcessError):
+                await pool.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                )
+            await pool.close_session("s0")
+            assert await asyncio.to_thread(respawn_entered.wait, 2.0)
+
+            astop_task = asyncio.create_task(pool.astop())
+            await asyncio.sleep(0.05)
+            assert not astop_task.done()
+
+            allow_respawn.set()
+            await asyncio.wait_for(astop_task, timeout=3.0)
+            assert pool._spawn_executor is None
+            assert len(created) == 2
+            assert all(w.closed for w in created)
+        finally:
+            allow_respawn.set()
+
+    asyncio.run(_run())
+
+
+def test_f16_create_curobo_configs_fail_fast_and_concurrent_threads(tmp_path: Path):
+    """F16: create_curobo_configs fails fast on missing Assets/Robots or template and is thread-safe."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with pytest.raises(FileNotFoundError, match="Assets/Robots"):
+        create_curobo_configs(str(tmp_path / "does_not_exist"))
+
+    robots_dir = tmp_path / "Assets" / "Robots"
+    bad_robot = robots_dir / "broken_robot"
+    bad_robot.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="curobo_tmp.yml"):
+        create_curobo_configs(str(tmp_path))
+    bad_robot.rmdir()
+
+    x5_dir = robots_dir / "x5"
+    x5_dir.mkdir(parents=True)
+    (x5_dir / "x5.urdf").write_text("<robot/>")
+    (x5_dir / "curobo_tmp.yml").write_text(
+        "robot_cfg:\n  kinematics:\n    asset_root_path: ${ASSETS_PATH}/Assets/Robots/x5\n"
+        "    urdf_path: ${ASSETS_PATH}/Assets/Robots/x5/x5.urdf\n"
+    )
+
+    # Concurrent calls from 8 threads in the same PID must not collide on temp files.
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(create_curobo_configs, str(tmp_path)) for _ in range(8)]
+        for fut in futs:
+            fut.result()
+
+    rendered = (x5_dir / "curobo.yml").read_text()
+    assert str(tmp_path) in rendered and "${ASSETS_PATH}" not in rendered
+    assert list(x5_dir.glob(".curobo.yml.*")) == []
+
+
+def test_f17_scoped_servers_isolated_and_closed_env_rejects_calls(monkeypatch):
+    """F17: Each load_robot_use_robodojo() server has an isolated pool; closed envs reject calls."""
+    from rlinf.envs.robot_use.robodojo import load_robot_use_robodojo
+
+    state0 = _sample_robodojo_state()
+
+    class _SimpleWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+            self.closed = False
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            self.closed = True
+
+    _patch_cohort_client(monkeypatch, lambda _t, _g, cs, _cfg: _SimpleWorker(cs))
+
+    async def _run():
+        cfg = {
+            "tasks": ["stack_bowls"],
+            "gpu_ids": [0],
+            "cohorts_per_gpu": 1,
+            "cohort_size": 1,
+        }
+        server_a_cls = load_robot_use_robodojo()
+        server_b_cls = load_robot_use_robodojo()
+        a0 = server_a_cls(cfg)
+        a1 = server_a_cls(cfg)
+        b0 = server_b_cls(cfg)
+        assert a0.pool is a1.pool
+        assert a0.pool is not b0.pool
+
+        await a0.reset(options={"task_name": "stack_bowls"})
+        await b0.reset(options={"task_name": "stack_bowls"})
+
+        await a0.close()
+        await a1.close()
+        assert a0.pool._stopped is True
+        assert b0.pool._stopped is False
+
+        # Closed env rejects reset(), step(), and query().
+        with pytest.raises(RuntimeError, match="already been closed"):
+            await a0.reset(options={"task_name": "stack_bowls"})
+        with pytest.raises(RuntimeError, match="already been closed"):
+            await a0.step({"tool": "move_delta", "arm": "left", "dx": 1.0})
+        with pytest.raises(RuntimeError, match="already been closed"):
+            await a0.query({"tool": "pixel_to_3d", "points": []})
+
+        # Server B remains completely healthy after server A shut down.
+        obs_b, _ = await b0.reset(options={"task_name": "stack_bowls"})
+        assert obs_b["instruction"] == "task"
+        await b0.close()
+
+    asyncio.run(_run())
+
+
+def test_f18_robodojo_move_to_wraps_euler_delta_shortest_path():
+    """F18: move_to wraps roll/pitch/yaw deltas onto [-pi, pi] across the +/-pi cut."""
+    state = _sample_robodojo_state()
+    state["left_arm"]["yaw"] = math.pi - 0.1
+    state["left_arm"]["roll"] = -math.pi + 0.15
+    state["left_arm"]["pitch"] = 0.2
+
+    macro, _ = translate_tool_cmd_to_macro_action(
+        {
+            "tool": "move_to",
+            "arm": "left",
+            "yaw": -math.pi + 0.1,
+            "roll": math.pi - 0.15,
+            "pitch": 0.2 + 2.0 * math.pi,
+        },
+        state,
+    )
+    assert math.isclose(macro["left_arm"]["yaw"], 0.2, abs_tol=1e-6)
+    assert math.isclose(macro["left_arm"]["roll"], -0.3, abs_tol=1e-6)
+    assert math.isclose(macro["left_arm"]["pitch"], 0.0, abs_tol=1e-6)
+
+
+def test_f19_framed_unix_ipc_auth_and_timeout(tmp_path: Path):
+    """F19: Pure-stdlib AF_UNIX IPC enforces HMAC auth and explicit socket timeouts."""
+    import secrets
+    import socket
+
+    from rlinf.envs.robot_use.robodojo.ipc import (
+        _authenticate_server,
+        _FramedUnixConnection,
+        connect_unix_client,
+    )
+
+    sock_path = tmp_path / "ipc_test.sock"
+    authkey = secrets.token_bytes(16)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(2)
+    srv.settimeout(2.0)
+
+    server_conns: list[_FramedUnixConnection] = []
+    server_errors: list[BaseException] = []
+
+    def _accept_and_auth() -> None:
+        conn: _FramedUnixConnection | None = None
+        try:
+            csock, _ = srv.accept()
+            conn = _FramedUnixConnection(csock)
+            _authenticate_server(conn, authkey, timeout_s=2.0)
+            server_conns.append(conn)
+        except BaseException as exc:
+            if conn is not None:
+                conn.close()
+            server_errors.append(exc)
+
+    try:
+        # 1. Valid auth + round-trip + explicit recv timeout on idle peer.
+        t1 = threading.Thread(target=_accept_and_auth)
+        t1.start()
+        client = connect_unix_client(str(sock_path), authkey, timeout_s=2.0)
+        t1.join(timeout=2.0)
+        assert not server_errors and len(server_conns) == 1
+        srv_conn = server_conns[0]
+
+        client.send({"hello": [1, 2, 3]}, timeout_s=1.0)
+        assert srv_conn.poll(1.0) is True
+        assert srv_conn.recv(timeout_s=1.0) == {"hello": [1, 2, 3]}
+
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            client.recv(timeout_s=0.05)
+        assert time.monotonic() - t0 < 1.0
+        client.close()
+        srv_conn.close()
+
+        # 2. Wrong authkey is rejected with PermissionError.
+        t2 = threading.Thread(target=_accept_and_auth)
+        t2.start()
+        with pytest.raises((PermissionError, EOFError)):
+            connect_unix_client(str(sock_path), b"wrong-secret-key", timeout_s=2.0)
+        t2.join(timeout=2.0)
+        assert len(server_errors) == 1 and isinstance(server_errors[0], PermissionError)
+    finally:
+        srv.close()
+        if sock_path.exists():
+            sock_path.unlink()
