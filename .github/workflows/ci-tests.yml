@@ -158,9 +158,11 @@ jobs:
             embodied_all: &embodied_all
               - *shared
               - 'rlinf/envs/__init__.py'
+              - 'rlinf/envs/agent_env.py'
               - 'rlinf/envs/env.py'
               - 'rlinf/envs/host.py'
               - 'rlinf/envs/manifest.py'
+              - 'rlinf/envs/mcp.py'
               - 'rlinf/envs/shell/**'
               - 'rlinf/envs/install/**'
               - 'rlinf/envs/layout.py'
@@ -591,6 +593,8 @@ jobs:
             agent_common: &agent_common
               - 'rlinf/agents/__init__.py'
               - 'rlinf/agents/tool_call/**'
+              - 'rlinf/envs/agent_env.py'
+              - 'rlinf/envs/mcp.py'
               - 'rlinf/workers/agent/**'
               - 'rlinf/runners/agent_runner.py'
               - 'rlinf/runners/agent_ppo_runner.py'

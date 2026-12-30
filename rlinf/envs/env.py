@@ -25,6 +25,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 if TYPE_CHECKING:
+    from .agent_env import ToolSpec
     from .sandbox.base import Sandbox, SandboxCapabilities
 
 EnvConfigValidator = Callable[..., None]
@@ -179,52 +180,36 @@ class EvalResult:
 
 
 class EnvMeta(ABCMeta):
-    """Consume ``sandbox`` before ``__init__`` so subclasses never plumb it manually.
+    """Bind injected sandboxes before ``__init__`` via class-owned hooks.
 
     Python forwards ``__new__`` keyword arguments straight into ``__init__``, so
-    stripping and binding ``sandbox`` happens in ``__call__``.
+    stripping and binding injected sandbox kwargs happens in ``__call__``.
     """
 
     @property
     def __signature__(cls) -> inspect.Signature:
-        """Expose the subclass ``__init__`` signature (plus ``sandbox`` for ``SandboxedEnv``)."""
+        """Expose the subclass ``__init__`` signature (plus injected sandbox kwarg)."""
         if cls.__init__ is object.__init__:
             params: list[inspect.Parameter] = []
         else:
             params = list(inspect.signature(cls.__init__).parameters.values())[1:]
         env_cls: Any = cls
-        if env_cls.sandbox_mode is SandboxMode.INJECT:
-            sandbox_param = inspect.Parameter("sandbox", inspect.Parameter.KEYWORD_ONLY)
+        param_name: str | None = env_cls._sandbox_init_param
+        if param_name is not None:
+            sandbox_param = inspect.Parameter(
+                param_name, inspect.Parameter.KEYWORD_ONLY
+            )
             var_kw = [p for p in params if p.kind is inspect.Parameter.VAR_KEYWORD]
             rest = [p for p in params if p.kind is not inspect.Parameter.VAR_KEYWORD]
             params = [*rest, sandbox_param, *var_kw]
         return inspect.Signature(params)
 
     def __call__(cls, *args: Any, **kwargs: Any) -> Any:
-        sandbox = kwargs.pop("sandbox", None)
         env_cls: Any = cls
-        mode: SandboxMode = env_cls.sandbox_mode
-        if mode is SandboxMode.INJECT:
-            if sandbox is None:
-                raise TypeError(
-                    f"{cls.__name__} requires a Sandbox instance (pass sandbox=...)."
-                )
-            from .sandbox.base import Sandbox
-
-            if not isinstance(sandbox, Sandbox):
-                raise TypeError(
-                    f"Expected Sandbox instance for {cls.__name__}, "
-                    f"got {type(sandbox).__name__}."
-                )
-        elif sandbox is not None:
-            raise TypeError(
-                f"{cls.__name__} does not accept an injected sandbox "
-                f"(sandbox_mode={mode.value!r}); subclass SandboxedEnv for "
-                "injected mode or host it via ProcessSandbox."
-            )
+        bound_sandboxes: dict[str, Any] = env_cls._bind_sandboxes(kwargs)
         instance: Any = cls.__new__(cls, *args, **kwargs)
         if isinstance(instance, cls):
-            instance._sandbox = sandbox
+            instance._sandboxes = bound_sandboxes
             instance.__init__(*args, **kwargs)
         return instance
 
@@ -242,20 +227,42 @@ class Env(ABC, metaclass=EnvMeta):
     physical: ClassVar[bool] = False
     supports_state_offload: ClassVar[bool] = True
     sandbox_mode: ClassVar[SandboxMode] = SandboxMode.HOST
-    _sandbox: Sandbox | None = None
+    _sandbox_init_param: ClassVar[str | None] = None
+    _sandboxes: dict[str, Sandbox]
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         init_fn = cls.__dict__.get("__init__")
-        if (
-            cls.sandbox_mode is SandboxMode.INJECT
-            and callable(init_fn)
-            and "sandbox" in inspect.signature(init_fn).parameters
+        param_name = cls._sandbox_init_param
+        if param_name is not None and callable(init_fn):
+            code = init_fn.__code__
+            declared = set(
+                code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+            )
+            forbidden = (
+                {"sandbox", "sandboxes"} if param_name == "sandboxes" else {"sandbox"}
+            )
+            clash = sorted(declared & forbidden)
+            if clash:
+                target = f"a {clash[0]!r} parameter" if len(clash) == 1 else str(clash)
+                raise TypeError(
+                    f"{cls.__name__}.__init__() must not declare {target}; "
+                    f"self.{param_name} is injected automatically before __init__."
+                )
+
+    @classmethod
+    def _bind_sandboxes(cls, kwargs: dict[str, Any]) -> dict[str, Sandbox]:
+        """Consume and validate injected sandbox kwargs for direct construction."""
+        if kwargs.pop("sandbox", None) is not None or (
+            kwargs.pop("sandboxes", None) is not None
         ):
             raise TypeError(
-                f"{cls.__name__}.__init__() must not declare a 'sandbox' parameter; "
-                "SandboxedEnv injects self.sandbox automatically before __init__."
+                f"{cls.__name__} does not accept an injected sandbox "
+                f"(sandbox_mode={cls.sandbox_mode.value!r}); declare "
+                "required_sandboxes or sandbox_mode=SandboxMode.INJECT on AgentEnv "
+                "(or subclass SandboxedEnv) for injected mode, or host it via ProcessSandbox."
             )
+        return {}
 
     @abstractmethod
     def reset(
@@ -336,6 +343,11 @@ class Env(ABC, metaclass=EnvMeta):
             return self._pack_chunk_steps(results)
         for action in step_actions[1:]:
             step_out = self.step(action)
+            if inspect.isawaitable(step_out):
+                raise TypeError(
+                    f"Expected synchronous step() result in {type(self).__name__}.chunk_step(), "
+                    f"got awaitable {type(step_out).__name__}."
+                )
             results.append(step_out)
             if step_out[2] or step_out[3]:
                 break
@@ -375,6 +387,39 @@ class Env(ABC, metaclass=EnvMeta):
                 break
         return self._pack_chunk_steps(results)
 
+    def list_tools(
+        self,
+    ) -> Sequence[ToolSpec] | Awaitable[Sequence[ToolSpec]]:
+        """Return MCP / agent-callable tools exposed by this environment instance.
+
+        Defaults to static ``@tool`` methods declared on this class. Override
+        alongside :meth:`call_tool` to expose dynamic or externally composed tools.
+        """
+        from .agent_env import ToolSpec
+
+        return ToolSpec.collect(self)
+
+    def call_tool(
+        self, name: str, arguments: Mapping[str, Any] | str | None = None
+    ) -> Any:
+        """Invoke a tool exposed by this environment instance.
+
+        Defaults to validating ``arguments`` and calling the matching ``@tool``
+        method. Override alongside :meth:`list_tools` for dynamic tool dispatch.
+        """
+        from .agent_env import ToolArgumentError, ToolSpec
+
+        kwargs = ToolSpec.normalize_arguments(arguments, tool_name=name)
+        specs = {spec.name: spec for spec in ToolSpec.collect(self)}
+        spec = specs.get(name)
+        if spec is None or spec.method_name is None:
+            raise ToolArgumentError(
+                f"Unknown tool {name!r} on {type(self).__name__}; "
+                f"available tools: {sorted(specs)}."
+            )
+        spec.validate_arguments(kwargs)
+        return getattr(self, spec.method_name)(**kwargs)
+
     @local_only
     def on_release(self) -> None | Awaitable[None]:
         """Clean up active episode state when an allocation ends on a warm instance.
@@ -393,51 +438,70 @@ class Env(ABC, metaclass=EnvMeta):
         del cfg
         return {}
 
+    @staticmethod
+    def _lookup_sandbox_caps(
+        role: str,
+        sb: Sandbox,
+        caps_map: Mapping[str, SandboxCapabilities] | None,
+    ) -> SandboxCapabilities:
+        """Resolve cached capabilities for ``role`` or fall back to ``type(sb).probe()``."""
+        if caps_map is not None:
+            if role in caps_map:
+                return caps_map[role]
+            if len(caps_map) == 1:
+                return next(iter(caps_map.values()))
+        return type(sb).probe()
+
     @classmethod
     @local_only
-    def resolve_sandbox_mode(
+    def resolve_sandboxes(
         cls,
-        sandbox: Sandbox | None,
-        caps: SandboxCapabilities | None = None,
+        sandboxes: Mapping[str, Sandbox] | None,
+        caps_map: Mapping[str, SandboxCapabilities] | None = None,
         *,
         env_name: str | None = None,
-    ) -> SandboxMode:
-        """Validate ``sandbox`` against this class's contract and return its :class:`SandboxMode`."""
+    ) -> tuple[dict[str, Sandbox], SandboxMode]:
+        """Validate ``sandboxes`` against this class's contract and return ``(normalized, mode)``."""
         label = env_name or cls.__name__
+        normalized = dict(sandboxes) if sandboxes else {}
+        if len(normalized) > 1:
+            raise ValueError(
+                f"Environment {label!r} does not accept multiple sandboxes "
+                f"({sorted(normalized)}); declare required_sandboxes or "
+                "sandbox_mode=SandboxMode.INJECT on AgentEnv for multi-sandbox tasks."
+            )
         if cls.sandbox_mode is SandboxMode.NONE:
-            if sandbox is not None:
+            if normalized:
+                sole_sb = next(iter(normalized.values()))
                 raise ValueError(
                     f"Environment {label!r} declares sandbox_mode=SandboxMode.NONE "
-                    f"and cannot be paired with sandbox {sandbox.sandbox_name!r}."
+                    f"and cannot be paired with sandbox {sole_sb.sandbox_name!r}."
                 )
-            return SandboxMode.NONE
+            return {}, SandboxMode.NONE
 
-        if cls.sandbox_mode is SandboxMode.INJECT:
-            if sandbox is None:
-                raise ValueError(
-                    f"Environment {label!r} subclasses SandboxedEnv and requires an "
-                    "injected sandbox; pass sandbox=... (e.g. LocalSandbox() or NonoSandbox())."
-                )
-            resolved_caps = caps or type(sandbox).probe()
-            if not resolved_caps.supports_exec:
-                raise ValueError(
-                    f"Environment {label!r} requires an exec-capable sandbox "
-                    f"(injected mode), but sandbox {sandbox.sandbox_name!r} does not "
-                    "support command/file execution (supports_exec=False)."
-                )
-            return SandboxMode.INJECT
+        if not normalized:
+            return {}, SandboxMode.NONE
 
-        if sandbox is None:
-            return SandboxMode.NONE
-        resolved_caps = caps or type(sandbox).probe()
+        role, sole_sb = next(iter(normalized.items()))
+        resolved_caps = cls._lookup_sandbox_caps(role, sole_sb, caps_map)
         if not resolved_caps.supports_env_host:
             raise ValueError(
                 f"Environment {label!r} uses hosted mode, and sandbox "
-                f"{sandbox.sandbox_name!r} does not support host_env() "
-                "(supports_env_host=False). Subclass SandboxedEnv for injected mode, "
-                "or use ProcessSandbox (type: process)."
+                f"{sole_sb.sandbox_name!r} does not support host_env() "
+                "(supports_env_host=False). Declare required_sandboxes or "
+                "sandbox_mode=SandboxMode.INJECT on AgentEnv (or subclass "
+                "SandboxedEnv) for injected mode, or use ProcessSandbox (type: process)."
             )
-        return SandboxMode.HOST
+        return normalized, SandboxMode.HOST
+
+    @classmethod
+    @local_only
+    def sandbox_init_kwargs(
+        cls, sandboxes: Mapping[str, Sandbox] | None
+    ) -> dict[str, Any]:
+        """Return constructor kwargs injecting bound sandboxes into this class."""
+        del sandboxes
+        return {}
 
     def close(self) -> None | Awaitable[None]:
         """Release any resources owned by this environment instance."""
@@ -453,13 +517,76 @@ class SandboxedEnv(Env):
     """
 
     sandbox_mode: ClassVar[SandboxMode] = SandboxMode.INJECT
+    _sandbox_init_param: ClassVar[str | None] = "sandbox"
+
+    @classmethod
+    def _bind_sandboxes(cls, kwargs: dict[str, Any]) -> dict[str, Sandbox]:
+        if kwargs.pop("sandboxes", None) is not None:
+            raise TypeError(
+                f"{cls.__name__} accepts a single sandbox=... argument, not "
+                "sandboxes=...; subclass AgentEnv for multi-sandbox environments."
+            )
+        sandbox = kwargs.pop("sandbox", None)
+        if sandbox is None:
+            raise TypeError(
+                f"{cls.__name__} requires a Sandbox instance (pass sandbox=...)."
+            )
+        from .sandbox.base import Sandbox
+
+        if not isinstance(sandbox, Sandbox):
+            raise TypeError(
+                f"Expected Sandbox instance for {cls.__name__}, "
+                f"got {type(sandbox).__name__}."
+            )
+        return {"default": sandbox}
+
+    @classmethod
+    @local_only
+    def resolve_sandboxes(
+        cls,
+        sandboxes: Mapping[str, Sandbox] | None,
+        caps_map: Mapping[str, SandboxCapabilities] | None = None,
+        *,
+        env_name: str | None = None,
+    ) -> tuple[dict[str, Sandbox], SandboxMode]:
+        label = env_name or cls.__name__
+        normalized = dict(sandboxes) if sandboxes else {}
+        if not normalized:
+            raise ValueError(
+                f"Environment {label!r} subclasses SandboxedEnv and requires an "
+                "injected sandbox; pass sandbox=... (e.g. LocalSandbox() or NonoSandbox())."
+            )
+        if len(normalized) > 1:
+            raise ValueError(
+                f"Environment {label!r} subclasses SandboxedEnv and accepts only one "
+                f"sandbox (got {sorted(normalized)}); subclass AgentEnv for multiple sandboxes."
+            )
+        role, sole_sb = next(iter(normalized.items()))
+        resolved_caps = cls._lookup_sandbox_caps(role, sole_sb, caps_map)
+        if not resolved_caps.supports_exec:
+            raise ValueError(
+                f"Environment {label!r} requires an exec-capable sandbox "
+                f"(injected mode), but sandbox {sole_sb.sandbox_name!r} does not "
+                "support command/file execution (supports_exec=False)."
+            )
+        return normalized, SandboxMode.INJECT
+
+    @classmethod
+    @local_only
+    def sandbox_init_kwargs(
+        cls, sandboxes: Mapping[str, Sandbox] | None
+    ) -> dict[str, Any]:
+        """Pass the sole sandbox as ``sandbox=...`` when constructing ``SandboxedEnv``."""
+        if not sandboxes:
+            return {}
+        return {"sandbox": next(iter(sandboxes.values()))}
 
     @property
     def sandbox(self) -> Sandbox:
         """Active sandbox bound to this environment instance."""
-        if self._sandbox is None:
+        if not self._sandboxes:
             raise RuntimeError(
                 f"{type(self).__name__}.sandbox is not initialized; "
                 "pass sandbox=... when constructing this environment."
             )
-        return self._sandbox
+        return next(iter(self._sandboxes.values()))

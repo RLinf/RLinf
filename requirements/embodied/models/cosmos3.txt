@@ -25,6 +25,11 @@ ftfy
 fastparquet
 imagecodecs
 h5py
+# Keep diffusers/huggingface-hub compatible with the embodied extra's
+# transformers<=4.57.6 pin (diffusers>=0.40 pulls huggingface-hub>=1.x, and
+# lerobot==0.3.3 leaves both unbounded above).
+diffusers>=0.39.0,<0.40
+huggingface-hub>=0.34.0,<1.0
 lerobot==0.3.3
 datasets
 boto3>=1.34
