@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import functools
 import inspect
 import json
@@ -45,6 +46,10 @@ from .manifest import EnvManifest
 from .sandbox.base import Sandbox, SandboxCapabilities
 
 _ToolTargetT = TypeVar("_ToolTargetT")
+
+_SYNC_CALL_RUNNER: contextvars.ContextVar[Callable[..., Awaitable[Any]] | None] = (
+    contextvars.ContextVar("_rlinf_env_sync_call_runner", default=None)
+)
 
 _DOC_SECTION_RE = re.compile(
     r"^(Args|Arguments|Parameters|Params|Returns|Return|Yields|Raises|Note|Notes|Example|Examples)\s*:\s*$"
@@ -1054,6 +1059,21 @@ class AgentEnv(Env):
     ) -> float | EvalResult | Awaitable[float | EvalResult]:
         """Grade the current episode state and return a scalar reward or :class:`EvalResult`."""
 
+    async def _call_maybe_async(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        """Invoke ``fn`` on the active hosted-env executor when sync, or await when async."""
+        if inspect.iscoroutinefunction(fn):
+            return await fn(*args, **kwargs)
+        runner = _SYNC_CALL_RUNNER.get()
+        if runner is not None:
+            res = await runner(fn, *args, **kwargs)
+        else:
+            res = fn(*args, **kwargs)
+        if inspect.isawaitable(res):
+            return await res
+        return res
+
     async def reset(
         self,
         *,
@@ -1065,9 +1085,7 @@ class AgentEnv(Env):
         sample = dict(options) if isinstance(options, Mapping) else {}
         for name in sorted(self._sandboxes):
             await self._sandboxes[name].reset()
-        instruction = self.setup(sample)
-        if inspect.isawaitable(instruction):
-            instruction = await instruction
+        instruction = await self._call_maybe_async(self.setup, sample)
         info: dict[str, Any] = {}
         if self._sandboxes:
             info["endpoints"] = self.endpoints
@@ -1080,9 +1098,7 @@ class AgentEnv(Env):
             kwargs = ToolSpec.normalize_arguments(
                 action.get("arguments"), tool_name=tool_name
             )
-            res = self.call_tool(tool_name, kwargs)
-            if inspect.isawaitable(res):
-                res = await res
+            res = await self._call_maybe_async(self.call_tool, tool_name, kwargs)
             if isinstance(res, ToolResult):
                 reward = 0.0 if res.reward is None else float(res.reward)
                 step_info = {"tool": tool_name, **(res.info or {})}

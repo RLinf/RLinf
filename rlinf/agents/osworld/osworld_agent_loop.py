@@ -74,40 +74,40 @@ class _BoundAgentClientHandle:
     @staticmethod
     def fingerprint_request(messages: Any, tools: Any) -> str:
         """Return a compact SHA-256 digest matching repeated ``(messages, tools)`` retries."""
+        normalized_tools = None if not tools else tools
         hasher = hashlib.sha256()
         try:
             encoded = json.dumps(
-                {"messages": messages, "tools": tools},
+                {"messages": messages, "tools": normalized_tools},
                 sort_keys=True,
                 separators=(",", ":"),
                 default=str,
             ).encode("utf-8", errors="replace")
         except Exception:
-            encoded = repr((messages, tools)).encode("utf-8", errors="replace")
+            encoded = repr((messages, normalized_tools)).encode(
+                "utf-8", errors="replace"
+            )
         hasher.update(encoded)
         return hasher.hexdigest()
 
-    def begin_request(self, request_digest: str) -> None:
-        """Acquire an in-flight lease and mirror Session Server same-request rollback."""
+    def begin_request(self) -> None:
+        """Acquire an in-flight lease before issuing a chat completion request."""
         with self._lock:
             if self._close_requested:
                 raise SessionDiscardedError("group_discarded")
-            if (
-                self._last_request_digest is not None
-                and request_digest == self._last_request_digest
-                and self._trained_turn_count > 0
-            ):
-                # Session Server rolls back the previous committed turn before
-                # forwarding an identical retry and clears its checkpoint.
-                self._trained_turn_count -= 1
-                self._last_request_digest = None
             self._in_flight += 1
 
     def commit_turn(self, request_digest: str) -> None:
-        """Record one committed chat completion turn."""
+        """Record one committed chat completion turn, mirroring same-request rollback."""
         with self._lock:
+            is_rollback = (
+                self._last_request_digest is not None
+                and request_digest == self._last_request_digest
+                and self._trained_turn_count > 0
+            )
             self._total_committed_turns += 1
-            self._trained_turn_count += 1
+            if not is_rollback:
+                self._trained_turn_count += 1
             self._last_request_digest = request_digest
 
     def end_request(self) -> None:
@@ -273,12 +273,18 @@ class OfficialOSWorldAgentFactory:
             if cfg.get("session_server", None) is not None
             else 600.0
         )
+        model_path_str = str(cfg.rollout.model.model_path).strip()
+        model_name = (
+            os.path.basename(os.path.normpath(model_path_str)) if model_path_str else ""
+        )
+        if not model_name or model_name in {".", ".."}:
+            model_name = "policy"
         return cls(
             agent_class_spec=str(
                 loop_cfg.get("agent_class", "mm_agents.qwen:QwenAgent")
             ),
             official_agent_repo=loop_cfg.get("official_agent_repo", None),
-            model_name=os.path.basename(str(cfg.rollout.model.model_path)),
+            model_name=model_name,
             temperature=temperature,
             top_p=top_p,
             max_tokens=int(sampling_cfg.get("max_new_tokens", 2048)),
@@ -575,13 +581,21 @@ class OfficialOSWorldAgentFactory:
             if payload.get("stop") is not None:
                 create_kwargs["stop"] = payload["stop"]
             extra_body = payload.get("extra_body")
-            if extra_body:
+            if isinstance(extra_body, Mapping):
+                filtered_extra_body = {
+                    key: value
+                    for key, value in extra_body.items()
+                    if key not in OfficialOSWorldAgentFactory.FORBIDDEN_SAMPLING_KWARGS
+                }
+                if filtered_extra_body:
+                    create_kwargs["extra_body"] = filtered_extra_body
+            elif extra_body:
                 create_kwargs["extra_body"] = extra_body
 
             request_digest = handle.fingerprint_request(
                 payload["messages"], payload.get("tools")
             )
-            handle.begin_request(request_digest)
+            handle.begin_request()
             try:
                 try:
                     response = client.chat.completions.create(**create_kwargs)

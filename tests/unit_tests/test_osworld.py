@@ -20,8 +20,10 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import struct
 import sys
+import threading
 import types
 import urllib.request
 import zlib
@@ -618,6 +620,27 @@ def test_osworld_desktop_adapter_rewards_wait_cache_and_evaluators(
     assert eval_calls == 1
     adapter._evaluate_once = orig_eval_once  # type: ignore[method-assign]
 
+    # Non-infeasible evaluators omitting 'result' fail fast during setup_task
+    # instead of deferring a KeyError/TypeError until evaluate().
+    with pytest.raises(ValueError, match="result"):
+        adapter.setup_task(
+            {
+                "id": "no-result-single",
+                "instruction": "Missing result",
+                "config": [],
+                "evaluator": {"func": "exact_match"},
+            }
+        )
+    with pytest.raises(ValueError, match="result"):
+        adapter.setup_task(
+            {
+                "id": "no-result-list",
+                "instruction": "Missing result list",
+                "config": [],
+                "evaluator": {"func": ["exact_match", "exact_match"], "result": []},
+            }
+        )
+
     # Case-insensitive special actions (" wait ", " fail ", " done ") normalize
     # cleanly and match infeasible grading.
     adapter.setup_task(
@@ -741,6 +764,24 @@ def test_osworld_agent_env_server_client_mcp_and_non_recyclable_retry(
                 )
                 assert mcp_done["result"]["structuredContent"]["done"] is True
 
+                # Tool-mode step() propagates terminated=True and structured info.
+                tool_obs, tool_r, tool_term, tool_trunc, tool_info = await client.step(
+                    {
+                        "tool": "execute_actions",
+                        "arguments": {"actions": ["DONE"], "pause": 0.0},
+                    },
+                    timeout_s=15.0,
+                )
+                assert tool_r == 0.0
+                assert tool_term is True and tool_trunc is False
+                assert tool_info == {
+                    "tool": "execute_actions",
+                    "done": True,
+                    "executed": 1,
+                }
+                assert tool_obs.terminated is True
+                assert tool_obs.info == {"done": True, "executed": 1}
+
                 eval_res = await client.evaluate(timeout_s=15.0)
                 assert eval_res.reward == 1.0
                 assert eval_res.success is True
@@ -748,6 +789,136 @@ def test_osworld_agent_env_server_client_mcp_and_non_recyclable_retry(
 
             # Closing client retires the non-recyclable second VM container too.
             assert tracker["started"][1] in tracker["closed"]
+
+    asyncio.run(_run())
+
+
+def test_osworld_env_async_step_and_cancel_drains_setup_before_workdir_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Verify AgentEnv async step/async tool contract and EnvServer setup drain on cancel."""
+    from rlinf.envs.agent_env import ToolResult, tool
+    from rlinf.envs.serving import EnvClient, EnvServer
+
+    async def _run() -> None:
+        shot = _make_png_bytes(32, 32, (20, 40, 60), min_size=1400)
+        loader, _ = _make_fake_osworld_loader([shot, shot, shot])
+        events: list[str] = []
+        setup_entered = threading.Event()
+        release_setup = threading.Event()
+
+        class _DeletingWorkdirSandbox(_FakeServiceVMSandbox):
+            def clone(self) -> _DeletingWorkdirSandbox:
+                return _DeletingWorkdirSandbox(
+                    ports=dict(self.ports),
+                    tracker=self._tracker,
+                    root_dir=self._root_dir,
+                )
+
+            async def close(self) -> None:
+                events.append("sandbox_closing")
+                wd = self.workdir
+                await super().close()
+                if wd is not None and wd.exists():
+                    shutil.rmtree(wd, ignore_errors=True)
+
+        class _AsyncToolOSWorldEnv(OSWorldAgentEnv):
+            def __init__(self, cfg: Any = None) -> None:
+                super().__init__(cfg=cfg, controller_loader=loader)
+
+            @tool(name="async_ping", description="Async tool test.")
+            async def async_ping(self, tag: str) -> ToolResult:
+                await asyncio.sleep(0)
+                return ToolResult.text(
+                    f"pong:{tag}",
+                    terminated=True,
+                    info={"tag": tag},
+                )
+
+        # 1. Direct Python AgentEnv contract: await env.step(...) supports both
+        # sync OSWorld actions/tools and async @tool methods on subclasses.
+        direct_sb = _DeletingWorkdirSandbox(root_dir=tmp_path / "direct")
+        await direct_sb.start()
+        direct_env = _AsyncToolOSWorldEnv(
+            cfg={"setup_sleep_s": 0.0, "eval_sleep_s": 0.0, "step_pause_s": 0.0},
+            sandboxes={"vm": direct_sb},
+        )
+        obs, _ = await direct_env.reset(options=_sample_task_spec())
+        assert obs["screenshot"] == shot
+        async_obs, _, async_term, _, async_info = await direct_env.step(
+            {"tool": "async_ping", "arguments": {"tag": "ok"}}
+        )
+        assert isinstance(async_obs, ToolResult)
+        assert async_obs.content[0]["text"] == "pong:ok"
+        assert async_term is True
+        assert async_info == {"tool": "async_ping", "tag": "ok"}
+
+        done_obs, _, done_term, _, done_info = await direct_env.step(
+            {
+                "tool": "execute_actions",
+                "arguments": {"actions": ["DONE"], "pause": 0.0},
+            }
+        )
+        assert done_term is True
+        assert done_info == {"tool": "execute_actions", "done": True, "executed": 1}
+        assert done_obs.terminated is True
+        direct_env.close()
+        await direct_sb.close()
+        events.clear()
+
+        # 2. EnvServer cancellation drain: cancel_group() while setup() is blocked
+        # must wait for setup()'s tracked worker thread to exit BEFORE closing
+        # the env and deleting ContainerSandbox.workdir.
+        created_envs: list[OSWorldAgentEnv] = []
+
+        class _SlowSetupOSWorldEnv(_AsyncToolOSWorldEnv):
+            def __init__(self, cfg: Any = None) -> None:
+                super().__init__(cfg=cfg)
+                created_envs.append(self)
+
+            def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
+                events.append("setup_entered")
+                setup_entered.set()
+                # Wait until the test verifies sandbox_closing has NOT run yet.
+                release_setup.wait(timeout=5.0)
+                wd = self.sandboxes["vm"].workdir
+                events.append(
+                    f"setup_exiting_workdir_exists={bool(wd and wd.exists())}"
+                )
+                return super().setup(sample)
+
+        vm_sb = _DeletingWorkdirSandbox(root_dir=tmp_path / "srv")
+        async with EnvServer(
+            _SlowSetupOSWorldEnv,
+            num_envs=1,
+            sandbox=vm_sb,
+            env_cfg={"setup_sleep_s": 0.0, "eval_sleep_s": 0.0, "step_pause_s": 0.0},
+        ) as srv:
+            async with EnvClient(srv.url) as client:
+                reset_task = asyncio.create_task(
+                    client.reset(
+                        options=_sample_task_spec(),
+                        group_id="grp-cancel",
+                        timeout_s=30.0,
+                    )
+                )
+                assert await asyncio.to_thread(setup_entered.wait, 5.0)
+                cancel_task = asyncio.create_task(client.cancel_group("grp-cancel"))
+                # Give teardown time to reach wait_idle() while setup is blocked.
+                await asyncio.sleep(0.15)
+                assert "sandbox_closing" not in events
+                release_setup.set()
+                await cancel_task
+                with pytest.raises(Exception):
+                    await reset_task
+            # Allow deferred teardown to finish and confirm order.
+            await asyncio.sleep(0.05)
+
+        assert "setup_exiting_workdir_exists=True" in events
+        assert events.index("setup_exiting_workdir_exists=True") < events.index(
+            "sandbox_closing"
+        )
+        assert created_envs and created_envs[0]._adapter is None
 
     asyncio.run(_run())
 
@@ -1513,7 +1684,6 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
     """Exercise real OpenAI + httpx.Client binding against a local HTTP stub server."""
     pytest.importorskip("openai")
     pytest.importorskip("httpx")
-    import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     received_bodies: list[dict[str, Any]] = []
@@ -1541,7 +1711,13 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
                 ],
             },
         ),
-        # 2. Same-request retry succeeds (Session Server rolls back turn 0).
+        # 2. Pre-rollback HTTP 400 on a same-request retry (even with tools=[]
+        # vs None) must NOT decrement client trained_turn_count.
+        (
+            400,
+            {"error": {"message": "temporary bad request", "code": "invalid_request"}},
+        ),
+        # 3. Same-request retry succeeds (Session Server rolls back turn 0).
         (
             200,
             {
@@ -1558,16 +1734,16 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
                 ],
             },
         ),
-        # 3. HTTP 400 context_length_exceeded -> _ContextLengthExceededError.
+        # 4. HTTP 400 context_length_exceeded -> _ContextLengthExceededError.
         (
             400,
             {"error": {"message": "too long", "code": "context_length_exceeded"}},
         ),
-        # 4. HTTP 410 -> SessionDiscardedError.
+        # 5. HTTP 410 -> SessionDiscardedError.
         (410, {"error": {"message": "group discarded"}}),
-        # 5. HTTP 503 -> _TransientGenerationError.
+        # 6. HTTP 503 -> _TransientGenerationError.
         (503, {"error": {"message": "engine unavailable"}}),
-        # 6. Slow response to test thread-safe deferred close while in flight.
+        # 7. Slow response to test thread-safe deferred close while in flight.
         (
             200,
             {
@@ -1584,9 +1760,9 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
                 ],
             },
         ),
-        # 7. Drop socket mid-response -> APIConnectionError -> _TransientGenerationError.
+        # 8. Drop socket mid-response -> APIConnectionError -> _TransientGenerationError.
         (0, "drop"),
-        # 8. Sleep longer than client timeout -> APITimeoutError -> _TransientGenerationError.
+        # 9. Sleep longer than client timeout -> APITimeoutError -> _TransientGenerationError.
         (0, "timeout"),
     ]
     response_idx = 0
@@ -1606,7 +1782,7 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
                 call_num = response_idx
                 response_idx += 1
 
-            if call_num == 5:
+            if call_num == 6:
                 slow_started.set()
                 slow_release.wait(timeout=5.0)
             if payload == "drop":
@@ -1648,18 +1824,44 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
                 "messages": [{"role": "user", "content": "turn 1"}],
                 "temperature": 0.3,
                 "top_p": 0.5,
+                "extra_body": {
+                    "top_k": 50,
+                    "top_p": 0.5,
+                    "temperature": 0.2,
+                    "custom_hint": "keep",
+                },
             }
             out1 = agent.call_llm(msg_payload, "Qwen3.5-4B")
             assert out1 == "<think>\nInspect screen\n</think>\n\nAction: wait"
-            # Sampling params must be omitted so Session Server applies RL defaults.
+            # Sampling params must be stripped from both top-level and extra_body,
+            # while non-sampling extra_body keys pass through.
             assert "temperature" not in received_bodies[0]
             assert "top_p" not in received_bodies[0]
             assert "top_k" not in received_bodies[0]
+            assert received_bodies[0].get("custom_hint") == "keep"
             assert handle.trained_turn_count == 1
             assert handle.last_committed_turn_index == 0
 
-            # Repeating identical messages mirrors Session Server's rollback accounting.
-            out2 = agent.call_llm(msg_payload, "Qwen3.5-4B")
+            # Pre-rollback HTTP 400 on an identical retry (with tools=[] matching
+            # tools=None) must leave trained_turn_count unchanged.
+            from openai import BadRequestError
+
+            retry_payload = {
+                "messages": [{"role": "user", "content": "turn 1"}],
+                "tools": [],
+                "extra_body": {"top_k": 40},
+            }
+            assert handle.fingerprint_request(
+                msg_payload["messages"], None
+            ) == handle.fingerprint_request(retry_payload["messages"], [])
+            with pytest.raises(BadRequestError):
+                agent.call_llm(retry_payload, "Qwen3.5-4B")
+            assert "top_k" not in received_bodies[1]
+            assert handle.trained_turn_count == 1
+            assert handle.last_committed_turn_index == 0
+
+            # Repeating identical messages with HTTP 200 mirrors rollback accounting.
+            out2 = agent.call_llm(retry_payload, "Qwen3.5-4B")
             assert out2 == "Action: click"
             assert handle.trained_turn_count == 1
             assert handle.last_committed_turn_index == 1
@@ -1714,6 +1916,31 @@ def test_bind_rlinf_openai_client_protocol_errors_rollback_and_deferred_close() 
         finally:
             slow_release.set()
             handle2()
+        # Trailing slashes on rollout.model.model_path must not produce empty model_name.
+        trailing_cfg = OmegaConf.create(
+            {
+                "rollout": {
+                    "model": {"model_path": "./Qwen3.5-4B/"},
+                    "sampling_params": {
+                        "do_sample": True,
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "max_new_tokens": 1024,
+                    },
+                },
+                "algorithm": {"sampling_params": {}},
+                "agentloop": {
+                    "agent_class": f"{__name__}:_CallLlmStubAgent",
+                    "enable_thinking": False,
+                },
+                "session_server": {"generate_timeout_s": 60.0},
+            }
+        )
+        assert OfficialOSWorldAgentFactory.from_cfg(trailing_cfg).model_name == (
+            "Qwen3.5-4B"
+        )
+        trailing_cfg.rollout.model.model_path = "/"
+        assert OfficialOSWorldAgentFactory.from_cfg(trailing_cfg).model_name == "policy"
     finally:
         slow_release.set()
         server.shutdown()

@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -427,20 +427,29 @@ print(json.dumps({
             self.metric = getattr(self._metrics_mod, func_cfg)
         self.metric_conj = self.evaluator.get("conj", "and")
 
-        if "result" in self.evaluator and len(self.evaluator["result"]) > 0:
-            res_cfg = self.evaluator["result"]
-            if isinstance(res_cfg, list):
-                self.result_getter = [
-                    getattr(self._getters_mod, f"get_{res['type']}") for res in res_cfg
-                ]
-            else:
-                self.result_getter = getattr(
-                    self._getters_mod, f"get_{res_cfg['type']}"
+        raw_result = self.evaluator.get("result")
+        if isinstance(func_cfg, list):
+            if not isinstance(raw_result, list) or len(raw_result) != len(self.metric):
+                raise ValueError(
+                    "OSWorld evaluator requires a 'result' list matching 'func' length "
+                    f"({len(self.metric)}), got {raw_result!r}."
                 )
+            getters_list: list[Any] = []
+            for idx, res in enumerate(raw_result):
+                if not isinstance(res, Mapping) or not res.get("type"):
+                    raise ValueError(
+                        f"OSWorld evaluator result[{idx}] requires a mapping with "
+                        f"'type', got {res!r}."
+                    )
+                getters_list.append(getattr(self._getters_mod, f"get_{res['type']}"))
+            self.result_getter = getters_list
         else:
-            self.result_getter = (
-                [None] * len(self.metric) if isinstance(self.metric, list) else None
-            )
+            if not isinstance(raw_result, Mapping) or not raw_result.get("type"):
+                raise ValueError(
+                    "OSWorld evaluator requires a non-empty 'result' mapping with "
+                    f"'type' for metric {func_cfg!r}, got {raw_result!r}."
+                )
+            self.result_getter = getattr(self._getters_mod, f"get_{raw_result['type']}")
 
         if "expected" in self.evaluator and len(self.evaluator["expected"]) > 0:
             exp_cfg = self.evaluator["expected"]

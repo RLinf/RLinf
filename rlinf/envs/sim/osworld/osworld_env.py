@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from rlinf.envs.agent_env import AgentEnv, ToolResult, ToolSpec, tool
+from rlinf.envs.agent_env import AgentEnv, ToolResult, tool
 from rlinf.envs.env import EvalResult
 from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
 
@@ -124,9 +124,8 @@ class OSWorldAgentEnv(AgentEnv):
     """OSWorld desktop environment backed by one injected VM sandbox.
 
     Runs OSWorld's synchronous ``PythonController`` and evaluator suite through
-    :class:`EnvServer`'s managed per-instance worker thread, while offloading
-    ``setup`` off the asyncio event loop and delegating Docker-in-KVM
-    container lifecycle management to :class:`ContainerSandbox`.
+    :class:`EnvServer`'s tracked per-instance worker thread while delegating
+    Docker-in-KVM container lifecycle management to :class:`ContainerSandbox`.
     """
 
     required_sandboxes: ClassVar[tuple[str, ...]] = ("vm",)
@@ -170,16 +169,18 @@ class OSWorldAgentEnv(AgentEnv):
             return self._temp_cache_dir
 
     def _ensure_adapter_sync(self) -> OSWorldDesktopAdapter:
-        vm_endpoints = self.endpoints.get("vm", {})
-        api_endpoint = vm_endpoints.get("api")
-        if not api_endpoint:
-            raise ValueError(
-                "OSWorldAgentEnv requires a published 'api' port (container port 5000) "
-                f"on sandbox role 'vm'; found endpoints={vm_endpoints!r}."
-            )
-
-        if self._adapter is not None and self._bound_api_endpoint == api_endpoint:
-            return self._adapter
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("OSWorldAgentEnv is already closed.")
+            vm_endpoints = self.endpoints.get("vm", {})
+            api_endpoint = vm_endpoints.get("api")
+            if not api_endpoint:
+                raise ValueError(
+                    "OSWorldAgentEnv requires a published 'api' port (container port 5000) "
+                    f"on sandbox role 'vm'; found endpoints={vm_endpoints!r}."
+                )
+            if self._adapter is not None and self._bound_api_endpoint == api_endpoint:
+                return self._adapter
 
         vm_ip, server_port = self._parse_host_port(api_endpoint, port_name="api")
         chromium_port = (
@@ -222,8 +223,11 @@ class OSWorldAgentEnv(AgentEnv):
             min_bytes=self._config.min_screenshot_bytes,
         )
         adapter.disable_key_autorepeat()
-        self._adapter = adapter
-        self._bound_api_endpoint = api_endpoint
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("OSWorldAgentEnv is already closed.")
+            self._adapter = adapter
+            self._bound_api_endpoint = api_endpoint
         return adapter
 
     def _require_adapter_sync(self) -> OSWorldDesktopAdapter:
@@ -256,14 +260,33 @@ class OSWorldAgentEnv(AgentEnv):
         task_id = str(sample.get("task_id", task_config.get("id", "unknown")))
         return task_config, domain, task_id
 
-    def _setup_sync(self, task_config: dict[str, Any]) -> bytes:
+    async def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Reset the VM sandbox, run :meth:`setup`, and signal cooperative stop on cancel."""
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("OSWorldAgentEnv is already closed.")
+            self._stop_event.clear()
+        try:
+            return await super().reset(seed=seed, options=options)
+        except asyncio.CancelledError:
+            self.request_stop()
+            raise
+
+    def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
+        """Configure the OSWorld desktop for ``sample`` and return initial screenshot bytes."""
+        task_config, domain, task_id = self._extract_task_spec(sample)
         with self._state_lock:
             if self._closed:
                 raise RuntimeError("OSWorldAgentEnv is already closed.")
             self._active_setup_count += 1
         try:
             adapter = self._ensure_adapter_sync()
-            return adapter.setup_task(task_config)
+            screenshot = adapter.setup_task(task_config)
         finally:
             temp_dir_to_clean: str | None = None
             with self._state_lock:
@@ -273,16 +296,6 @@ class OSWorldAgentEnv(AgentEnv):
                     self._temp_cache_dir = None
             if temp_dir_to_clean is not None and os.path.exists(temp_dir_to_clean):
                 shutil.rmtree(temp_dir_to_clean, ignore_errors=True)
-
-    async def setup(self, sample: dict[str, Any]) -> dict[str, Any]:
-        """Configure the OSWorld desktop for ``sample`` and return initial screenshot bytes."""
-        task_config, domain, task_id = self._extract_task_spec(sample)
-        self._stop_event.clear()
-        try:
-            screenshot = await asyncio.to_thread(self._setup_sync, task_config)
-        except asyncio.CancelledError:
-            self.request_stop()
-            raise
         return {
             "screenshot": screenshot,
             "instruction": str(task_config.get("instruction", "")),
@@ -332,25 +345,23 @@ class OSWorldAgentEnv(AgentEnv):
             raise ValueError(f"Expected non-negative pause, got {pause_s!r}.")
         return actions, pause_s
 
-    def step(
+    def _step_actions_sync(
+        self, actions: list[str], pause_s: float
+    ) -> tuple[bytes | None, bool, int]:
+        adapter = self._require_adapter_sync()
+        return adapter.step_actions(actions, pause_s)
+
+    async def step(
         self, action: Any
     ) -> tuple[dict[str, Any] | Any, float, bool, bool, dict[str, Any]]:
         """Execute OSWorld desktop actions or dispatch a registered ``@tool``."""
         if isinstance(action, Mapping) and "tool" in action:
-            tool_name = str(action["tool"])
-            kwargs = ToolSpec.normalize_arguments(
-                action.get("arguments"), tool_name=tool_name
-            )
-            res = self.call_tool(tool_name, kwargs)
-            if isinstance(res, ToolResult):
-                reward = 0.0 if res.reward is None else float(res.reward)
-                step_info = {"tool": tool_name, **(res.info or {})}
-                return res, reward, res.terminated, res.truncated, step_info
-            return res, 0.0, False, False, {"tool": tool_name}
+            return await super().step(action)
 
         actions, pause_s = self._normalize_actions(action, self._config.step_pause_s)
-        adapter = self._require_adapter_sync()
-        screenshot, done, executed = adapter.step_actions(actions, pause_s)
+        screenshot, done, executed = await self._call_maybe_async(
+            self._step_actions_sync, actions, pause_s
+        )
         return (
             {"screenshot": screenshot},
             0.0,
@@ -396,12 +407,16 @@ class OSWorldAgentEnv(AgentEnv):
             return ToolResult.text(
                 "Episode terminated.",
                 structured_content=structured,
+                terminated=done,
+                info=structured,
             )
         return ToolResult.image(
             screenshot,
             mime_type="image/png",
             text=f"Executed {executed} action(s).",
             structured_content=structured,
+            terminated=done,
+            info=structured,
         )
 
     @tool(
@@ -425,13 +440,13 @@ class OSWorldAgentEnv(AgentEnv):
         temp_dir_to_clean: str | None = None
         with self._state_lock:
             self._closed = True
+            self._adapter = None
+            self._bound_api_endpoint = None
             if self._active_setup_count == 0:
                 temp_dir_to_clean = self._temp_cache_dir
                 self._temp_cache_dir = None
         if temp_dir_to_clean is not None and os.path.exists(temp_dir_to_clean):
             shutil.rmtree(temp_dir_to_clean, ignore_errors=True)
-        self._adapter = None
-        self._bound_api_endpoint = None
 
 
 __all__ = ["OSWorldAgentEnv", "OSWorldEnvConfig"]

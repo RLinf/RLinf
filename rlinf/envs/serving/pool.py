@@ -30,6 +30,7 @@ from typing import Any, TypeVar
 
 from rlinf.scheduler.connection.http import RPCError
 
+from ..agent_env import _SYNC_CALL_RUNNER
 from ..process import OffloadMode
 from ..sandbox import Sandbox, SandboxCapabilities, SandboxMode
 from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
@@ -231,13 +232,21 @@ class _HostedEnv:
         """Invoke a sync, async, or awaitable-returning env callable with interrupt mapping."""
         try:
             if inspect.iscoroutinefunction(fn):
-                return await fn(*args, **kwargs)
+                token = _SYNC_CALL_RUNNER.set(self.run_sync)
+                try:
+                    return await fn(*args, **kwargs)
+                finally:
+                    _SYNC_CALL_RUNNER.reset(token)
             if out_of_band:
                 result = await asyncio.to_thread(fn, *args, **kwargs)
             else:
                 result = await self.submit_sync(fn, *args, **kwargs)
             if inspect.isawaitable(result):
-                return await result
+                token = _SYNC_CALL_RUNNER.set(self.run_sync)
+                try:
+                    return await result
+                finally:
+                    _SYNC_CALL_RUNNER.reset(token)
             return result
         except KeyboardInterrupt as exc:
             raise RPCError(
