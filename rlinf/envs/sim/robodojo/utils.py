@@ -62,29 +62,37 @@ def curobo_config_resolves(config: Path) -> bool:
 def create_curobo_configs(assets_path: str) -> None:
     """Ensure every robot's ``curobo.yml`` resolves against ``assets_path``.
 
-    Preserves fail-fast ``FileNotFoundError`` validation when ``Assets/Robots``
-    is missing or a robot directory lacks both a usable ``curobo.yml`` and a
-    ``curobo_tmp.yml`` template. Uses atomic temp-file + ``os.replace``
-    (compatible with NFS/Lustre/FUSE and concurrent threads/processes) and
-    tolerates read-only asset mounts when an existing ``curobo.yml`` is present.
+    Fails fast with ``FileNotFoundError`` when ``Assets/Robots`` is missing or
+    contains no robot directories with a ``curobo.yml`` / ``curobo_tmp.yml``.
+    Skips unrelated non-cuRobo subdirectories, tolerates an existing
+    ``curobo.yml`` without a template (relying on runtime in-memory path
+    resolution), uses atomic temp-file + ``os.replace`` (safe across
+    NFS/Lustre/FUSE and concurrent threads/processes), and tolerates read-only
+    asset mounts when an existing ``curobo.yml`` is present.
     """
     robots_dir = Path(assets_path) / "Assets" / "Robots"
     if not robots_dir.is_dir():
         raise FileNotFoundError(
             f"{robots_dir} does not exist; check RoboDojo assets_path={assets_path!r}."
         )
+    found_robot_config = False
     for robot in sorted(robots_dir.iterdir()):
         if not robot.is_dir():
             continue
         config = robot / "curobo.yml"
+        template = robot / "curobo_tmp.yml"
+        if not config.is_file() and not template.is_file():
+            continue
+        found_robot_config = True
         if config.is_file() and curobo_config_resolves(config):
             continue
-        template = robot / "curobo_tmp.yml"
         if not template.is_file():
-            raise FileNotFoundError(
-                f"{robot} has no usable curobo.yml and no curobo_tmp.yml "
-                "template; the RoboDojo runtime cannot build its motion planner."
+            logger.warning(
+                "RoboDojo robot %s has curobo.yml with unresolved paths and no "
+                "curobo_tmp.yml template; relying on runtime path resolution.",
+                robot,
             )
+            continue
         content = template.read_text().replace("${ASSETS_PATH}", assets_path)
         temporary = config.with_name(
             f".{config.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
@@ -109,3 +117,8 @@ def create_curobo_configs(assets_path: str) -> None:
                 )
                 continue
             raise
+    if not found_robot_config:
+        raise FileNotFoundError(
+            f"{robots_dir} contains no robot directories with curobo.yml or "
+            "curobo_tmp.yml; check RoboDojo assets_path."
+        )

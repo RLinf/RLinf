@@ -1511,21 +1511,34 @@ class RoboDojoGroupCohortPool:
     async def astop(self) -> None:
         """Asynchronously close and terminate all cohort worker processes off-loop."""
         cohorts, start_task, bg_tasks, spawn_executor = self._detach_for_stop()
-        if start_task is not None and not start_task.done():
-            with contextlib.suppress(BaseException):
-                await start_task
-        if bg_tasks:
-            with contextlib.suppress(BaseException):
-                await asyncio.gather(*bg_tasks, return_exceptions=True)
-        if spawn_executor is not None:
-            await asyncio.to_thread(spawn_executor.shutdown, wait=True)
-        # Re-drain any cohorts added right before cancellation / spawn threads finished.
-        if self._all_cohorts or self._dying_cohorts:
-            extra, self._all_cohorts = self._all_cohorts, []
-            dying, self._dying_cohorts = self._dying_cohorts, []
-            for handle in [*extra, *dying]:
-                if handle not in cohorts:
-                    cohorts.append(handle)
-        if cohorts:
-            await asyncio.to_thread(self._kill_handles, cohorts)
-        await asyncio.to_thread(self._join_cleanup_threads, 10.0)
+        killed = False
+        try:
+            if start_task is not None and not start_task.done():
+                with contextlib.suppress(BaseException):
+                    await start_task
+            if bg_tasks:
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(*bg_tasks, return_exceptions=True)
+            if spawn_executor is not None:
+                await asyncio.to_thread(spawn_executor.shutdown, wait=True)
+            # Re-drain any cohorts added right before cancellation / spawn threads finished.
+            if self._all_cohorts or self._dying_cohorts:
+                extra, self._all_cohorts = self._all_cohorts, []
+                dying, self._dying_cohorts = self._dying_cohorts, []
+                for handle in [*extra, *dying]:
+                    if handle not in cohorts:
+                        cohorts.append(handle)
+            if cohorts:
+                await asyncio.to_thread(self._kill_handles, cohorts)
+            killed = True
+            await asyncio.to_thread(self._join_cleanup_threads, 10.0)
+        finally:
+            if not killed:
+                if self._all_cohorts or self._dying_cohorts:
+                    extra, self._all_cohorts = self._all_cohorts, []
+                    dying, self._dying_cohorts = self._dying_cohorts, []
+                    for handle in [*extra, *dying]:
+                        if handle not in cohorts:
+                            cohorts.append(handle)
+                if cohorts:
+                    self._spawn_cleanup_thread([h.actor for h in cohorts])

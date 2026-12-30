@@ -86,7 +86,9 @@ def _build_cohort_pool(cfg_dict: dict[str, Any]) -> RoboDojoGroupCohortPool:
         or os.environ.get("ROBODOJO_SOURCE_ROOT"),
         save_dir=cfg_dict.get("save_dir"),
         task_config=to_plain_dict(cfg_dict.get("task_config")),
-        cohort_python=cfg_dict.get("cohort_python"),
+        cohort_python=(
+            cfg_dict.get("cohort_python") or cfg_dict.get("python_interpreter_path")
+        ),
         png_compress_level=int(cfg_dict.get("png_compress_level", 1)),
         enable_depth_tools=bool(cfg_dict.get("enable_depth_tools", True)),
         enable_zoom_crop=bool(cfg_dict.get("enable_zoom_crop", True)),
@@ -219,6 +221,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         cfg: Any = None,
         *,
         pool: RoboDojoGroupCohortPool | None = None,
+        total_num_processes: int = 1,
     ) -> None:
         super().__init__(cfg)
         self._cfg = dict(self._raw_cfg)
@@ -230,6 +233,15 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._pool = self._pool_holder.acquire(self._cfg)
             self._owns_holder_ref = True
         else:
+            if int(total_num_processes) > 1:
+                raise ValueError(
+                    "RoboDojoRobotUseEnv requires a shared cohort pool when hosted "
+                    f"with num_envs={int(total_num_processes)}. Use "
+                    'EnvServer.from_name("robot_use_robodojo", ...) '
+                    "(recommended, supports cluster/python sharding), "
+                    "EnvServer(make_scoped_robodojo_env_cls(), ...), or pass a "
+                    "shared pool=RoboDojoGroupCohortPool(...) explicitly."
+                )
             self._pool = _build_cohort_pool(self._cfg)
             self._owns_private_pool = True
         self._active_session_id: str | None = None

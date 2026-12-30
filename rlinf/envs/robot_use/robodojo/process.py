@@ -603,7 +603,9 @@ def _worker_main(socket_path: str, parent_pid: int | None = None) -> None:
     ProcessGroupMixin.register_hang_dump_signal_handler()
     parent_watch: threading.Event | None = None
     if parent_pid is not None:
-        parent_watch = ProcessGroupMixin.watch_parent_death(parent_pid, kill_group=True)
+        parent_watch = ProcessGroupMixin.watch_parent_death(
+            parent_pid, kill_group=True, expect_direct_parent=False
+        )
         if parent_watch is None:
             return
     authkey_hex = os.environ.pop(_AUTHKEY_ENV_VAR, "")

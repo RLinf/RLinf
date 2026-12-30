@@ -3327,20 +3327,30 @@ def test_f15_astop_waits_for_blocked_respawn_thread(monkeypatch):
     asyncio.run(_run())
 
 
-def test_f16_create_curobo_configs_fail_fast_and_concurrent_threads(tmp_path: Path):
-    """F16: create_curobo_configs fails fast on missing Assets/Robots or template and is thread-safe."""
+def test_f16_create_curobo_configs_fail_fast_and_concurrent_threads(
+    tmp_path: Path, caplog
+):
+    """F16: create_curobo_configs fails fast on missing/empty Assets/Robots, tolerates real asset trees, and is thread-safe."""
     from concurrent.futures import ThreadPoolExecutor
 
     with pytest.raises(FileNotFoundError, match="Assets/Robots"):
         create_curobo_configs(str(tmp_path / "does_not_exist"))
 
     robots_dir = tmp_path / "Assets" / "Robots"
-    bad_robot = robots_dir / "broken_robot"
-    bad_robot.mkdir(parents=True)
-    with pytest.raises(FileNotFoundError, match="curobo_tmp.yml"):
+    unrelated = robots_dir / "common_meshes"
+    unrelated.mkdir(parents=True)
+    # Assets/Robots with zero cuRobo robot dirs fails fast.
+    with pytest.raises(FileNotFoundError, match="no robot directories"):
         create_curobo_configs(str(tmp_path))
-    bad_robot.rmdir()
 
+    # Real asset tree: unrelated subdirs are skipped, pre-existing unresolved curobo.yml
+    # without template warns and continues, and template-backed robots are rendered atomically.
+    ro_robot = robots_dir / "ro_robot"
+    ro_robot.mkdir(parents=True)
+    (ro_robot / "curobo.yml").write_text(
+        "robot_cfg:\n  kinematics:\n    asset_root_path: /other_host/ro\n"
+        "    urdf_path: /other_host/ro/ro.urdf\n"
+    )
     x5_dir = robots_dir / "x5"
     x5_dir.mkdir(parents=True)
     (x5_dir / "x5.urdf").write_text("<robot/>")
@@ -3349,15 +3359,17 @@ def test_f16_create_curobo_configs_fail_fast_and_concurrent_threads(tmp_path: Pa
         "    urdf_path: ${ASSETS_PATH}/Assets/Robots/x5/x5.urdf\n"
     )
 
-    # Concurrent calls from 8 threads in the same PID must not collide on temp files.
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [ex.submit(create_curobo_configs, str(tmp_path)) for _ in range(8)]
-        for fut in futs:
-            fut.result()
+    with caplog.at_level("WARNING", logger="rlinf.envs.sim.robodojo.utils"):
+        # Concurrent calls from 8 threads in the same PID must not collide on temp files.
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(create_curobo_configs, str(tmp_path)) for _ in range(8)]
+            for fut in futs:
+                fut.result()
 
     rendered = (x5_dir / "curobo.yml").read_text()
     assert str(tmp_path) in rendered and "${ASSETS_PATH}" not in rendered
     assert list(x5_dir.glob(".curobo.yml.*")) == []
+    assert any("ro_robot" in r.message for r in caplog.records)
 
 
 def test_f17_scoped_servers_isolated_and_closed_env_rejects_calls(monkeypatch):
@@ -3506,3 +3518,201 @@ def test_f19_framed_unix_ipc_auth_and_timeout(tmp_path: Path):
         srv.close()
         if sock_path.exists():
             sock_path.unlink()
+
+
+def test_pr2117_audit_regressions(tmp_path: Path, monkeypatch):
+    """Regression coverage for direct-class multi-env guard, wrapper-script watchdog, concurrent close, and astop cancel."""
+    # 1. Direct RoboDojoRobotUseEnv(total_num_processes > 1) fails fast instead of spawning N private pools;
+    #    python_interpreter_path acts as a fallback alias for cohort_python.
+    with pytest.raises(ValueError, match="robot_use_robodojo"):
+        RoboDojoRobotUseEnv(
+            {"tasks": ["stack_bowls"], "gpu_ids": [0], "cohorts_per_gpu": 1},
+            total_num_processes=4,
+        )
+
+    env_alias = RoboDojoRobotUseEnv(
+        {
+            "tasks": ["stack_bowls"],
+            "python_interpreter_path": "/opt/rd/bin/python",
+        }
+    )
+    assert env_alias.pool.cohort_python == "/opt/rd/bin/python"
+    asyncio.run(env_alias.close())
+
+    env_explicit = RoboDojoRobotUseEnv(
+        {
+            "tasks": ["stack_bowls"],
+            "cohort_python": "/opt/explicit/bin/python",
+            "python_interpreter_path": "/opt/legacy/bin/python",
+        }
+    )
+    assert env_explicit.pool.cohort_python == "/opt/explicit/bin/python"
+    asyncio.run(env_explicit.close())
+
+    # 2. Wrapper-script launch (e.g. Isaac Sim python.sh where direct ppid != parent_pid)
+    #    must connect cleanly and still exit when parent_pid is SIGKILLed.
+    from rlinf.envs.robot_use.robodojo.ipc import _AUTHKEY_ENV_VAR, _ChildHandles
+    from rlinf.envs.sandbox.base import ProcessGroupMixin
+
+    wrapper_sh = tmp_path / "python_wrapper.sh"
+    wrapper_sh.write_text(
+        f'#!/bin/sh\n"{sys.executable}" "$@" || exit $?\n', encoding="utf-8"
+    )
+    wrapper_sh.chmod(0o755)
+    child_pid_file = tmp_path / "wrap_child.pid"
+    connected_file = tmp_path / "wrap_connected"
+    sock_path = tmp_path / "wrap_watch.sock"
+    parent_script = (
+        "import os, pathlib, secrets, socket, subprocess, sys, time; "
+        "from rlinf.envs.robot_use.robodojo.ipc import _FramedUnixConnection, _authenticate_server; "
+        f"sock = {str(sock_path)!r}; "
+        "auth = secrets.token_hex(16); "
+        "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+        "srv.bind(sock); srv.listen(1); "
+        f"env = dict(os.environ); env[{_AUTHKEY_ENV_VAR!r}] = auth; "
+        f"child = subprocess.Popen([{str(wrapper_sh)!r}, '-m', 'rlinf.envs.robot_use.robodojo.process', "
+        "'--socket', sock, '--parent-pid', str(os.getpid())], env=env, start_new_session=True); "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid)); "
+        "csock, _ = srv.accept(); "
+        "conn = _FramedUnixConnection(csock); "
+        "_authenticate_server(conn, bytes.fromhex(auth)); "
+        f"pathlib.Path({str(connected_file)!r}).write_text('ok'); "
+        "time.sleep(30)"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", parent_script])
+    try:
+        dl = time.monotonic() + 10.0
+        while not connected_file.exists() and time.monotonic() < dl:
+            time.sleep(0.05)
+        assert connected_file.exists(), (
+            "Wrapper-launched cohort child failed to connect"
+        )
+        wrapper_pid = int(child_pid_file.read_text().strip())
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5.0)
+        reap_dl = time.monotonic() + 3.0
+        while time.monotonic() < reap_dl and not ProcessGroupMixin._pid_dead(
+            wrapper_pid
+        ):
+            time.sleep(0.05)
+        assert ProcessGroupMixin._pid_dead(wrapper_pid)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=2.0)
+
+    # 3. Concurrent SubprocessCohortClient.close() waits until termination completes.
+    close_entered = threading.Event()
+    allow_close_finish = threading.Event()
+    second_close_done = threading.Event()
+
+    class _SlowCloseConn:
+        def send(self, _payload: Any) -> None:
+            pass
+
+        def poll(self, _timeout: float) -> bool:
+            close_entered.set()
+            allow_close_finish.wait(timeout=5.0)
+            return False
+
+        def recv(self) -> Any:
+            return ("ok", True)
+
+        def close(self) -> None:
+            pass
+
+    client = SubprocessCohortClient.__new__(SubprocessCohortClient)
+    client._rpc_lock = threading.Lock()
+    client._sock_path = tmp_path / "unused_concurrent.sock"
+    client._handles = _ChildHandles(client._sock_path)
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    fake_proc.pid = 99999999
+    fake_proc.wait.return_value = 0
+    client._handles.set_proc(fake_proc)
+    client._handles.set_conn(_SlowCloseConn())
+
+    t1 = threading.Thread(target=client.close, args=(False,))
+    t1.start()
+    assert close_entered.wait(timeout=2.0)
+
+    def _second_close() -> None:
+        client.close(False)
+        second_close_done.set()
+
+    t2 = threading.Thread(target=_second_close)
+    t2.start()
+    assert not second_close_done.wait(timeout=0.1)
+    allow_close_finish.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert second_close_done.is_set()
+
+    # 4. Cancelling astop() while spawn_executor.shutdown(wait=True) blocks still kills live cohorts.
+    live_closed = threading.Event()
+    respawn_entered = threading.Event()
+    allow_respawn = threading.Event()
+    spawn_num = 0
+    state0 = _sample_robodojo_state()
+
+    class _AuditWorker:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.closed = False
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [_robodojo_step_result(state0)]
+
+        def step_macro(self, actions, **_kwargs):
+            del actions
+            if self.idx == 1:
+                raise CohortProcessError("boom")
+            return [_robodojo_step_result(state0)]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            self.closed = True
+            if self.idx == 2:
+                live_closed.set()
+
+    def _factory(_task, _gpu, _cs, _cfg):
+        nonlocal spawn_num
+        spawn_num += 1
+        idx = spawn_num
+        if idx == 3:
+            respawn_entered.set()
+            allow_respawn.wait(timeout=5.0)
+        return _AuditWorker(idx)
+
+    _patch_cohort_client(monkeypatch, _factory)
+
+    async def _run_cancel_astop():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=1,
+            max_actor_respawns=1,
+        )
+        await pool.start()
+        try:
+            # Crash cohort 1 to start a blocked respawn on _spawn_executor while cohort 2 stays live.
+            await pool.open_session("s0", {"task_name": "stack_bowls"})
+            with pytest.raises(CohortProcessError):
+                await pool.step_session(
+                    "s0", {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                )
+            await pool.close_session("s0")
+            assert await asyncio.to_thread(respawn_entered.wait, 2.0)
+
+            astop_task = asyncio.create_task(pool.astop())
+            await asyncio.sleep(0.05)
+            astop_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await astop_task
+            assert await asyncio.to_thread(live_closed.wait, 2.0)
+        finally:
+            allow_respawn.set()
+
+    asyncio.run(_run_cancel_astop())

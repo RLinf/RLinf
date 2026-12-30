@@ -128,8 +128,11 @@ class _FramedUnixConnection:
             sent += written
 
     def send_bytes(self, payload: bytes, *, timeout_s: float | None = None) -> None:
+        deadline = None if timeout_s is None else (time.monotonic() + float(timeout_s))
         header = struct.pack(_HEADER_FMT, len(payload))
-        self._send_all(header + payload, timeout_s=timeout_s)
+        self._send_all(header, timeout_s=timeout_s)
+        rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+        self._send_all(payload, timeout_s=rem)
 
     def recv_bytes(self, *, timeout_s: float | None = None) -> bytes:
         deadline = None if timeout_s is None else (time.monotonic() + float(timeout_s))
@@ -224,6 +227,7 @@ class _ChildHandles:
         self._closing = False
         self._owner_released = False
         self._proc_terminated = False
+        self._terminated_event = threading.Event()
         self._finalizer: multiprocessing.util.Finalize | None = None
 
     def attach_finalizer(self, owner: Any) -> None:
@@ -275,26 +279,38 @@ class _ChildHandles:
         with self._lock:
             if self._proc_terminated:
                 proc = None
+                already_claimed = True
             else:
                 self._proc_terminated = True
                 proc = self._proc
                 self._proc = None
-        if proc is not None:
-            pid = proc.pid
-            try:
-                if proc.poll() is None:
-                    try:
-                        os.killpg(pid, signal.SIGTERM)
-                    except OSError:
-                        proc.terminate()
-                    proc.wait(timeout=5.0)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    ProcessGroupMixin.terminate_pgid(pid)
-                    proc.wait(timeout=2.0)
-            # Unconditionally reap surviving grandchildren left in the child's
-            # session even if the direct child process already exited.
-            ProcessGroupMixin.terminate_pgid(pid)
+                already_claimed = False
+        if already_claimed:
+            self._terminated_event.wait()
+            return
+        try:
+            if proc is not None:
+                pid = proc.pid
+                try:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(pid, signal.SIGTERM)
+                        except OSError:
+                            proc.terminate()
+                        proc.wait(timeout=5.0)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        ProcessGroupMixin.terminate_pgid(pid)
+                        proc.wait(timeout=2.0)
+                # Unconditionally reap surviving grandchildren left in the child's
+                # session even if the direct child process already exited.
+                ProcessGroupMixin.terminate_pgid(pid)
+        finally:
+            self._terminated_event.set()
+
+    def wait_terminated(self) -> None:
+        """Block until the owning ``close()`` has finished terminating the child."""
+        self._terminated_event.wait()
 
     def release_owner(self) -> None:
         with self._lock:
@@ -434,6 +450,9 @@ class SubprocessCohortClient:
                         authkey,
                         timeout_s=max(1.0, min(5.0, deadline - time.monotonic())),
                     )
+                except (PermissionError, TimeoutError, EOFError, OSError):
+                    candidate.close()
+                    continue
                 except BaseException:
                     candidate.close()
                     raise
@@ -616,24 +635,32 @@ class SubprocessCohortClient:
         try:
             claimed, conn, proc = self._handles.begin_close()
             if not claimed:
+                # Wait for the thread that claimed close ownership to finish
+                # terminating the child process so callers like astop() never
+                # return while the child still holds GPU VRAM.
+                self._handles.wait_terminated()
                 return
-            if (
-                acquired_rpc
-                and conn is not None
-                and proc is not None
-                and proc.poll() is None
-            ):
-                with contextlib.suppress(Exception):
-                    if isinstance(conn, _FramedUnixConnection):
-                        conn.send(("close", (bool(clear_cache),), {}), timeout_s=5.0)
-                        if conn.poll(5.0):
-                            conn.recv(timeout_s=5.0)
-                    else:
-                        conn.send(("close", (bool(clear_cache),), {}))
-                        if conn.poll(5.0):
-                            conn.recv()
-            self._handles.terminate_process()
-            self._handles.release_owner()
+            try:
+                if (
+                    acquired_rpc
+                    and conn is not None
+                    and proc is not None
+                    and proc.poll() is None
+                ):
+                    with contextlib.suppress(Exception):
+                        if isinstance(conn, _FramedUnixConnection):
+                            conn.send(
+                                ("close", (bool(clear_cache),), {}), timeout_s=5.0
+                            )
+                            if conn.poll(5.0):
+                                conn.recv(timeout_s=5.0)
+                        else:
+                            conn.send(("close", (bool(clear_cache),), {}))
+                            if conn.poll(5.0):
+                                conn.recv()
+            finally:
+                self._handles.terminate_process()
+                self._handles.release_owner()
         finally:
             if acquired_rpc:
                 self._rpc_lock.release()
