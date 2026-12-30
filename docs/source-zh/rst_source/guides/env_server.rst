@@ -210,6 +210,130 @@
 
 传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` 与 ``device=["cuda:0", "cuda:1"]`` 可在子进程中按实例隔离多张 GPU，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接常驻服务或服务发现头节点。在 Python 中聚合分片与手动刷新拓扑的接口见 :doc:`../reference/api/env`，编写自定义环境或将单场景 CPU 模拟器并行化见 :doc:`../extending/new_env`。
 
+部署 Robot-Use 具身操作环境
+---------------------------
+
+RLinf 内置了两个基于工具调用的具身操作会话环境：``robot_use_libero`` 与 ``robot_use_robodojo``。二者共用统一的结构化工具接口，支持运动控制（目标位姿移动、相对位移、夹爪开合）以及经由 ``/rpc`` 提供的零步只读传感器查询（像素转三维坐标、局部放大裁剪）：
+
+- **LIBERO（``robot_use_libero``）**：默认将每个回合隔离在常驻子进程沙箱中，避免 MuJoCo OpenGL 上下文跨线程冲突。提供前置与腕部双视角相机，不启用按组路由绑定。
+- **RoboDojo（``robot_use_robodojo``）**：在服务端进程内运行而不套外层进程沙箱，并启用按组路由绑定，使同一 GRPO 组内的全部轨迹路由至同一分片。分片内共享的 cohort 进程池通过标准库 Unix 套接字管理常驻 Isaac Sim 子进程，服务端本身无需安装 Ray、PyTorch 或 Isaac Sim。提供头部与左右腕部三视角相机。
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, EnvServer
+
+   # LIBERO Robot-Use 服务（自动封装在 ProcessSandbox 中）
+   libero_server = EnvServer.from_name(
+       "robot_use_libero",
+       num_envs=8,
+       env_cfg={
+           "egl_device_ids": [0, 1],
+           "camera_height": 512,
+           "camera_width": 512,
+           "enable_depth_tools": True,
+           "enable_zoom_crop": True,
+       },
+   )
+   libero_server.start_background()
+   try:
+       # 使用 EnvClient 驱动单条轨迹
+       with EnvClient(libero_server.url).sync() as client:
+           obs, info = client.reset(
+               options={"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0}
+           )
+           pt_3d = client.query(
+               {
+                   "tool": "pixel_to_3d",
+                   "points": [{"camera": "agentview", "u": 500, "v": 500}],
+               }
+           )
+           obs, reward, terminated, truncated, info = client.step(
+               {"tool": "set_gripper", "state": "open"}
+           )
+   finally:
+       libero_server.stop_background()
+
+   # RoboDojo Robot-Use cohort 服务（独立虚拟环境 + 按组绑定的 GRPO 栅栏；
+   # 每次 reset 传入 group_id 以及可选的 options["group_token"]）
+   robodojo_server = EnvServer.from_name(
+       "robot_use_robodojo",
+       num_envs=32,
+       env_cfg={
+           "tasks": ["put_bottles_into_dustbin"],
+           "gpu_ids": [0, 1],
+           "cohorts_per_gpu": 2,
+           "cohort_size": 8,
+           "cohort_python": "/opt/venv/robodojo/bin/python",
+           "assets_path": "/data/robodojo",
+           "open_barrier_timeout_s": 300.0,
+       },
+   )
+   robodojo_server.start_background()
+   try:
+       with EnvClient(robodojo_server.url).sync() as client:
+           obs, info = client.reset(
+               group_id="g0",
+               options={
+                   "task_name": "put_bottles_into_dustbin",
+                   "layout_id": 0,
+                   "group_size": 1,
+                   "group_token": "step0-attempt0",
+               },
+           )
+   finally:
+       robodojo_server.stop_background()
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 26 52
+
+   * - 环境
+     - 配置项
+     - 说明与默认值
+   * - ``robot_use_libero``
+     - ``egl_device_ids``
+     - 可选 EGL 设备 ID 列表（或逗号分隔字符串）；启用 ``MUJOCO_GL=egl`` 且未显式设置 EGL 设备环境变量时，按 worker 轮询分配。
+   * - ``robot_use_libero``
+     - ``camera_height`` / ``camera_width``
+     - RGB-D 渲染分辨率（默认 ``512`` x ``512``）。
+   * - ``robot_use_libero``
+     - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+     - 回合重置稳定化选项（默认 ``True``、``10`` 与 ``7``）。
+   * - ``robot_use_libero``
+     - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+     - 控制 ``pixel_to_3d`` 深度渲染、``zoom_crop`` 局部放大与坐标标尺叠加开关（均默认 ``True``）。
+   * - ``robot_use_libero``
+     - ``reset(options=...)``
+     - 必选 ``task_suite_name``、``task_id`` 与 ``trial_id``\ （可选 ``source_suite`` 与 ``instruction``）。
+   * - ``robot_use_robodojo``
+     - ``tasks``
+     - 必选任务名列表（或逗号分隔字符串），例如 ``["put_bottles_into_dustbin"]``。
+   * - ``robot_use_robodojo``
+     - ``gpu_ids`` / ``cohorts_per_gpu`` / ``cohort_size``
+     - GPU 与 cohort 分布（默认 ``[0]``、``4`` 与 ``8``；总 cohort 数须不少于任务数）。
+   * - ``robot_use_robodojo``
+     - ``cohort_python``
+     - 独立 RoboDojo / Isaac Sim 虚拟环境的 Python 路径或命令名（支持 ``~`` 展开与 ``PATH`` 查找；兼容别名 ``python_interpreter_path``），默认使用当前 Python 解释器。
+   * - ``robot_use_robodojo``
+     - ``assets_path`` / ``source_root``
+     - RoboDojo 资产根目录（``Assets/`` 的父目录，默认回退到 ``ROBODOJO_ASSETS_ROOT``）与可选源码根目录（回退到 ``ROBODOJO_SOURCE_ROOT``）。
+   * - ``robot_use_robodojo``
+     - ``task_cohort_counts`` / ``task_layouts`` / ``seeds_path``
+     - 可选按任务分配 cohort 数量的映射（须覆盖全部已配置任务且总和等于总 cohort 数），以及用于不稳定场景重试的有效布局种子表。
+   * - ``robot_use_robodojo``
+     - ``open_barrier_timeout_s`` / ``startup_timeout_s`` / ``request_timeout_s``
+     - 同组开局栅栏等待超时（默认继承 ``request_timeout_s``）、cohort 冷启动超时与单次 RPC 超时（单位秒，默认 ``300.0``）。
+   * - ``robot_use_robodojo``
+     - ``curobo_cuda_graph`` / ``png_compress_level``
+     - 可选 cuRobo CUDA 图开关（``None`` 保持默认，``False`` 使用 eager IK）与 PNG 压缩级别（默认 ``1``）。
+   * - ``robot_use_robodojo``
+     - ``reset(options=...)``
+     - 支持 ``task_name``、``layout_id``\ （或 ``seed``）、``group_id``、``group_size``\ （须位于 ``1`` 至 ``cohort_size`` 之间）、用于同组中止后迟到轨迹立即失败的可选 ``group_token``，以及 ``open_barrier_timeout_s``。
+
+.. note::
+
+   **前置依赖**：LIBERO 需安装 ``libero`` 及其任务数据集（参见 :doc:`../examples/embodied/libero`）；RoboDojo 需具备 NVIDIA CUDA GPU、在 ``ROBODOJO_ASSETS_ROOT`` 下准备好场景资产，并通过 ``cohort_python`` 指向独立的 Isaac Sim 虚拟环境（参见 :doc:`../examples/embodied/robodojo`）。
+
 注意事项
 --------
 

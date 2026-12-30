@@ -210,6 +210,130 @@ Exiting the ``with`` block releases the occupied instance and stops the managed 
 
 Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` with ``device=["cuda:0", "cuda:1"]`` to isolate per-instance GPUs in child processes, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server or head server. See :doc:`../reference/api/env` for aggregating shards and refreshing topology in Python, and :doc:`../extending/new_env` to build custom environments or parallelize a single-scene CPU simulator across worker processes.
 
+Serve Robot-Use Manipulation Environments
+-----------------------------------------
+
+RLinf includes two built-in tool-driven manipulation environments: ``robot_use_libero`` and ``robot_use_robodojo``. Both share a common structured tool interface for motion commands (move to pose, relative move, gripper control) and zero-step read-only sensor queries (pixel-to-3D projection and zoomed crop inspection) over ``/rpc``:
+
+- **LIBERO (``robot_use_libero``)**: Runs each episode inside a persistent child-process sandbox by default so MuJoCo OpenGL contexts stay isolated across workers. Exposes front and wrist cameras without group pinning.
+- **RoboDojo (``robot_use_robodojo``)**: Runs in-process without an outer process sandbox and enables group pinning so all trajectories in a GRPO group route to the same shard. A shard-wide cohort pool manages persistent Isaac Sim subprocesses over standard-library Unix sockets, so the server process itself needs no Ray, PyTorch, or Isaac Sim packages. Exposes head, left-wrist, and right-wrist cameras.
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, EnvServer
+
+   # LIBERO Robot-Use server (auto-wrapped in ProcessSandbox)
+   libero_server = EnvServer.from_name(
+       "robot_use_libero",
+       num_envs=8,
+       env_cfg={
+           "egl_device_ids": [0, 1],
+           "camera_height": 512,
+           "camera_width": 512,
+           "enable_depth_tools": True,
+           "enable_zoom_crop": True,
+       },
+   )
+   libero_server.start_background()
+   try:
+       # Drive one episode from EnvClient
+       with EnvClient(libero_server.url).sync() as client:
+           obs, info = client.reset(
+               options={"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0}
+           )
+           pt_3d = client.query(
+               {
+                   "tool": "pixel_to_3d",
+                   "points": [{"camera": "agentview", "u": 500, "v": 500}],
+               }
+           )
+           obs, reward, terminated, truncated, info = client.step(
+               {"tool": "set_gripper", "state": "open"}
+           )
+   finally:
+       libero_server.stop_background()
+
+   # RoboDojo Robot-Use cohort server (group-pinned GRPO barrier over isolated venv;
+   # pass group_id and optional options["group_token"] on each reset)
+   robodojo_server = EnvServer.from_name(
+       "robot_use_robodojo",
+       num_envs=32,
+       env_cfg={
+           "tasks": ["put_bottles_into_dustbin"],
+           "gpu_ids": [0, 1],
+           "cohorts_per_gpu": 2,
+           "cohort_size": 8,
+           "cohort_python": "/opt/venv/robodojo/bin/python",
+           "assets_path": "/data/robodojo",
+           "open_barrier_timeout_s": 300.0,
+       },
+   )
+   robodojo_server.start_background()
+   try:
+       with EnvClient(robodojo_server.url).sync() as client:
+           obs, info = client.reset(
+               group_id="g0",
+               options={
+                   "task_name": "put_bottles_into_dustbin",
+                   "layout_id": 0,
+                   "group_size": 1,
+                   "group_token": "step0-attempt0",
+               },
+           )
+   finally:
+       robodojo_server.stop_background()
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 26 52
+
+   * - Environment
+     - Key
+     - Purpose and Default
+   * - ``robot_use_libero``
+     - ``egl_device_ids``
+     - Optional list (or comma-separated string) of EGL device IDs assigned round-robin across worker processes when ``MUJOCO_GL=egl`` and no explicit EGL device env var is set.
+   * - ``robot_use_libero``
+     - ``camera_height`` / ``camera_width``
+     - RGB-D render resolution (default ``512`` x ``512``).
+   * - ``robot_use_libero``
+     - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+     - Episode settling options (defaults ``True``, ``10``, and ``7``).
+   * - ``robot_use_libero``
+     - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+     - Toggle ``pixel_to_3d`` depth rendering, ``zoom_crop`` queries, and coordinate-ruler overlays (all default ``True``).
+   * - ``robot_use_libero``
+     - ``reset(options=...)``
+     - Requires ``task_suite_name``, ``task_id``, and ``trial_id`` (optional ``source_suite`` and ``instruction``).
+   * - ``robot_use_robodojo``
+     - ``tasks``
+     - Required task name list (or comma-separated string), e.g. ``["put_bottles_into_dustbin"]``.
+   * - ``robot_use_robodojo``
+     - ``gpu_ids`` / ``cohorts_per_gpu`` / ``cohort_size``
+     - Cohort layout across GPUs (defaults ``[0]``, ``4``, and ``8``; total cohorts must be at least ``len(tasks)``).
+   * - ``robot_use_robodojo``
+     - ``cohort_python``
+     - Path or command name for the isolated RoboDojo/Isaac Sim Python interpreter (supports ``~`` expansion and ``PATH`` lookup; alias ``python_interpreter_path``). Defaults to the current Python interpreter.
+   * - ``robot_use_robodojo``
+     - ``assets_path`` / ``source_root``
+     - RoboDojo asset root (parent directory of ``Assets/``, falls back to ``ROBODOJO_ASSETS_ROOT``) and optional source root (falls back to ``ROBODOJO_SOURCE_ROOT``).
+   * - ``robot_use_robodojo``
+     - ``task_cohort_counts`` / ``task_layouts`` / ``seeds_path``
+     - Optional per-task cohort allocation map (must cover every configured task and sum to total cohorts) and valid layout seed lists for unstable-scene retries.
+   * - ``robot_use_robodojo``
+     - ``open_barrier_timeout_s`` / ``startup_timeout_s`` / ``request_timeout_s``
+     - Timeouts in seconds for sibling group-open barrier waits (defaults to ``request_timeout_s``), cohort cold-start, and per-RPC execution (``300.0`` default).
+   * - ``robot_use_robodojo``
+     - ``curobo_cuda_graph`` / ``png_compress_level``
+     - Optional cuRobo CUDA graph toggle (``None`` keeps default; ``False`` runs eager IK) and PNG compression level (default ``1``).
+   * - ``robot_use_robodojo``
+     - ``reset(options=...)``
+     - Accepts ``task_name``, ``layout_id`` (or ``seed``), ``group_id``, ``group_size`` (between ``1`` and ``cohort_size``), optional per-attempt ``group_token`` for immediate fail-fast on aborted-group late siblings, and ``open_barrier_timeout_s``.
+
+.. note::
+
+   **Prerequisites:** LIBERO requires the ``libero`` package and its task datasets (see :doc:`../examples/embodied/libero`). RoboDojo requires NVIDIA CUDA GPUs, downloaded scene assets under ``ROBODOJO_ASSETS_ROOT``, and an isolated Isaac Sim virtual environment passed through ``cohort_python`` (see :doc:`../examples/embodied/robodojo`).
+
 Caveats
 -------
 

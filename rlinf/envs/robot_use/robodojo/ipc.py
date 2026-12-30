@@ -18,6 +18,12 @@ Uses native ``socket.socket(AF_UNIX)`` with length-prefixed pickle frames,
 HMAC-SHA256 peer authentication, and explicit socket timeouts on accept, send,
 and receive so isolated simulator venvs need zero third-party IPC dependencies
 and never block unboundedly on a wedged child process.
+
+Note on transport reuse: ``rlinf.scheduler.connection.local.LocalConnection``
+depends on ``BinaryFrameCodec`` (which unconditionally imports ``msgpack``) and
+shared-memory transport internals that are not installed in minimal isolated
+Isaac Sim / RoboDojo virtual environments. Keeping this self-contained stdlib
+transport preserves the zero-third-party-dependency contract for cohort workers.
 """
 
 from __future__ import annotations
@@ -368,11 +374,19 @@ class SubprocessCohortClient:
         overlay_coord_ruler: bool = True,
         png_compress_level: int = 1,
         env_vars: dict[str, str] | None = None,
-        python_executable: str | None = None,
+        python_executable: str | Path | None = None,
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
-        stop_event: threading.Event | None = None,
+        stop_event: Any = None,
     ) -> None:
+        from rlinf.envs.serving.process import IsolatedVenvProcess
+
+        resolved_py = (
+            IsolatedVenvProcess.resolve_python(python_executable)
+            if python_executable is not None
+            else None
+        )
+        py_exe = resolved_py or sys.executable
         self._task_name = str(task_config.get("task_name", ""))
         self._startup_timeout_s = float(startup_timeout_s)
         self._request_timeout_s = float(request_timeout_s)
@@ -398,15 +412,15 @@ class SubprocessCohortClient:
             server_sock.listen(1)
             server_sock.settimeout(0.2)
 
-            py_exe = str(python_executable or sys.executable)
-            from rlinf.envs.serving.process import IsolatedVenvProcess
-
             child_env = IsolatedVenvProcess.build_env(
-                python_executable, manifest_env_vars=env_vars
+                resolved_py, manifest_env_vars=env_vars
             )
             child_env.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
             _sanitize_vulkan_icd_env(child_env)
             child_env[_AUTHKEY_ENV_VAR] = authkey_hex
+
+            if stop_event is not None and stop_event.is_set():
+                raise CohortProcessError("RoboDojo cohort startup aborted by pool stop")
 
             proc = subprocess.Popen(
                 [

@@ -61,6 +61,13 @@ def _load_seed_map(seeds_path: str | None) -> dict[str, list[int]]:
     return out
 
 
+def _normalize_optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _build_cohort_pool(cfg_dict: dict[str, Any]) -> RoboDojoGroupCohortPool:
     tasks = _normalize_tasks(cfg_dict.get("tasks"))
     gpu_ids = [int(g) for g in cfg_dict.get("gpu_ids", [0])]
@@ -87,7 +94,8 @@ def _build_cohort_pool(cfg_dict: dict[str, Any]) -> RoboDojoGroupCohortPool:
         save_dir=cfg_dict.get("save_dir"),
         task_config=to_plain_dict(cfg_dict.get("task_config")),
         cohort_python=(
-            cfg_dict.get("cohort_python") or cfg_dict.get("python_interpreter_path")
+            _normalize_optional_str(cfg_dict.get("cohort_python"))
+            or _normalize_optional_str(cfg_dict.get("python_interpreter_path"))
         ),
         png_compress_level=int(cfg_dict.get("png_compress_level", 1)),
         enable_depth_tools=bool(cfg_dict.get("enable_depth_tools", True)),
@@ -274,7 +282,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled before open.")
 
         episode_spec = dict(options or {})
-        if seed is not None and "layout_id" not in episode_spec:
+        if seed is not None and episode_spec.get("layout_id") is None:
             episode_spec["layout_id"] = int(seed)
         sid = str(episode_spec.get("session_id") or f"rd-{uuid4().hex[:12]}")
         self._active_session_id = sid
