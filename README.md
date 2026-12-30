@@ -18,9 +18,9 @@ We trained **RUA-R1** from Qwen3.8-27B with online RL in seven simulators, witho
 
 RUA-R1 averages **57.3** across nine simulation benchmarks, **37.6 points** above Qwen3.8-27B with the same RUA-Harness.
 
-- **Sample efficiency** · 5-Sim achieved **2.3×** the LIBERO sample efficiency of 1-Sim. Reaching 85% online success took 24.7k LIBERO episodes after filtering, down from 57.3k.
-- **Generalization** · On three matched suites, the success rate gap between LIBERO and LIBERO-PRO narrowed by about **68%**, from 8.2 percentage points with 1-Sim to 2.7 in Stage 2.
-- **Real robots** · RUA-R1 achieved **82%** zero-shot success (41/50) across four platforms. On three separate tasks, its end-to-end speedup over cloud-hosted GPT-6 Astra ranged from **3.0× to 5.6×**.
+- **Sample efficiency** · At 85% online success, 5-Sim achieved **2.3×** the LIBERO sample efficiency of 1-Sim.
+- **Generalization** · Across three shared suites, the success rate gap between LIBERO and LIBERO-PRO was about **68%** smaller for Stage 2 than for 1-Sim.
+- **Real robots** · RUA-R1 achieved **82%** zero-shot success across four platforms. On three other tasks, its end-to-end speed was **3.0–5.6×** that of cloud-hosted GPT-6 Astra.
 
 ### Model Checkpoints
 
@@ -53,14 +53,14 @@ Episode counts include only LIBERO rollouts that contributed to training after f
 
 ## Quick Start
 
-| Goal | H100s | Guide |
-| --- | ---: | --- |
-| Train Stage 1 | 128 + 64 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
-| Continue to Stage 2 | 128 + 64 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
-| Try RUA-R1 | 8 | [Run 2 LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) |
-| Evaluate a checkpoint | 8 | [4 benchmarks · 1,469 valid episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) |
+Use the `reproduce/rua-r1` branch of both [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) and [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1).
 
-Use the `reproduce/rua-r1` branch of both repositories. [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) uses 128 GPUs for training and rollout. [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) uses 64 more to [run the simulators](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md). For either evaluation, use one dedicated node with eight 80 GB H100s.
+| Goal | Guide |
+| --- | --- |
+| Train Stage 1 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
+| Continue to Stage 2 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
+| Try RUA-R1 | [Run 2 LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) |
+| Evaluate a checkpoint | [4 benchmarks · 1,469 valid episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) |
 
 [RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/) · [WeChat](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
 
