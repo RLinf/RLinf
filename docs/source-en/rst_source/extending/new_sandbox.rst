@@ -48,6 +48,9 @@ Return a ``SandboxCapabilities`` report from ``probe()`` to declare whether your
    * - ``pause`` / ``resume``
      - Optional
      - Suspend and resume the runtime between rollout and training updates.
+   * - ``endpoints`` / ``is_recyclable()``
+     - Optional
+     - Populate ``self.endpoints`` (``{port_name: host:port}``) when exposing ``ports``, and return ``False`` from ``is_recyclable()`` when dirty service instances must close instead of returning to the warm pool.
 
 Implementation Example
 ----------------------
@@ -85,7 +88,7 @@ Call Flow
 ---------
 
 1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support and check mode compatibility.
-2. For injected-sandbox environments (such as ``ShellEnv`` or custom ``SandboxedEnv`` subclasses), ``EnvServer`` starts standby or per-session sandboxes via ``start(manifest, spec)`` and binds ``self.sandbox`` automatically when instantiating the environment.
+2. For injected-sandbox environments (``AgentEnv`` or ``SandboxedEnv``), ``EnvServer`` calls ``start(manifest, spec)`` and binds the sandbox handle(s) before initialization.
 3. For environment-hosting sandboxes (such as ``ProcessSandbox``), ``EnvServer`` calls ``host_env(env_fn, ...)`` to run the whole ``Env`` or ``VectorEnv`` inside the sandbox.
 4. When a session ends or the server exits, ``EnvServer`` resets healthy recyclable sandboxes back to the warm pool or closes them.
 

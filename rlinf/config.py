@@ -2951,7 +2951,11 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         "process",
         "sandbox",
         "endpoint",
+        "device",
+        "idle_timeout_s",
         "warm_size",
+        "warm_background",
+        "warm_concurrency",
         "transport_compression",
     )
     blocks: list[tuple[str, Any]] = [("env", env_root)]
@@ -2996,8 +3000,35 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
                 f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
             )
         warm_size = block.get("warm_size", None)
-        if warm_size is not None and int(warm_size) < 0:
+        if warm_size is not None and (
+            isinstance(warm_size, bool) or int(warm_size) < 0
+        ):
             raise ValueError(f"Expected {path}.warm_size >= 0, got {warm_size!r}.")
+        warm_background = block.get("warm_background", None)
+        if warm_background is not None and not isinstance(warm_background, bool):
+            raise ValueError(
+                f"Expected bool for {path}.warm_background, got {warm_background!r}."
+            )
+        warm_concurrency = block.get("warm_concurrency", None)
+        if warm_concurrency is not None and (
+            isinstance(warm_concurrency, bool)
+            or not isinstance(warm_concurrency, int)
+            or warm_concurrency <= 0
+        ):
+            raise ValueError(
+                f"Expected positive int for {path}.warm_concurrency, got {warm_concurrency!r}."
+            )
+        idle_timeout_s = block.get("idle_timeout_s", None)
+        if idle_timeout_s is not None and (
+            isinstance(idle_timeout_s, bool)
+            or not isinstance(idle_timeout_s, (int, float))
+            or not math.isfinite(idle_timeout_s)
+            or idle_timeout_s <= 0
+        ):
+            raise ValueError(
+                f"Expected finite positive number for {path}.idle_timeout_s, "
+                f"got {idle_timeout_s!r}."
+            )
         endpoint = block.get("endpoint", None)
         if endpoint is not None:
             if isinstance(endpoint, str):
@@ -5281,10 +5312,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
     elif cfg.runner.task_type == "reasoning":
         cfg = validate_reasoning_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
     elif cfg.runner.task_type == "coding_online_rl":
         cfg = validate_coding_online_rl_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
     elif cfg.runner.task_type == "reasoning_eval":
         cfg = validate_reasoning_eval_cfg(cfg)
+        if cfg.get("env", None) is not None or cfg.get("sandboxes", None) is not None:
+            validate_env_sandbox_cfg(cfg)
         return cfg
     elif cfg.runner.task_type == "sft":
         cfg = validate_sft_cfg(cfg)
