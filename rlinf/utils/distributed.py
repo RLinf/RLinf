@@ -611,40 +611,66 @@ def compute_rollout_metrics(
     n_valid_token = mask.sum().detach().item()
     sum_adv = valid_adv.to(torch.float64).sum().detach().item()
 
-    num_seq = prompt_lengths.numel()
-    reduce_metrics = torch.as_tensor(
-        [sum_plen, sum_rlen, sum_rewards, sum_end, sum_adv, num_seq, n_valid_token],
-        device=device,
-        dtype=torch.float32,
-    )
-
+    # A single global shift keeps exp finite and preserves relative weights
+    # across ranks. Reuse the advantage MAX and SUM collectives for ESS.
+    old = rollout_batch.get("recomputed_logprobs")
+    rollout = rollout_batch.get("rollout_logprobs")
+    extrema = torch.full((3,), -torch.inf, dtype=torch.float32, device=device)
+    if valid_adv.numel():
+        extrema[0] = -valid_adv.detach().min()
+        extrema[1] = valid_adv.detach().max()
+    log_weights = None
+    if old is not None and rollout is not None and n_valid_token:
+        log_weights = old.detach().to(
+            device=device, dtype=torch.float32
+        ) - rollout.detach().to(device=device, dtype=torch.float32)
+        invalid = (~torch.isfinite(log_weights) & mask).any()
+        log_weights.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+        log_weights.masked_fill_(~mask, -torch.inf)
+        extrema[2] = log_weights.max()
     torch.distributed.all_reduce(
-        reduce_metrics,
-        torch.distributed.ReduceOp.SUM,
-        group=data_parallel_group,
-    )
-
-    sum_plen, sum_rlen, sum_rewards, sum_end, sum_adv, num_seq, n_valid_token = (
-        reduce_metrics.tolist()
-    )
-
-    if valid_adv.numel() > 0:
-        adv_max = torch.max(valid_adv).detach().item()
-        neg_adv_min = -torch.min(valid_adv).detach().item()
-    else:
-        adv_max = float("-inf")
-        neg_adv_min = float("-inf")
-    reduce_tensor = torch.as_tensor(
-        [neg_adv_min, adv_max],
-        device=device,
-        dtype=torch.float32,
-    )
-    torch.distributed.all_reduce(
-        reduce_tensor,
+        extrema,
         torch.distributed.ReduceOp.MAX,
         group=data_parallel_group,
     )
-    neg_adv_min, adv_max = reduce_tensor.tolist()
+
+    # Keep the collective layout identical even when an empty rank lacks logprobs.
+    num_seq = prompt_lengths.numel()
+    totals = torch.as_tensor(
+        [
+            sum_plen,
+            sum_rlen,
+            sum_rewards,
+            sum_end,
+            sum_adv,
+            num_seq,
+            n_valid_token,
+            old is not None and rollout is not None,
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    if log_weights is not None:
+        weights = log_weights.sub_(extrema[2]).exp_()
+        ess_stats = torch.stack((invalid, weights.sum(), weights.square().sum()))
+    else:
+        ess_stats = totals.new_tensor([n_valid_token > 0, 0, 0])
+    totals = torch.cat((totals, ess_stats))
+    torch.distributed.all_reduce(totals, ReduceOp.SUM, group=data_parallel_group)
+    neg_adv_min, adv_max, _ = extrema.tolist()
+    (
+        sum_plen,
+        sum_rlen,
+        sum_rewards,
+        sum_end,
+        sum_adv,
+        num_seq,
+        n_valid_token,
+        ranks_with_weights,
+        incomplete_ranks,
+        sum_w,
+        sum_w2,
+    ) = totals.tolist()
     if n_valid_token > 0:
         adv_min = -neg_adv_min
     else:
@@ -715,6 +741,10 @@ def compute_rollout_metrics(
         "advantages_max": adv_max,
         "advantages_min": adv_min,
     }
+    if ranks_with_weights and not incomplete_ranks:
+        rollout_metrics["importance_sampling_ess_ratio"] = (
+            sum_w**2 / (n_valid_token * sum_w2) if n_valid_token else 0.0
+        )
     if values_metrics is not None:
         rollout_metrics.update(values_metrics)
 

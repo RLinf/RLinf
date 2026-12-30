@@ -211,6 +211,19 @@ Furthermore, in LLM reasoning tasks, we use an independent critic model rather t
       ...
 
 
+In single-turn reasoning, ``rollout/importance_sampling_ess_ratio`` measures how
+concentrated the importance weights are before clipping. Each valid response
+token has weight :math:`w_i = p_i / q_i`, where the actor recomputes :math:`p_i`
+and rollout records :math:`q_i`. Across all :math:`N` valid response tokens on
+the data-parallel ranks, the relative effective sample size is
+:math:`(\sum_i w_i)^2 / (N \sum_i w_i^2)`. Equal weights give 1. A lower value
+means fewer tokens carry most of the weight.
+
+RLinf omits the metric if either set of log probabilities is missing for a
+valid token or a valid log ratio is nonfinite. With both sets present and
+no valid tokens, RLinf reports 0.
+
+
 3.3. Multi-Turn Agent Tasks
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

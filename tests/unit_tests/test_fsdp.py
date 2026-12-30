@@ -4587,6 +4587,78 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
         LOSS_REGISTRY.pop("test_embodied_custom_cfg_loss", None)
 
 
+def _check_rollout_ess(rank: int, world_size: int, init_method: str) -> None:
+    from rlinf.utils.distributed import compute_rollout_metrics
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = torch.cpu
+    try:
+        key = "importance_sampling_ess_ratio"
+
+        def measure(log_ratios: list[float], *, missing: bool = False) -> float | None:
+            # Two prompts, with padding and a masked token between valid actions.
+            mask = torch.zeros(2, 6, dtype=torch.bool)
+            mask[:, :2] = True
+            mask[:, 2::2] = torch.arange(4).reshape(2, 2) < len(log_ratios)
+            batch = {
+                "response_mask": mask,
+                "prompt_lengths": torch.tensor([2, 2]),
+                "response_lengths": torch.tensor([3, 3]),
+                "advantages": torch.ones(2, 4),
+                "rewards": torch.tensor([0.0, 1.0]),
+                "is_end": torch.ones(2, dtype=torch.bool),
+                "rollout_logprobs": torch.full((2, 4), -200.0),
+            }
+            old = torch.full((2, 4), torch.nan)
+            old[mask[:, 2:]] = torch.tensor(log_ratios, dtype=torch.float32) - 200
+            if not missing:
+                batch["recomputed_logprobs"] = old.requires_grad_()
+            metrics, _, _ = compute_rollout_metrics(batch, 2, 4, dist.group.WORLD)
+            assert metrics["reward_scores"] == pytest.approx(0.5)
+            torch.testing.assert_close(batch["advantages"], torch.ones(2, 4))
+            return metrics.get(key)
+
+        assert measure([0, 0]) == pytest.approx(1.0)
+        assert measure([]) == 0.0
+        assert measure([0], missing=rank == 0) is None
+        assert measure([float("inf") if rank == 0 else 0]) is None
+        assert measure([float("nan")]) is None
+        high = torch.tensor(10.0).log().item()
+        # An asymmetric case also distinguishes p/q from q/p.
+        assert measure([0, 0, 0, high]) == pytest.approx(13**2 / (4 * 103), rel=1e-5)
+        # Each rank alone has uniform weights, but their union does not.
+        expected = 22**2 / (4 * 202)
+        ratios = [0, 0, high, high]
+        local = ratios if world_size == 1 else ratios[2 * rank : 2 * rank + 2]
+        assert measure(local) == pytest.approx(expected, rel=1e-5)
+        assert measure([x + 100 for x in local]) == pytest.approx(expected, rel=1e-5)
+        if world_size == 2:
+            assert measure(ratios[:1] if rank == 0 else ratios[1:]) == pytest.approx(
+                expected, rel=1e-5
+            )
+            assert measure(
+                ratios if rank == 0 else [], missing=rank == 1
+            ) == pytest.approx(expected, rel=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_fsdp_rollout_importance_sampling_ess(tmp_path, world_size):
+    _spawn_with_timeout(
+        _check_rollout_ess,
+        args=(world_size, (tmp_path / "ess").as_uri()),
+        nprocs=world_size,
+    )
+
+
 def test_fsdp_actors_forward_ref_rollout_logprobs_and_handle_is_fix(monkeypatch):
     from contextlib import nullcontext
 
