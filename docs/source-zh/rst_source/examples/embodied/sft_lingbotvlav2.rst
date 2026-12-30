@@ -189,10 +189,10 @@ LingbotVLA 2.0 监督微调
            - 机器人映射模板
            - 映射字段
          * - 真机遥操作数据
-           - ``examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml``
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml``
            - 34 维 ``state``、16 维 ``actions``\ （含底盘时取前 16 维）、``image`` 与 ``extra_view_image-{0,1}``
          * - 仿真演示数据
-           - ``examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml``
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml``
            - 16 维交错排列 ``state`` / ``actions``、``image`` 与 ``extra_view_image-{0,1}``
 
       将对应模板复制为 ``./r2_robot_configs/r2.yaml``\ （若数据来自使用 ``observation.state`` 或 ``observation.images.cam_*`` 等自定义列名的外部导出工具，可在 ``./r2_robot_configs/r2.yaml`` 中将 ``origin_keys`` 改为对应列名），按动作 chunk 窗口计算归一化统计量：
@@ -200,17 +200,17 @@ LingbotVLA 2.0 监督微调
       .. code-block:: bash
 
          mkdir -p ./r2_robot_configs
-         cp examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
+         cp examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
          PYTHONPATH="$PWD" python toolkits/lerobot/compute_lingbotvlav2_norm_stats.py \
            --dataset-root ./r2_dataset \
            --robot-config ./r2_robot_configs/r2.yaml \
            --output ./r2_robot_configs/r2_norm_stats.json
 
-      把 ``./r2_robot_configs/r2.yaml`` 中的 ``norm_stats`` 改为 ``./r2_robot_configs/r2_norm_stats.json`` 的绝对路径。使用 RLinf 采集的真机遥操作数据时，改为复制 ``lingbotvlav2_r2_robot.yaml``。
+      把 ``./r2_robot_configs/r2.yaml`` 中的 ``norm_stats`` 改为 ``./r2_robot_configs/r2_norm_stats.json`` 的绝对路径。使用 RLinf 采集的真机遥操作数据时，改为复制 ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml``。
 
       **4. 训练**
 
-      在 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/sft/config/model/lingbotvlav2_r2_real.yaml``）中填写数据与模型路径：
+      在 ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml``\ （配套 ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml``）中填写数据与模型路径：
 
       .. code-block:: yaml
 

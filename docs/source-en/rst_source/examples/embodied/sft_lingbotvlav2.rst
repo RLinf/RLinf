@@ -189,10 +189,10 @@ Setup and Run
            - Robot config template
            - Columns mapped
          * - Real-robot teleoperation
-           - ``examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml``
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml``
            - 34-D ``state``, 16-D ``actions`` (or 19-D with base), ``image`` and ``extra_view_image-{0,1}``
          * - Simulation demonstrations
-           - ``examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml``
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml``
            - 16-D interleaved ``state`` / ``actions``, ``image`` and ``extra_view_image-{0,1}``
 
       Copy the template matching your dataset to ``./r2_robot_configs/r2.yaml`` (if your dataset comes from an external exporter with custom column names such as ``observation.state`` or ``observation.images.cam_*``, update ``origin_keys`` in ``./r2_robot_configs/r2.yaml`` accordingly) and compute action-chunked normalization statistics:
@@ -200,17 +200,17 @@ Setup and Run
       .. code-block:: bash
 
          mkdir -p ./r2_robot_configs
-         cp examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
+         cp examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
          PYTHONPATH="$PWD" python toolkits/lerobot/compute_lingbotvlav2_norm_stats.py \
            --dataset-root ./r2_dataset \
            --robot-config ./r2_robot_configs/r2.yaml \
            --output ./r2_robot_configs/r2_norm_stats.json
 
-      Set ``norm_stats`` in ``./r2_robot_configs/r2.yaml`` to the absolute path of ``./r2_robot_configs/r2_norm_stats.json``. For real-robot teleoperation data collected with RLinf, copy ``lingbotvlav2_r2_robot.yaml`` instead.
+      Set ``norm_stats`` in ``./r2_robot_configs/r2.yaml`` to the absolute path of ``./r2_robot_configs/r2_norm_stats.json``. For real-robot teleoperation data collected with RLinf, copy ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml`` instead.
 
       **4. Train**
 
-      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/sft/config/model/lingbotvlav2_r2_real.yaml``):
+      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml``):
 
       .. code-block:: yaml
 

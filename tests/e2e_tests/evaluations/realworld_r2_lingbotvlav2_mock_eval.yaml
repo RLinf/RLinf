@@ -82,7 +82,7 @@ rollout:
     num_action_chunks: 5
     action_dim: 19
     lingbotvlav2:
-      training_config_path: ${oc.env:REPO_PATH}/examples/sft/config/model/lingbotvlav2_r2_real.yaml
-      robot_config_path: ${oc.env:REPO_PATH}/examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml
+      training_config_path: ${oc.env:REPO_PATH}/examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml
+      robot_config_path: ${oc.env:REPO_PATH}/examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml
       stats_path: ${oc.env:REPO_PATH}/tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json
       eval_zero_noise: true

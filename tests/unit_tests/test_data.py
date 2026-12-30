@@ -4054,10 +4054,10 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
 
     root = Path(__file__).resolve().parents[2]
     real_robot_cfg = (
-        root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml"
     )
     sim_robot_cfg = (
-        root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml"
     )
     assert parse_robot_schema(real_robot_cfg) == (
         "state",
@@ -4137,12 +4137,17 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         io_adapter = None
 
         def predict_action_batch(self, batch, mode="eval"):
-            # Return exact ground truth + 0.5 offset on the 16 controls plus 3 padded zeros.
+            # Return exact ground truth + 0.5 offset on the 16 decoded controls.
             t0 = float(batch["states"][0, 0].item())
             steps = torch.arange(2, dtype=torch.float32).unsqueeze(-1) + t0 + 1.5
-            pred16 = steps.expand(2, 16)
-            padded = torch.nn.functional.pad(pred16, (0, 3)).unsqueeze(0)
-            return padded, {}
+            return steps.expand(2, 16).unsqueeze(0), {}
+
+    from rlinf.models.embodiment.lingbotvlav2.policies import (
+        GenericRobotIOAdapter,
+        R2RobotIOAdapter,
+        RobotConfigSchema,
+        build_robot_io_adapter,
+    )
 
     model_cfg_path = root / "examples/embodiment/config/model/lingbotvlav2_r2.yaml"
     cfg_seed7 = load_model_config(
@@ -4170,6 +4175,9 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         ),
     )
     assert cfg_seed7.eval_seed == 7
+    assert cfg_seed7.action_dim == 16
+    assert cfg_seed7.lingbotvlav2.io_adapter == "generic"
+    assert cfg_seed7.lingbotvlav2.camera_names is None
     assert cfg_seed7.lingbotvlav2.eval_zero_noise is False
     assert cfg_seed42.eval_seed == 42
     assert cfg_seed42.lingbotvlav2.eval_zero_noise is True
@@ -4177,6 +4185,72 @@ def test_replay_lingbotvlav2_supports_real_and_sim_robot_configs_and_writes_summ
         EvalNoiseSampler(cfg_seed7.eval_seed).sample((1, 4, 6), torch.device("cpu")),
         EvalNoiseSampler(cfg_seed42.eval_seed).sample((1, 4, 6), torch.device("cpu")),
     )
+
+    # Offline replay with a 2-camera / 7-DoF custom schema or external 34-D interleaved
+    # state routes through GenericRobotIOAdapter without R2 live-state scrambling.
+    two_cam_cfg = tmp_path / "two_cam_robot.yaml"
+    two_cam_cfg.write_text(
+        "\n".join(
+            [
+                "states:",
+                "  - observation.state.arm.position:",
+                "      origin_keys:",
+                "        - state: {start: 0, end: 7}",
+                "        - state: {start: 8, end: 15}",
+                "  - observation.state.effector.position:",
+                "      origin_keys:",
+                "        - state: {start: 7, end: 8}",
+                "        - state: {start: 15, end: 16}",
+                "actions:",
+                "  - action.arm.position:",
+                "      origin_keys:",
+                "        - actions: {start: 0, end: 7}",
+                "images:",
+                "  - observation.images.camera_top:",
+                "      origin_keys: cam_top",
+                "  - observation.images.camera_wrist:",
+                "      origin_keys: cam_wrist",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg_two_cam = load_model_config(
+        model_cfg_path,
+        SimpleNamespace(
+            model_path=None,
+            tokenizer_path=None,
+            stats=Path("/tmp/stats.json"),
+            robot_config=two_cam_cfg,
+            training_config=None,
+            seed=0,
+            zero_noise=True,
+        ),
+    )
+    assert cfg_two_cam.action_dim == 7
+    assert cfg_two_cam.lingbotvlav2.io_adapter == "generic"
+    assert cfg_two_cam.lingbotvlav2.camera_names is None
+    two_cam_schema = RobotConfigSchema.from_yaml(two_cam_cfg)
+    replay_adapter = build_robot_io_adapter(
+        cfg_two_cam, schema=two_cam_schema, image_size=8
+    )
+    assert isinstance(replay_adapter, GenericRobotIOAdapter)
+    assert not isinstance(replay_adapter, R2RobotIOAdapter)
+    ext_34 = torch.zeros((1, 34), dtype=torch.float32)
+    ext_34[0, :7] = torch.arange(1, 8, dtype=torch.float32)
+    ext_34[0, 7] = 0.25
+    ext_34[0, 8:15] = torch.arange(11, 18, dtype=torch.float32)
+    ext_34[0, 15] = 0.75
+    ext_34[0, 20:22] = torch.tensor([99.0, 88.0])
+    ext_raw = replay_adapter.build_raw_samples(
+        {
+            "states": ext_34,
+            "main_images": torch.full((1, 8, 8, 3), 10, dtype=torch.uint8),
+            "extra_view_images": torch.full((1, 1, 8, 8, 3), 50, dtype=torch.uint8),
+            "task_descriptions": ["pick"],
+        }
+    )[0]
+    assert torch.equal(ext_raw["state"], ext_34[0])
+    assert set(ext_raw) == {"task", "state", "cam_top", "cam_wrist"}
 
     out_dir = tmp_path / "replay_out"
     payload = run_replay(

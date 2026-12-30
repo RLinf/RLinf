@@ -8222,7 +8222,12 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch, tmp_path):
     recipe_names = {spec.name for spec in RecipeCatalog(root).discover()}
     assert "realworld_r2_sft_lingbotvlav2" in recipe_names
     assert "robotwin_sft_lingbotvlav2" in recipe_names
-    assert "lingbotvlav2_r2_real" not in recipe_names
+    for non_recipe in (
+        "lingbotvlav2_r2_real",
+        "lingbotvlav2_r2_robot",
+        "lingbotvlav2_r2_sim_robot",
+    ):
+        assert non_recipe not in recipe_names
 
     with initialize_config_dir(
         config_dir=str(root / "examples/sft/config"), version_base="1.1"
@@ -8310,8 +8315,18 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch, tmp_path):
     assert real_cfg.actor.model.lingbotvlav2.data_name == "r2"
     assert (
         real_cfg.actor.model.lingbotvlav2.training_config_path
-        == "./examples/sft/config/model/lingbotvlav2_r2_real.yaml"
+        == "./examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml"
     )
+    for non_hydra_name in (
+        "lingbotvlav2_r2_robot.yaml",
+        "lingbotvlav2_r2_sim_robot.yaml",
+        "lingbotvlav2_r2_real.yaml",
+    ):
+        assert (
+            root / "examples/embodiment/config/lingbotvlav2" / non_hydra_name
+        ).is_file()
+        assert not (root / "examples/embodiment/config/model" / non_hydra_name).exists()
+        assert not (root / "examples/sft/config/model" / non_hydra_name).exists()
     assert (
         real_cfg.actor.model.lingbotvlav2.robot_config_root
         == "/path/to/r2_robot_configs"
@@ -8555,12 +8570,13 @@ def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
     root = Path(__file__).resolve().parents[2]
     real_cfg = yaml.safe_load(
         (
-            root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+            root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml"
         ).read_text(encoding="utf-8")
     )
     sim_cfg = yaml.safe_load(
         (
-            root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+            root
+            / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml"
         ).read_text(encoding="utf-8")
     )
     real_states = {s["name"]: s for s in feature_specs(real_cfg["states"])}
@@ -8603,7 +8619,7 @@ def test_lingbotvlav2_robot_io_adapters_handle_r2_variants_and_camera_order():
 
     root = Path(__file__).resolve().parents[2]
     r2_schema = RobotConfigSchema.from_yaml(
-        root / "examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml"
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml"
     )
 
     model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
@@ -8753,18 +8769,21 @@ def test_lingbotvlav2_robot_io_adapters_handle_r2_variants_and_camera_order():
     assert torch.equal(contig_raw["state"][:14], state_28[0, :14])
     assert torch.allclose(contig_raw["state"][14:16], torch.tensor([0.25, 0.75]))
 
-    replay_with_base = R2RobotIOAdapter(
+    # R2RobotIOAdapter strictly expects live R2Env state widths (34-D with base,
+    # 28-D without base) rather than guessing offline dataset replay layouts.
+    live_with_base = R2RobotIOAdapter(
         contiguous_no_base_schema, env_action_dim=19, image_size=8, enable_base=True
     )
-    replay_28_raw = replay_with_base.build_raw_samples(
-        {"states": state_28, **dummy_imgs}
-    )[0]
-    assert tuple(replay_28_raw["state"].shape) == (28,)
-    assert torch.equal(replay_28_raw["state"][:16], state_28[0, :16])
+    with pytest.raises(ValueError, match="Expected 2-D live R2 states"):
+        live_with_base.build_raw_samples({"states": state_28, **dummy_imgs})
+    with pytest.raises(ValueError, match="Expected 2-D live R2 states"):
+        contig_no_base.build_raw_samples(
+            {"states": torch.zeros((1, 34), dtype=torch.float32), **dummy_imgs}
+        )
 
     # Interleaved sim R2 schema scatters live 28-D and 34-D states into [L_arm, L_ee, R_arm, R_ee].
     sim_schema = RobotConfigSchema.from_yaml(
-        root / "examples/embodiment/config/model/lingbotvlav2_r2_sim_robot.yaml"
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml"
     )
     sim_no_base = R2RobotIOAdapter(
         sim_schema, env_action_dim=16, image_size=8, enable_base=False

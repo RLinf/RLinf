@@ -455,6 +455,7 @@ jobs:
               - 'rlinf/hybrid_engines/fsdp/muon.py'
               - 'requirements/embodied/models/lingbotvla*.txt'
               - 'examples/embodiment/config/env/realworld_r2_joint.yaml'
+              - 'examples/embodiment/config/lingbotvlav2/**'
               - 'examples/embodiment/config/model/*lingbot*'
               - 'examples/sft/config/*lingbotvlav2*'
               - 'examples/sft/config/model/*lingbotvlav2*'
@@ -811,8 +812,9 @@ jobs:
             unit_all: &unit_all
               - *shared
               - 'examples/embodiment/config/env/realworld_r2_joint.yaml'
+              - 'examples/embodiment/config/lingbotvlav2/*.yaml'
               - 'examples/embodiment/config/model/lingbotvlav2*.yaml'
-              - 'examples/sft/config/model/lingbotvlav2*.yaml'
+              - 'examples/sft/config/model/lingbotvlav2.yaml'
               - 'examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml'
               - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
               - 'evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml'

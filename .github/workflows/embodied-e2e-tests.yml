@@ -2070,7 +2070,7 @@ jobs:
           rc_dir.mkdir(parents=True)
           stats_src = Path("tests/e2e_tests/evaluations/assets/r2_mock_norm_stats.json").resolve()
           shutil.copy2(stats_src, rc_dir / "r2_norm_stats.json")
-          tpl = Path("examples/embodiment/config/model/lingbotvlav2_r2_robot.yaml").read_text()
+          tpl = Path("examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml").read_text()
           (rc_dir / "r2.yaml").write_text(
               tpl.replace("/path/to/r2_norm_stats.json", str((rc_dir / "r2_norm_stats.json").resolve()))
           )

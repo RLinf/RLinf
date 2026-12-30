@@ -47,10 +47,10 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
       (28-D for dual arms + grippers, shifting ``gripper_position`` left by 6).
 
     This adapter scatters live R2 state segments directly into the slices
-    declared by ``robot_config_path`` (and passes offline 16-D/28-D/34-D replay
-    datasets through when their width satisfies ``min_state_dim``), maps camera
-    views by explicit ``camera_names`` order, and appends zero base-velocity
-    channels only when ``enable_base=True``.
+    declared by ``robot_config_path``, maps camera views by explicit
+    ``camera_names`` order, and appends zero base-velocity channels only when
+    ``enable_base=True``. Offline LeRobot dataset replay uses
+    :class:`GenericRobotIOAdapter` directly rather than this live adapter.
     """
 
     def __init__(
@@ -208,27 +208,12 @@ class R2RobotIOAdapter(GenericRobotIOAdapter):
         return out
 
     def _translate_states(self, states: torch.Tensor) -> torch.Tensor:
-        if states.ndim != 2:
+        if states.ndim != 2 or states.shape[-1] != self.live_env_state_dim:
             raise ValueError(
-                f"Expected 2-D R2 states [batch, dim], got {tuple(states.shape)}."
+                f"Expected 2-D live R2 states [batch, {self.live_env_state_dim}] "
+                f"(enable_base={self.enable_base}), got {tuple(states.shape)}."
             )
-        width = states.shape[-1]
-
-        # Live R2Env observation (e.g. 34-D with base or 28-D without base).
-        if width == self.live_env_state_dim:
-            return self._scatter_live_states(states)
-
-        # Offline dataset replay already matching robot_config_path's raw schema
-        # (e.g. 16-D sim, 28-D no-base real, or 34-D with-base real parquet).
-        if self.schema.min_state_dim > 0 and width >= self.schema.min_state_dim:
-            return states
-
-        raise ValueError(
-            f"Expected R2 states of width {self.live_env_state_dim} "
-            f"(live R2 with enable_base={self.enable_base}) or >= "
-            f"robot_config_path min_state_dim ({self.schema.min_state_dim}), "
-            f"got {tuple(states.shape)}."
-        )
+        return self._scatter_live_states(states)
 
     def format_env_action(self, decoded_actions: torch.Tensor) -> torch.Tensor:
         """Append zero base-velocity channels when ``enable_base=True``."""

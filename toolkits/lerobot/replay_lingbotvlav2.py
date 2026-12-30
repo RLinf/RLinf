@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 import pyarrow.parquet as pq
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 from PIL import Image
 
 from rlinf.models.embodiment.lingbotvlav2.policies import RobotConfigSchema
@@ -120,8 +120,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_model_config(path: Path, args: argparse.Namespace) -> DictConfig:
-    """Resolve the model YAML and apply CLI path overrides."""
-    return load_lingbotvlav2_model_config(
+    """Resolve the model YAML for offline replay via :class:`GenericRobotIOAdapter`."""
+    cfg = load_lingbotvlav2_model_config(
         path,
         model_path=args.model_path,
         tokenizer_path=args.tokenizer_path,
@@ -131,6 +131,14 @@ def load_model_config(path: Path, args: argparse.Namespace) -> DictConfig:
         eval_seed=int(args.seed),
         zero_noise=bool(args.zero_noise),
     )
+    robot_cfg_path = Path(str(cfg.lingbotvlav2.robot_config_path)).expanduser()
+    _, _, action_dim, _ = parse_robot_schema(robot_cfg_path)
+    with open_dict(cfg):
+        cfg.action_dim = int(action_dim)
+        with open_dict(cfg.lingbotvlav2):
+            cfg.lingbotvlav2.io_adapter = "generic"
+            cfg.lingbotvlav2.camera_names = None
+    return cfg
 
 
 def parse_robot_schema(
@@ -287,16 +295,11 @@ def plot_episode(
 
 
 def _pack_dataset_cameras(
-    model: Any,
     ep_images: dict[str, list[bytes]],
     cameras: tuple[str, ...],
     frame_idx: int,
 ) -> dict[str, torch.Tensor]:
     decoded = [decode_image(ep_images[cam][frame_idx]) for cam in cameras]
-    io_adapter = model.io_adapter
-    if io_adapter is not None and io_adapter.camera_names is not None:
-        named = dict(zip(io_adapter.camera_names, decoded, strict=True))
-        return io_adapter.pack_named_frames(named)
     packed: dict[str, torch.Tensor] = {"main_images": decoded[0][None]}
     if len(decoded) > 1:
         packed["extra_view_images"] = torch.stack(decoded[1:])[None]
@@ -337,13 +340,19 @@ def run_replay(
         for t in range(0, num_frames, stride):
             batch: dict[str, Any] = {
                 "states": torch.from_numpy(ep_data["state"][t])[None],
-                **_pack_dataset_cameras(model, ep_data["images"], cameras, t),
+                **_pack_dataset_cameras(ep_data["images"], cameras, t),
                 "task_descriptions": [prompt],
             }
             with torch.no_grad():
                 actions, _ = model.predict_action_batch(batch, mode="eval")
             valid = min(horizon, actions.shape[1], num_frames - t)
-            preds.append(actions[0].float().cpu().numpy()[:valid, :action_dim])
+            pred = actions[0, :valid].float().cpu().numpy()
+            if pred.shape[-1] != action_dim:
+                raise ValueError(
+                    f"Expected model to decode {action_dim} action dims matching "
+                    f"robot_config_path, got {tuple(actions.shape)}."
+                )
+            preds.append(pred)
             gts.append(ep_data["actions"][t : t + valid, :action_dim])
             steps.append(t)
 
