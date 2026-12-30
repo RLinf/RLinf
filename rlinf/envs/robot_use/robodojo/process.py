@@ -445,10 +445,6 @@ class RoboDojoCohortProcess:
             item["timing"] = timing
         return results
 
-    def ready(self) -> bool:
-        """Confirm construction without touching the scene."""
-        return True
-
     def reset_macro(
         self,
         env_seeds: list[int] | None = None,
@@ -473,11 +469,9 @@ class RoboDojoCohortProcess:
             if encode_png_compress_level is None
             else int(encode_png_compress_level)
         )
-        if encode_png_compress_level is not None:
-            return self._encode_results_in_actor(
-                results, compress, overlay_coord_ruler=overlay_coord_ruler
-            )
-        return results
+        return self._encode_results_in_actor(
+            results, compress, overlay_coord_ruler=overlay_coord_ruler
+        )
 
     def step_macro(
         self,
@@ -551,11 +545,9 @@ class RoboDojoCohortProcess:
             if encode_png_compress_level is None
             else int(encode_png_compress_level)
         )
-        if encode_png_compress_level is not None:
-            return self._encode_results_in_actor(
-                results, compress, overlay_coord_ruler=overlay_coord_ruler
-            )
-        return results
+        return self._encode_results_in_actor(
+            results, compress, overlay_coord_ruler=overlay_coord_ruler
+        )
 
     def query_slot(self, slot: int, request: dict[str, Any]) -> dict[str, Any]:
         """Execute a zero-step read-only sensor query on one cohort slot."""

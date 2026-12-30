@@ -287,7 +287,9 @@ class LiberoEpisodeBackend:
                 self._spec.get("instruction") or mirror_instruction(str(task.language))
             )
             self._done = False
-            self._last_gripper_cmd = "open" if self._reset_gripper_open else "close"
+            # Neutral hold (zero_action[-1] = 0.0 when reset_gripper_open=False)
+            # never commands a closing grasp, so keep initial gripper command "open".
+            self._last_gripper_cmd = "open"
             state, image_data = self._capture_obs()
         except BaseException:
             self.close()

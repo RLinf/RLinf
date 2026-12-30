@@ -48,7 +48,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Hashable
 
-from rlinf.envs.robot_use.overlay import draw_coord_ruler
 from rlinf.envs.robot_use.robodojo.process import (
     UNSTABLE_RESET_ATTEMPTS,
     CohortProcessError,
@@ -56,7 +55,6 @@ from rlinf.envs.robot_use.robodojo.process import (
     build_robodojo_runtime_env_vars,
     build_robodojo_task_config,
     create_curobo_configs,
-    encode_rgb_to_png_b64,
     is_unstable_scene,
     resolve_visible_gpu_selector,
 )
@@ -330,7 +328,9 @@ class _GroupCohortSession:
                 seeds,
                 should_abort=lambda: self.closed or self.open_failed is not None,
             )
-            encoded = await self.pool._encode_macro_results(raw_list)
+            encoded = [
+                _format_macro_result(item, item.get("image_data")) for item in raw_list
+            ]
             async with self.lock:
                 if self.open_failed is None and not self.closed:
                     self.open_results = encoded
@@ -491,7 +491,10 @@ class _GroupCohortSession:
             ]
             try:
                 raw_list = await self.pool._call_cohort_step(cohort, action_vec)
-                encoded = await self.pool._encode_macro_results(raw_list)
+                encoded = [
+                    _format_macro_result(item, item.get("image_data"))
+                    for item in raw_list
+                ]
                 self.pool._stats["completed_steps"] += 1
             except BaseException as exc:
                 err = (
@@ -733,8 +736,7 @@ class RoboDojoGroupCohortPool:
         self._groups: dict[Hashable, _GroupCohortSession] = {}
         self._aborted_group_tokens: dict[tuple[str, str], BaseException] = {}
         self._group_create_lock: asyncio.Lock | None = None
-        self._session_to_group: dict[str, Hashable] = {}
-        self._encode_executor: ThreadPoolExecutor | None = None
+        self._session_to_group: dict[str, _GroupCohortSession] = {}
         self._spawn_executor: ThreadPoolExecutor | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._start_task: asyncio.Task[None] | None = None
@@ -755,10 +757,6 @@ class RoboDojoGroupCohortPool:
     @property
     def total_cohorts(self) -> int:
         return len(self.gpu_ids) * self.cohorts_per_gpu
-
-    @property
-    def total_capacity(self) -> int:
-        return self.total_cohorts * self.cohort_size
 
     def _build_cohort_task_config(
         self, task_name: str, gpu_id: int, cohort_id: str
@@ -1266,7 +1264,7 @@ class RoboDojoGroupCohortPool:
                 if created_new and self._groups.get(barrier_key) is group:
                     self._groups.pop(barrier_key, None)
                 raise
-            self._session_to_group[session_id] = barrier_key
+            self._session_to_group[session_id] = group
 
         try:
             return await group.await_open(
@@ -1283,10 +1281,10 @@ class RoboDojoGroupCohortPool:
         self, session_id: str, query_req: dict[str, Any]
     ) -> dict[str, Any]:
         """Run a zero-step sensor query (``pixel_to_3d`` / ``zoom_crop``) on a slot."""
-        barrier_key = self._session_to_group.get(session_id)
-        if barrier_key is None or barrier_key not in self._groups:
+        group = self._session_to_group.get(session_id)
+        if group is None:
             raise RuntimeError(f"unknown RoboDojo session {session_id!r}")
-        res = await self._groups[barrier_key].query(session_id, query_req)
+        res = await group.query(session_id, query_req)
         self._stats["completed_queries"] += 1
         return res
 
@@ -1294,17 +1292,14 @@ class RoboDojoGroupCohortPool:
         self, session_id: str, action: dict[str, Any]
     ) -> dict[str, Any]:
         """Submit one trajectory's motion command to its group's cohort barrier."""
-        barrier_key = self._session_to_group.get(session_id)
-        if barrier_key is None or barrier_key not in self._groups:
+        group = self._session_to_group.get(session_id)
+        if group is None:
             raise RuntimeError(f"unknown RoboDojo session {session_id!r}")
-        return await self._groups[barrier_key].execute(session_id, action)
+        return await group.execute(session_id, action)
 
     async def close_session(self, session_id: str) -> None:
         """Close one trajectory; release the cohort when the whole group finishes."""
-        barrier_key = self._session_to_group.pop(session_id, None)
-        if barrier_key is None:
-            return
-        group = self._groups.get(barrier_key)
+        group = self._session_to_group.pop(session_id, None)
         if group is not None:
             await group.close_session(session_id)
 
@@ -1320,6 +1315,9 @@ class RoboDojoGroupCohortPool:
             async with self._group_create_lock:
                 if self._groups.get(group.barrier_key) is group:
                     self._groups.pop(group.barrier_key, None)
+                for sid in list(group.session_to_slot):
+                    if self._session_to_group.get(sid) is group:
+                        self._session_to_group.pop(sid, None)
                 if group.open_failed is not None and isinstance(
                     group.barrier_key, tuple
                 ):
@@ -1425,41 +1423,6 @@ class RoboDojoGroupCohortPool:
                 cohort.healthy = False
             raise
 
-    def _get_encode_executor(self) -> ThreadPoolExecutor:
-        if self._encode_executor is None:
-            self._encode_executor = ThreadPoolExecutor(
-                max_workers=min(32, max(4, self.total_cohorts)),
-                thread_name_prefix="robodojo-png",
-            )
-        return self._encode_executor
-
-    async def _encode_macro_results(
-        self, raw_list: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        if raw_list and all("image_data" in item for item in raw_list):
-            return [
-                _format_macro_result(item, item.get("image_data")) for item in raw_list
-            ]
-        loop = asyncio.get_running_loop()
-        executor = self._get_encode_executor()
-
-        def _encode_one(item: dict[str, Any]) -> dict[str, Any]:
-            images = item.get("images")
-            if images:
-                image_data = [
-                    encode_rgb_to_png_b64(
-                        draw_coord_ruler(img) if self.overlay_coord_ruler else img,
-                        compress_level=self.png_compress_level,
-                    )
-                    for img in images
-                ]
-            else:
-                image_data = None
-            return _format_macro_result(item, image_data)
-
-        tasks = [loop.run_in_executor(executor, _encode_one, item) for item in raw_list]
-        return list(await asyncio.gather(*tasks))
-
     def get_stats(self) -> dict[str, int]:
         """Return O(1) pool counters (completed groups/steps/queries, retries, respawns)."""
         return dict(self._stats)
@@ -1494,9 +1457,6 @@ class RoboDojoGroupCohortPool:
         self._bg_tasks.clear()
         for task in bg_tasks:
             task.cancel()
-        if self._encode_executor is not None:
-            self._encode_executor.shutdown(wait=False)
-            self._encode_executor = None
         spawn_executor, self._spawn_executor = self._spawn_executor, None
         return cohorts, start_task, bg_tasks, spawn_executor
 

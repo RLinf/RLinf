@@ -859,8 +859,6 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
         png_compress_level=1,
         cohort=FakeCohort(),
     )
-    # ready() returns True (not None).
-    assert proc.ready() is True
     r0 = proc.reset_macro([0, 0], encode_png_compress_level=1)
     assert len(r0) == 2
     assert r0[0]["budget_left_pct"] == 100
@@ -913,7 +911,6 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
 
 
 def test_robodojo_pool_lifecycle_cancel_group_and_token_abort(monkeypatch):
-    img = np.zeros((32, 32, 3), dtype=np.uint8)
     state0 = _sample_robodojo_state()
 
     with pytest.raises(ValueError, match="total_cohorts"):
@@ -942,7 +939,7 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort(monkeypatch):
             return [
                 {
                     "state": state0,
-                    "images": [img, img, img],
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
                     "instruction": f"task seed {seeds[i]}",
                     "done": False,
                     "reward": 0.0,
@@ -959,7 +956,11 @@ def test_robodojo_pool_lifecycle_cancel_group_and_token_abort(monkeypatch):
             return [
                 {
                     "state": state0,
-                    "images": None if actions[i] is None else [img, img, img],
+                    "image_data": (
+                        None
+                        if actions[i] is None
+                        else ["b64_head", "b64_left", "b64_right"]
+                    ),
                     "instruction": "task",
                     "done": False,
                     "reward": 0.0,
@@ -1297,11 +1298,13 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
     """close() terminates a hung child immediately without blocking on _rpc_lock
     or closing conn out from under the active _call() thread, and cancels the
     exit finalizer once the active borrow releases."""
-    from multiprocessing.connection import Pipe
+    import socket
 
-    from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles
+    from rlinf.envs.robot_use.robodojo.ipc import _ChildHandles, _FramedUnixConnection
 
-    parent_conn, child_conn = Pipe()
+    s_parent, s_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    parent_conn = _FramedUnixConnection(s_parent)
+    child_conn = _FramedUnixConnection(s_child)
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30.0)"],
         start_new_session=True,
@@ -1615,7 +1618,8 @@ def test_robodojo_pool_non_uniform_task_cohort_counts(monkeypatch):
     _patch_cohort_client(monkeypatch, _factory)
 
     async def _run():
-        env = RoboDojoRobotUseEnv(
+        scoped_cls = make_scoped_robodojo_env_cls()
+        env = scoped_cls(
             {
                 "tasks": tasks,
                 "gpu_ids": [0, 1],
@@ -1729,7 +1733,6 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     seen_poll_timeouts: list[float] = []
     responses = iter(
         [
-            ("ok", True),
             ("err", ("UnStableError", "scene unstable")),
             ("ok", [{"done": False}]),
             ("ok", [{"done": False}]),
@@ -1738,23 +1741,21 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     )
 
     class _FakeConn:
-        def send(self, payload: Any) -> None:
-            del payload
+        def send(self, payload: Any, *, timeout_s: float | None = None) -> None:
+            del payload, timeout_s
 
         def poll(self, timeout: float) -> bool:
             seen_poll_timeouts.append(timeout)
             return True
 
-        def recv(self) -> Any:
+        def recv(self, *, timeout_s: float | None = None) -> Any:
+            del timeout_s
             return next(responses)
 
         def close(self) -> None:
             pass
 
     client._handles.set_conn(_FakeConn())
-
-    # ready() returns True when worker returns True.
-    assert client.ready() is True
 
     with pytest.raises(RuntimeError, match="UnStableError"):
         client.reset_macro([0])
@@ -1766,9 +1767,7 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     assert client.step_macro([None]) == [{"done": False}]
     assert client.reset_macro([2]) == [{"done": False}]
 
-    assert seen_poll_timeouts == pytest.approx(
-        [180.0, 1200.0, 1200.0, 180.0, 180.0], abs=1.0
-    )
+    assert seen_poll_timeouts == pytest.approx([1200.0, 1200.0, 180.0, 180.0], abs=1.0)
 
 
 def test_robodojo_progress_score_propagates_through_pool_and_env(monkeypatch):
@@ -2056,7 +2055,6 @@ def test_robodojo_runtime_env_preserves_venv_activate_vars(tmp_path: Path, monke
 
 
 def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain(monkeypatch):
-    img = np.zeros((16, 16, 3), dtype=np.uint8)
     state0 = _sample_robodojo_state()
     spawn_calls = 0
 
@@ -2070,7 +2068,7 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain(monkeypa
             return [
                 {
                     "state": state0,
-                    "images": [img, img, img],
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
                     "instruction": "stack",
                     "done": False,
                     "reward": 0.0,
@@ -2085,7 +2083,9 @@ def test_robodojo_pool_concurrent_start_single_flight_and_cleanup_drain(monkeypa
             return [
                 {
                     "state": state0 if a is not None else None,
-                    "images": [img, img, img] if a is not None else None,
+                    "image_data": (
+                        ["b64_head", "b64_left", "b64_right"] if a is not None else None
+                    ),
                     "done": False,
                     "reward": 0.0,
                     "success": False,
@@ -2178,7 +2178,6 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending(
     )
     validate_tool_command({"tool": "set_gripper", "arm": "both", "state": "open"})
 
-    img = np.zeros((16, 16, 3), dtype=np.uint8)
     state0 = _sample_robodojo_state()
 
     class _StepWorker:
@@ -2187,7 +2186,7 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending(
             return [
                 {
                     "state": state0,
-                    "images": [img, img, img],
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
                     "instruction": "stack",
                     "done": False,
                     "reward": 0.0,
@@ -2202,7 +2201,7 @@ def test_robodojo_malformed_args_fail_single_slot_and_cancel_cleans_pending(
             return [
                 {
                     "state": state0,
-                    "images": [img, img, img],
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
                     "done": False,
                     "reward": 0.0,
                     "success": False,
@@ -2299,7 +2298,8 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
     proc.close(False)
 
     # RoboDojoRobotUseEnv forwards enable_zoom_crop=False into its pool.
-    env = RoboDojoRobotUseEnv(
+    scoped_cls = make_scoped_robodojo_env_cls()
+    env = scoped_cls(
         {
             "tasks": ["stack_bowls"],
             "gpu_ids": [0],
@@ -3522,17 +3522,33 @@ def test_f19_framed_unix_ipc_auth_and_timeout(tmp_path: Path):
 
 def test_pr2117_audit_regressions(tmp_path: Path, monkeypatch):
     """Regression coverage for direct-class multi-env guard, wrapper-script watchdog, concurrent close, and astop cancel."""
-    # 1. Direct RoboDojoRobotUseEnv(total_num_processes > 1) fails fast instead of spawning N private pools;
+    # 1. Direct RoboDojoRobotUseEnv with total_num_processes > 1 OR cohort_size > 1
+    #    fails fast instead of spawning N private pools (F22);
     #    python_interpreter_path acts as a fallback alias for cohort_python.
     with pytest.raises(ValueError, match="robot_use_robodojo"):
         RoboDojoRobotUseEnv(
-            {"tasks": ["stack_bowls"], "gpu_ids": [0], "cohorts_per_gpu": 1},
+            {
+                "tasks": ["stack_bowls"],
+                "gpu_ids": [0],
+                "cohorts_per_gpu": 1,
+                "cohort_size": 1,
+            },
             total_num_processes=4,
+        )
+    with pytest.raises(ValueError, match="robot_use_robodojo"):
+        RoboDojoRobotUseEnv(
+            {
+                "tasks": ["stack_bowls"],
+                "gpu_ids": [0],
+                "cohorts_per_gpu": 1,
+                "cohort_size": 2,
+            }
         )
 
     env_alias = RoboDojoRobotUseEnv(
         {
             "tasks": ["stack_bowls"],
+            "cohort_size": 1,
             "python_interpreter_path": "/opt/rd/bin/python",
         }
     )
@@ -3542,6 +3558,7 @@ def test_pr2117_audit_regressions(tmp_path: Path, monkeypatch):
     env_explicit = RoboDojoRobotUseEnv(
         {
             "tasks": ["stack_bowls"],
+            "cohort_size": 1,
             "cohort_python": "/opt/explicit/bin/python",
             "python_interpreter_path": "/opt/legacy/bin/python",
         }
@@ -3607,15 +3624,16 @@ def test_pr2117_audit_regressions(tmp_path: Path, monkeypatch):
     second_close_done = threading.Event()
 
     class _SlowCloseConn:
-        def send(self, _payload: Any) -> None:
-            pass
+        def send(self, _payload: Any, *, timeout_s: float | None = None) -> None:
+            del timeout_s
 
         def poll(self, _timeout: float) -> bool:
             close_entered.set()
             allow_close_finish.wait(timeout=5.0)
             return False
 
-        def recv(self) -> Any:
+        def recv(self, *, timeout_s: float | None = None) -> Any:
+            del timeout_s
             return ("ok", True)
 
         def close(self) -> None:
@@ -3716,3 +3734,213 @@ def test_pr2117_audit_regressions(tmp_path: Path, monkeypatch):
             allow_respawn.set()
 
     asyncio.run(_run_cancel_astop())
+
+
+def test_f20_detached_group_purges_session_map_and_guards_post_done(monkeypatch):
+    """F20: Releasing one finished sibling purges all group session_ids and post-done calls stay consistent."""
+    state0 = _sample_robodojo_state()
+
+    class _FinishesOnStepWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [_robodojo_step_result(state0) for _ in range(self.cohort_size)]
+
+        def step_macro(self, actions, **_kwargs):
+            del actions
+            return [
+                {
+                    **_robodojo_step_result(state0),
+                    "done": True,
+                    "success": True,
+                    "reward": 1.0,
+                }
+                for _ in range(self.cohort_size)
+            ]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+
+    _patch_cohort_client(
+        monkeypatch, lambda _t, _g, cs, _cfg: _FinishesOnStepWorker(cs)
+    )
+
+    async def _run():
+        scoped_cls = make_scoped_robodojo_env_cls()
+        cfg = {
+            "tasks": ["stack_bowls"],
+            "gpu_ids": [0],
+            "cohorts_per_gpu": 1,
+            "cohort_size": 2,
+        }
+        e0 = scoped_cls(cfg)
+        e1 = scoped_cls(cfg)
+        try:
+            await asyncio.gather(
+                e0.reset(
+                    options={
+                        "task_name": "stack_bowls",
+                        "group_id": "g0",
+                        "group_size": 2,
+                        "session_id": "g0_s0",
+                    }
+                ),
+                e1.reset(
+                    options={
+                        "task_name": "stack_bowls",
+                        "group_id": "g0",
+                        "group_size": 2,
+                        "session_id": "g0_s1",
+                    }
+                ),
+            )
+            (_, _, t0, _, _), (_, _, t1, _, _) = await asyncio.gather(
+                e0.step({"tool": "move_delta", "arm": "left", "dx": 1.0}),
+                e1.step({"tool": "move_delta", "arm": "right", "dx": 1.0}),
+            )
+            assert t0 is True and t1 is True
+
+            # First sibling releases -> detaches group and purges BOTH g0_s0 and g0_s1.
+            await e0.on_release()
+            assert e0.pool._session_to_group == {}
+
+            # Unreleased finished sibling e1 handles post-done query() and step() cleanly.
+            assert await e1.query({"tool": "pixel_to_3d", "points": []}) == {
+                "error": "episode_closed"
+            }
+            _, rew, term, trunc, info = await e1.step(
+                {"tool": "move_delta", "arm": "right", "dx": 1.0}
+            )
+            assert rew == 0.0 and term is False and trunc is True
+            assert info["done"] is True and info["outcome"] == "already_done"
+
+            # Reusing deterministic session_id "g0_s1" on a new rollout succeeds.
+            e2 = scoped_cls(cfg)
+            try:
+                await asyncio.gather(
+                    e0.reset(
+                        options={
+                            "task_name": "stack_bowls",
+                            "group_id": "g1",
+                            "group_size": 2,
+                            "session_id": "g0_s0",
+                        }
+                    ),
+                    e2.reset(
+                        options={
+                            "task_name": "stack_bowls",
+                            "group_id": "g1",
+                            "group_size": 2,
+                            "session_id": "g0_s1",
+                        }
+                    ),
+                )
+            finally:
+                await e2.close()
+        finally:
+            await e0.close()
+            await e1.close()
+
+    asyncio.run(_run())
+
+
+def test_f21_libero_reset_gripper_open_false_does_not_report_holding_object(
+    monkeypatch,
+):
+    """F21: reset_gripper_open=False sends neutral hold (0.0) and must not set _last_gripper_cmd='close'."""
+    import types
+
+    from rlinf.envs.sim.libero import utils as libero_utils
+
+    seen_wait_actions: list[np.ndarray] = []
+
+    class _FakeOffScreenEnv:
+        def __init__(self, **_kwargs) -> None:
+            self.env = SimpleNamespace(
+                sim=SimpleNamespace(
+                    forward=lambda: None, render=lambda *_a, **_kw: None
+                ),
+                robots=[],
+                _get_observations=lambda force_update=True: {
+                    "agentview_image": np.zeros((16, 16, 3), dtype=np.uint8),
+                    "robot0_eye_in_hand_image": np.zeros((16, 16, 3), dtype=np.uint8),
+                    "robot0_eef_pos": np.zeros(3, dtype=np.float64),
+                    "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]),
+                    # ~4.1 cm resting Panda width
+                    "robot0_gripper_qpos": np.array([0.0205, -0.0205]),
+                },
+            )
+
+        def seed(self, _seed: int) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def set_init_state(self, _state: Any) -> None:
+            pass
+
+        def step(self, action: np.ndarray) -> None:
+            seen_wait_actions.append(action.copy())
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSuite:
+        task_suite_names = ["libero_spatial"]
+
+        def get_task(self, _task_id: int) -> Any:
+            return SimpleNamespace(
+                problem_folder="spatial", bddl_file="t0.bddl", language="pick cup"
+            )
+
+        def get_task_init_states(self, _task_id: int) -> list[Any]:
+            return [object()]
+
+    fake_base = types.ModuleType("fake_libero_f21")
+    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
+    fake_envs = types.ModuleType("fake_libero_f21.envs")
+    fake_envs.OffScreenRenderEnv = _FakeOffScreenEnv  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fake_libero_f21", fake_base)
+    monkeypatch.setitem(sys.modules, "fake_libero_f21.envs", fake_envs)
+    monkeypatch.setattr(
+        libero_utils, "ensure_libero_config_before_import", lambda: None
+    )
+    monkeypatch.setattr(libero_utils, "repoint_libero_config", lambda _mod: None)
+    monkeypatch.setattr(libero_utils, "import_libero_module", lambda _name: fake_envs)
+    monkeypatch.setattr(libero_utils, "get_benchmark_overridden", lambda _s: _FakeSuite)
+
+    backend = LiberoEpisodeBackend(
+        {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
+        reset_gripper_open=False,
+        enable_depth_tools=False,
+        num_steps_wait=2,
+    )
+    monkeypatch.setattr(
+        backend,
+        "_capture_obs",
+        lambda: (
+            {
+                "arm": {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 10.0,
+                    "roll": 0.0,
+                    "pitch": 0.0,
+                    "yaw": 0.0,
+                },
+                "gripper": {"width": 4.1},
+            },
+            ["img_a", "img_w"],
+        ),
+    )
+    try:
+        backend.open()
+        assert len(seen_wait_actions) == 2
+        assert all(a[-1] == 0.0 for a in seen_wait_actions)
+        assert backend._last_gripper_cmd == "open"
+        assert infer_gripper_status(4.1, backend._last_gripper_cmd) == "open"
+    finally:
+        backend.close()

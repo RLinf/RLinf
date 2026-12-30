@@ -233,11 +233,12 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._pool = self._pool_holder.acquire(self._cfg)
             self._owns_holder_ref = True
         else:
-            if int(total_num_processes) > 1:
+            cohort_size = int(self._cfg.get("cohort_size", 8))
+            if int(total_num_processes) > 1 or cohort_size > 1:
                 raise ValueError(
-                    "RoboDojoRobotUseEnv requires a shared cohort pool when hosted "
-                    f"with num_envs={int(total_num_processes)}. Use "
-                    'EnvServer.from_name("robot_use_robodojo", ...) '
+                    "RoboDojoRobotUseEnv requires a shared cohort pool when "
+                    f"num_envs={int(total_num_processes)} or cohort_size={cohort_size} > 1. "
+                    'Use EnvServer.from_name("robot_use_robodojo", ...) '
                     "(recommended, supports cluster/python sharding), "
                     "EnvServer(make_scoped_robodojo_env_cls(), ...), or pass a "
                     "shared pool=RoboDojoGroupCohortPool(...) explicitly."
@@ -245,6 +246,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._pool = _build_cohort_pool(self._cfg)
             self._owns_private_pool = True
         self._active_session_id: str | None = None
+        self._done: bool = False
         self._release_generation: int = 0
         self._closed = False
 
@@ -292,6 +294,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             await self._pool.close_session(sid)
             raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled during open.")
 
+        self._done = bool(raw.get("done", False))
         cameras = list(raw.get("cameras") or ROBODOJO_CAMERAS)
         obs = {
             "instruction": raw.get("instruction"),
@@ -315,8 +318,34 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             raise RuntimeError("RoboDojoRobotUseEnv has already been closed.")
         if self._active_session_id is None:
             raise RuntimeError("RoboDojoRobotUseEnv.step() called before reset().")
+        if self._done:
+            return (
+                {
+                    "state": None,
+                    "image_data": None,
+                    "feedback": None,
+                    "budget_left_pct": None,
+                    "cameras": list(ROBODOJO_CAMERAS),
+                },
+                0.0,
+                False,
+                True,
+                {
+                    "done": True,
+                    "success": False,
+                    "outcome": "already_done",
+                    "native_steps": 0,
+                    "remaining_native_budget": None,
+                    "budget_left_pct": None,
+                    "env_end_reason": None,
+                    "progress_score": 0.0,
+                    "task_score": 0.0,
+                    "timing": None,
+                },
+            )
         res = await self._pool.step_session(self._active_session_id, action)
         done = bool(res.get("done", False))
+        self._done = done
         success = bool(res.get("success", False))
         terminated = done and success
         truncated = done and not success
@@ -347,7 +376,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         """Execute a zero-step read-only sensor query (``pixel_to_3d`` / ``zoom_crop``)."""
         if self._closed:
             raise RuntimeError("RoboDojoRobotUseEnv has already been closed.")
-        if self._active_session_id is None:
+        if self._active_session_id is None or self._done:
             return {"error": "episode_closed"}
         return await self._pool.query_session(self._active_session_id, request)
 
@@ -355,6 +384,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
     async def on_release(self) -> None:
         """Close the active trajectory in the cohort pool, waking waiting siblings."""
         self._release_generation += 1
+        self._done = False
         sid = self._active_session_id
         self._active_session_id = None
         if sid is not None:

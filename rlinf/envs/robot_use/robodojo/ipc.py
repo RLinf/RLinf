@@ -547,10 +547,7 @@ class SubprocessCohortClient:
                 phase = f"{method}()[cold]" if is_cold_reset else f"{method}()"
                 deadline = time.monotonic() + timeout_s
                 try:
-                    if isinstance(conn, _FramedUnixConnection):
-                        conn.send((method, args, kwargs), timeout_s=timeout_s)
-                    else:
-                        conn.send((method, args, kwargs))
+                    conn.send((method, args, kwargs), timeout_s=timeout_s)
                     remaining = max(0.0, deadline - time.monotonic())
                     if not conn.poll(remaining):
                         if not self._handles.is_closed:
@@ -561,12 +558,9 @@ class SubprocessCohortClient:
                             f"RoboDojo cohort process timed out after "
                             f"{timeout_s:.1f}s during {phase}"
                         )
-                    if isinstance(conn, _FramedUnixConnection):
-                        status, payload = conn.recv(
-                            timeout_s=max(1.0, deadline - time.monotonic())
-                        )
-                    else:
-                        status, payload = conn.recv()
+                    status, payload = conn.recv(
+                        timeout_s=max(1.0, deadline - time.monotonic())
+                    )
                 except CohortProcessError:
                     raise
                 except (TimeoutError, socket.timeout) as exc:
@@ -594,9 +588,6 @@ class SubprocessCohortClient:
             if exc_type == "UnStableError":
                 raise RuntimeError(f"UnStableError: {msg}")
             raise RuntimeError(f"{exc_type}: {msg}")
-
-    def ready(self) -> bool:
-        return bool(self._call("ready"))
 
     def reset_macro(
         self,
@@ -648,16 +639,9 @@ class SubprocessCohortClient:
                     and proc.poll() is None
                 ):
                     with contextlib.suppress(Exception):
-                        if isinstance(conn, _FramedUnixConnection):
-                            conn.send(
-                                ("close", (bool(clear_cache),), {}), timeout_s=5.0
-                            )
-                            if conn.poll(5.0):
-                                conn.recv(timeout_s=5.0)
-                        else:
-                            conn.send(("close", (bool(clear_cache),), {}))
-                            if conn.poll(5.0):
-                                conn.recv()
+                        conn.send(("close", (bool(clear_cache),), {}), timeout_s=5.0)
+                        if conn.poll(5.0):
+                            conn.recv(timeout_s=5.0)
             finally:
                 self._handles.terminate_process()
                 self._handles.release_owner()
