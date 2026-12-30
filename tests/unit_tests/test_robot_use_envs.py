@@ -2443,3 +2443,339 @@ def test_cohort_session_execute_shields_cancel_cleanup_on_double_cancel():
         assert 0 not in session.pending_actions
 
     asyncio.run(_run())
+
+
+def test_robodojo_deferred_release_does_not_abort_reused_group_id():
+    """F9: Deferred cohort return after cancelled reset_macro must not abort a new group reusing group_id."""
+
+    async def _run():
+        wave1_entered = threading.Event()
+        release_wave1 = threading.Event()
+        reset_calls = 0
+
+        class _BlockingResetWorker:
+            def __init__(self, cohort_size: int) -> None:
+                self.cohort_size = cohort_size
+                self.closed = False
+
+            def ready(self) -> bool:
+                return not self.closed
+
+            def reset_macro(
+                self,
+                env_seeds: list[int] | None = None,
+                *,
+                encode_png_compress_level: int | None = None,
+                overlay_coord_ruler: bool | None = None,
+            ) -> list[dict[str, Any]]:
+                nonlocal reset_calls
+                del env_seeds, encode_png_compress_level, overlay_coord_ruler
+                reset_calls += 1
+                call_idx = reset_calls
+                if call_idx == 1:
+                    wave1_entered.set()
+                    release_wave1.wait(timeout=5.0)
+                return [
+                    {
+                        "instruction": f"call-{call_idx}",
+                        "state": {"x": 0.0},
+                        "image_data": ["a"],
+                        "cameras": list(ROBODOJO_CAMERAS),
+                        "budget_left_pct": 100,
+                    }
+                    for _ in range(self.cohort_size)
+                ]
+
+            def close(self, clear_cache: bool = False) -> None:
+                del clear_cache
+                self.closed = True
+
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=2,
+            actor_factory=lambda _t, _g, cs, _cfg: _BlockingResetWorker(cs),
+        )
+        await pool.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g0", "group_size": 2}
+            w1_0 = asyncio.create_task(pool.open_session("w1_0", spec))
+            w1_1 = asyncio.create_task(pool.open_session("w1_1", spec))
+            assert await asyncio.to_thread(wave1_entered.wait, 2.0)
+
+            # Cancel wave 1 while its reset_macro() thread is still in flight.
+            w1_0.cancel()
+            w1_1.cancel()
+            await asyncio.gather(w1_0, w1_1, return_exceptions=True)
+
+            # Start wave 2 reusing the exact same group_id="g0" while wave 1's
+            # background worker thread is still holding cohort 0.
+            w2_0 = asyncio.create_task(pool.open_session("w2_0", spec))
+            await asyncio.sleep(0.02)
+
+            # Unblock wave 1 so _end_worker_op() runs while wave 2 is waiting on barrier.
+            release_wave1.set()
+            await asyncio.sleep(0.05)
+
+            # Complete wave 2 barrier; wave 2 must succeed without being aborted by wave 1.
+            w2_1 = asyncio.create_task(pool.open_session("w2_1", spec))
+            res0, res1 = await asyncio.wait_for(asyncio.gather(w2_0, w2_1), timeout=3.0)
+            assert res0["instruction"] == "call-2"
+            assert res1["instruction"] == "call-2"
+
+            await asyncio.gather(pool.close_session("w2_0"), pool.close_session("w2_1"))
+            assert pool._idle_by_task["stack_bowls"].qsize() == 2
+            assert pool._groups == {}
+        finally:
+            release_wave1.set()
+            await pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_multishard_sibling_abort_releases_all_pool_entries():
+    """F10: Multi-shard sibling abort must leave closed=False so sibling close_session drains pool tables."""
+
+    async def _run():
+        fail_first = True
+
+        class _FlakyResetWorker:
+            def __init__(self, cohort_size: int) -> None:
+                self.cohort_size = cohort_size
+                self.closed = False
+
+            def ready(self) -> bool:
+                return not self.closed
+
+            def reset_macro(
+                self,
+                env_seeds: list[int] | None = None,
+                *,
+                encode_png_compress_level: int | None = None,
+                overlay_coord_ruler: bool | None = None,
+            ) -> list[dict[str, Any]]:
+                nonlocal fail_first
+                del env_seeds, encode_png_compress_level, overlay_coord_ruler
+                if fail_first:
+                    fail_first = False
+                    raise RuntimeError("shard-0 reset boom")
+                return [
+                    {
+                        "instruction": "ok",
+                        "state": {"x": 0.0},
+                        "image_data": ["a"],
+                        "cameras": list(ROBODOJO_CAMERAS),
+                        "budget_left_pct": 100,
+                    }
+                    for _ in range(self.cohort_size)
+                ]
+
+            def close(self, clear_cache: bool = False) -> None:
+                del clear_cache
+                self.closed = True
+
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=2,
+            cohort_size=2,
+            actor_factory=lambda _t, _g, cs, _cfg: _FlakyResetWorker(cs),
+        )
+        await pool.start()
+        try:
+            spec = {"task_name": "stack_bowls", "group_id": "g1", "group_size": 4}
+            # Shard 0 gets s0+s1 (fails reset_macro); shard 1 gets s2 (waits on barrier).
+            t0 = asyncio.create_task(pool.open_session("s0", spec))
+            t1 = asyncio.create_task(pool.open_session("s1", spec))
+            t2 = asyncio.create_task(pool.open_session("s2", spec))
+            results = await asyncio.wait_for(
+                asyncio.gather(t0, t1, t2, return_exceptions=True),
+                timeout=3.0,
+            )
+            assert all(isinstance(r, RuntimeError) for r in results)
+
+            # All multi-shard pool tables must be completely drained with no leaked shard 1.
+            assert pool._groups == {}
+            assert pool._group_assigned_total == {}
+            assert pool._group_expected_total == {}
+            assert pool._idle_by_task["stack_bowls"].qsize() == 2
+
+            # Reusing the same group_id="g1" on a fresh wave must succeed cleanly.
+            wave2 = await asyncio.wait_for(
+                asyncio.gather(
+                    pool.open_session("n0", spec),
+                    pool.open_session("n1", spec),
+                    pool.open_session("n2", spec),
+                    pool.open_session("n3", spec),
+                ),
+                timeout=3.0,
+            )
+            assert all(r["instruction"] == "ok" for r in wave2)
+            await asyncio.gather(
+                *(pool.close_session(sid) for sid in ("n0", "n1", "n2", "n3"))
+            )
+            assert pool._groups == {}
+            assert pool._group_assigned_total == {}
+            assert pool._group_expected_total == {}
+        finally:
+            await pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_subprocess_cohort_parent_death_watchdog_and_pgid_reap(tmp_path: Path):
+    """F11: Worker exits on parent SIGKILL via watch_parent_death, and _terminate_proc reaps surviving PGID."""
+    import os
+    import signal
+
+    from rlinf.envs.sandbox.base import ProcessGroupMixin
+
+    # 1. Verify _terminate_proc reaps surviving grandchildren even after direct child exits.
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    launcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib, subprocess, sys; "
+                "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid))"
+            ),
+        ],
+        start_new_session=True,
+    )
+    launcher.wait(timeout=5.0)
+    assert launcher.poll() is not None
+    gc_pid = int(grandchild_pid_file.read_text().strip())
+    # Grandchild is still alive in launcher's PGID before _terminate_proc runs.
+    assert not ProcessGroupMixin._pid_dead(gc_pid)
+    SubprocessCohortClient._terminate_proc(launcher, tmp_path / "unused.sock")
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not ProcessGroupMixin._pid_dead(gc_pid):
+        time.sleep(0.05)
+    assert ProcessGroupMixin._pid_dead(gc_pid), (
+        f"Grandchild pid={gc_pid} survived _terminate_proc()"
+    )
+
+    # 2. Verify _worker_main --parent-pid exits when parent is SIGKILLed.
+    from rlinf.envs.robot_use.robodojo.process import _AUTHKEY_ENV_VAR
+
+    child_pid_file = tmp_path / "child.pid"
+    connected_file = tmp_path / "connected"
+    sock_path = tmp_path / "parent_watch.sock"
+    parent_script = (
+        "import os, pathlib, secrets, subprocess, sys, time; "
+        "from multiprocessing.connection import Listener; "
+        f"sock = {str(sock_path)!r}; "
+        "auth = secrets.token_hex(16); "
+        "lst = Listener(sock, family='AF_UNIX', authkey=bytes.fromhex(auth)); "
+        f"env = dict(os.environ); env[{_AUTHKEY_ENV_VAR!r}] = auth; "
+        "child = subprocess.Popen([sys.executable, '-m', 'rlinf.envs.robot_use.robodojo.process', "
+        "'--socket', sock, '--parent-pid', str(os.getpid())], env=env, start_new_session=True); "
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid)); "
+        "conn = lst.accept(); "
+        f"pathlib.Path({str(connected_file)!r}).write_text('ok'); "
+        "time.sleep(30)"
+    )
+    parent = subprocess.Popen([sys.executable, "-c", parent_script])
+    try:
+        wait_dl = time.monotonic() + 10.0
+        while not connected_file.exists() and time.monotonic() < wait_dl:
+            time.sleep(0.05)
+        assert connected_file.exists(), "Cohort child failed to connect to parent"
+        child_pid = int(child_pid_file.read_text().strip())
+        assert not ProcessGroupMixin._pid_dead(child_pid)
+
+        # SIGKILL the parent: child must terminate itself via watch_parent_death.
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5.0)
+
+        reap_dl = time.monotonic() + 3.0
+        while time.monotonic() < reap_dl and not ProcessGroupMixin._pid_dead(child_pid):
+            time.sleep(0.05)
+        assert ProcessGroupMixin._pid_dead(child_pid), (
+            f"Orphan cohort child pid={child_pid} stayed alive after parent SIGKILL"
+        )
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=2.0)
+
+
+def test_libero_atomic_config_repoint_is_concurrent_safe(tmp_path: Path):
+    """F12: Concurrent workers against empty or stale LIBERO_CONFIG_PATH never truncate config.yaml."""
+    fake_site = tmp_path / "site"
+    pkg_dir = fake_site / "libero" / "libero"
+    pkg_dir.mkdir(parents=True)
+    (fake_site / "libero" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text(
+        "import os, yaml\n"
+        "libero_config_path = os.environ.get('LIBERO_CONFIG_PATH', os.path.expanduser('~/.libero'))\n"
+        "config_file = os.path.join(libero_config_path, 'config.yaml')\n"
+        "def get_default_path_dict(custom_location=None):\n"
+        "    root = custom_location or os.path.dirname(os.path.abspath(__file__))\n"
+        "    return {\n"
+        "        'benchmark_root': root,\n"
+        "        'bddl_files': os.path.join(root, 'bddl_files'),\n"
+        "        'init_states': os.path.join(root, 'init_files'),\n"
+        "        'datasets': os.path.join(root, '../datasets'),\n"
+        "        'assets': os.path.join(root, 'assets'),\n"
+        "    }\n"
+        "def set_libero_default_path(custom_location=None):\n"
+        "    os.makedirs(libero_config_path, exist_ok=True)\n"
+        "    with open(config_file, 'w') as f:\n"
+        "        yaml.dump(get_default_path_dict(custom_location), f)\n"
+        "def get_libero_path(query_key):\n"
+        "    with open(config_file, 'r') as f:\n"
+        "        cfg = dict(yaml.load(f.read(), Loader=yaml.FullLoader))\n"
+        "    return cfg[query_key]\n"
+        "if not os.path.exists(config_file):\n"
+        "    set_libero_default_path()\n",
+        encoding="utf-8",
+    )
+
+    cfg_dir = tmp_path / "libero_cfg"
+    import os
+
+    expected_root = os.path.abspath(str(pkg_dir))
+    worker_code = (
+        "import importlib, os, sys; "
+        f"sys.path.insert(0, {str(fake_site)!r}); "
+        "from rlinf.envs.sim.libero.utils import ensure_libero_config_before_import, repoint_libero_config; "
+        "ensure_libero_config_before_import(); "
+        "mod = importlib.import_module('libero.libero'); "
+        "repoint_libero_config(mod); "
+        "assert os.path.realpath(mod.get_libero_path('benchmark_root')) == "
+        f"os.path.realpath({expected_root!r}); "
+        "assert mod.get_libero_path('bddl_files').endswith('bddl_files')"
+    )
+
+    env = dict(os.environ)
+    env["LIBERO_CONFIG_PATH"] = str(cfg_dir)
+
+    # Test both missing config.yaml and stale config.yaml across 12 concurrent processes.
+    for setup_stale in (False, True):
+        if setup_stale:
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "config.yaml").write_text(
+                "benchmark_root: /stale/other/venv\n", encoding="utf-8"
+            )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(12)
+        ]
+        failures = []
+        for p in procs:
+            _out, err = p.communicate(timeout=15.0)
+            if p.returncode != 0:
+                failures.append((p.returncode, err))
+        assert not failures, (
+            f"Concurrent LIBERO config init failed (stale={setup_stale}): {failures}"
+        )

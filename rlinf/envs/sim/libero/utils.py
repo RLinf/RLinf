@@ -16,12 +16,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import math
 import os
 import sys
 from importlib import import_module
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Union
+from uuid import uuid4
 
 import numpy as np
 
@@ -39,6 +43,122 @@ def get_libero_type() -> str:
 
 
 libero_type = get_libero_type()
+
+
+def _libero_candidate_base_packages() -> tuple[str, ...]:
+    current_type = get_libero_type()
+    if current_type in ("pro", "plus"):
+        variant = f"libero{current_type}"
+        return (f"{variant}.{variant}", "libero.libero")
+    return ("libero.libero", "liberopro.liberopro", "liberoplus.liberoplus")
+
+
+def _atomic_write_libero_config(
+    cfg_path: Path,
+    installed_root: str,
+    *,
+    default_paths: dict[str, str] | None = None,
+) -> None:
+    """Atomically write LIBERO's ``config.yaml`` using a temp file and ``os.replace``."""
+    import yaml
+
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    paths = (
+        dict(default_paths)
+        if default_paths is not None
+        else {
+            "benchmark_root": installed_root,
+            "bddl_files": os.path.join(installed_root, "bddl_files"),
+            "init_states": os.path.join(installed_root, "init_files"),
+            "datasets": os.path.join(installed_root, "../datasets"),
+            "assets": os.path.join(installed_root, "assets"),
+        }
+    )
+    tmp_path = cfg_path.with_name(
+        f".{cfg_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp_path.write_text(
+            yaml.safe_dump(paths, sort_keys=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cfg_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+
+
+def _read_libero_benchmark_root(cfg_path: Path) -> str | None:
+    import yaml
+
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(raw, dict):
+        val = raw.get("benchmark_root")
+        return str(val) if val is not None else None
+    return None
+
+
+def ensure_libero_config_before_import() -> None:
+    """Atomically ensure ``config.yaml`` points at the installed LIBERO before import.
+
+    Upstream ``libero.libero`` writes ``config.yaml`` via non-atomic
+    ``open(..., "w")`` at import time if the file is missing, which races when
+    multiple ``ProcessSandbox`` workers start concurrently against a fresh or
+    stale ``LIBERO_CONFIG_PATH``. Locating the package via ``find_spec`` lets us
+    write a complete config atomically before ``libero.libero`` runs.
+    """
+    cfg_dir = os.environ.get("LIBERO_CONFIG_PATH") or os.path.expanduser("~/.libero")
+    cfg_path = Path(cfg_dir) / "config.yaml"
+    for package in _libero_candidate_base_packages():
+        if package in sys.modules:
+            repoint_libero_config(sys.modules[package])
+            return
+        try:
+            spec = importlib.util.find_spec(package)
+        except (ImportError, ValueError, ModuleNotFoundError):
+            spec = None
+        if spec is None or not spec.origin:
+            continue
+        installed_root = os.path.dirname(os.path.abspath(spec.origin))
+        if _read_libero_benchmark_root(cfg_path) != installed_root:
+            _atomic_write_libero_config(cfg_path, installed_root)
+        return
+
+
+def repoint_libero_config(libero_module: ModuleType) -> None:
+    """Atomically point LIBERO's cached config at the package that is actually installed.
+
+    LIBERO writes absolute paths into a config file under ``$HOME`` (or
+    ``$LIBERO_CONFIG_PATH``) the first time it is imported and afterwards only
+    reads it back, so a config left by another venv silently redirects asset and
+    init-state lookups. Writing via a temp file + ``os.replace`` prevents
+    concurrent worker processes from truncating each other's reads.
+    """
+    installed_root = os.path.dirname(os.path.abspath(libero_module.__file__))
+    try:
+        configured_root = libero_module.get_libero_path("benchmark_root")
+    except Exception:
+        configured_root = None
+    if configured_root == installed_root:
+        return
+
+    config_file = getattr(libero_module, "config_file", None)
+    if isinstance(config_file, (str, os.PathLike)) and str(config_file):
+        get_defaults = getattr(libero_module, "get_default_path_dict", None)
+        default_paths = (
+            dict(get_defaults(installed_root)) if callable(get_defaults) else None
+        )
+        _atomic_write_libero_config(
+            Path(config_file), installed_root, default_paths=default_paths
+        )
+        return
+
+    libero_module.set_libero_default_path(installed_root)
 
 
 def import_libero_module(module_name: str) -> ModuleType:

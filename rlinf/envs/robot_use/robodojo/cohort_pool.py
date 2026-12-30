@@ -174,16 +174,17 @@ class _GroupCohortSession:
     active_worker_ops: int = 0
     stepping: bool = False
     closed: bool = False
+    detached: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def _end_worker_op(self) -> None:
-        should_release = False
+        should_return = False
         async with self.lock:
             self.active_worker_ops = max(0, self.active_worker_ops - 1)
             if self.closed and self.active_worker_ops == 0 and self.cohort is not None:
-                should_release = True
-        if should_release:
-            await self.pool._release_group(self)
+                should_return = True
+        if should_return:
+            await self.pool._return_group_cohort(self)
 
     async def join_and_open(
         self,
@@ -366,12 +367,12 @@ class _GroupCohortSession:
             self.open_event.set()
 
     async def _reclaim_orphan_cohort_if_closed(self) -> None:
-        should_release = False
+        should_return = False
         async with self.lock:
             if self.closed and self.active_worker_ops == 0 and self.cohort is not None:
-                should_release = True
-        if should_release:
-            await self.pool._release_group(self)
+                should_return = True
+        if should_return:
+            await self.pool._return_group_cohort(self)
 
     async def query(self, session_id: str, query_req: dict[str, Any]) -> dict[str, Any]:
         """Execute a zero-step read-only sensor query without touching the step barrier."""
@@ -547,9 +548,13 @@ class _GroupCohortSession:
                         f"(session {session_id!r} cancelled)"
                     )
                     trigger_open_abort = True
-                    if not self.alive_slots and not self.closed:
-                        self.closed = True
-                        release_cohort = True
+                if (
+                    not self.alive_slots
+                    and not self.closed
+                    and (trigger_open_abort or self.open_failed is not None)
+                ):
+                    self.closed = True
+                    release_cohort = True
             else:
                 self.alive_slots.discard(slot)
                 fut = self.pending_futures.pop(slot, None)
@@ -597,9 +602,15 @@ class _GroupCohortSession:
         if release_cohort:
             await self.pool._release_group(self)
 
-    def abort_waiters(self, exc: BaseException) -> None:
-        """Synchronously fail all pending waiters during pool shutdown or sibling abort."""
-        self.closed = True
+    def abort_waiters(self, exc: BaseException, *, close: bool = True) -> None:
+        """Synchronously fail all pending waiters during pool shutdown or sibling abort.
+
+        Pass ``close=False`` for sibling aborts so waiting sessions still drain
+        ``alive_slots`` through ``close_session()`` and trigger ``_release_group()``
+        to remove this shard from pool tables.
+        """
+        if close:
+            self.closed = True
         if not self.opened and self.open_failed is None:
             self.open_failed = exc
         if self._acquire_task is not None and not self._acquire_task.done():
@@ -1311,32 +1322,54 @@ class RoboDojoGroupCohortPool:
 
     async def _release_group(self, group: _GroupCohortSession) -> None:
         assert self._group_create_lock is not None
-        siblings_to_abort: list[_GroupCohortSession] = []
-        async with self._group_create_lock:
-            if self._groups.get(group.sub_key) is group:
-                self._groups.pop(group.sub_key, None)
-            if group.open_failed is not None:
-                if isinstance(group.barrier_key, tuple):
-                    self._aborted_group_tokens[group.barrier_key] = group.open_failed
-                    while len(self._aborted_group_tokens) > 4096:
-                        oldest = next(iter(self._aborted_group_tokens))
-                        self._aborted_group_tokens.pop(oldest, None)
-                siblings_to_abort = [
-                    other
-                    for (bk, _), other in self._groups.items()
-                    if bk == group.barrier_key and not other.opened
-                ]
-            has_active_shards = any(bk == group.barrier_key for bk, _ in self._groups)
-            assigned_total = self._group_assigned_total.get(group.barrier_key, 0)
-            expected_total = self._group_expected_total.get(group.barrier_key, 0)
-            if not has_active_shards and (
-                assigned_total >= expected_total or group.open_failed is not None
-            ):
-                self._group_assigned_total.pop(group.barrier_key, None)
-                self._group_expected_total.pop(group.barrier_key, None)
-        if siblings_to_abort and group.open_failed is not None:
-            for other in siblings_to_abort:
-                other.abort_waiters(group.open_failed)
+        should_detach = False
+        async with group.lock:
+            if not group.detached:
+                group.detached = True
+                should_detach = True
+
+        if should_detach:
+            siblings_to_abort: list[_GroupCohortSession] = []
+            async with self._group_create_lock:
+                if self._groups.get(group.sub_key) is group:
+                    self._groups.pop(group.sub_key, None)
+                if group.open_failed is not None:
+                    if isinstance(group.barrier_key, tuple):
+                        self._aborted_group_tokens[group.barrier_key] = (
+                            group.open_failed
+                        )
+                        while len(self._aborted_group_tokens) > 4096:
+                            oldest = next(iter(self._aborted_group_tokens))
+                            self._aborted_group_tokens.pop(oldest, None)
+                    siblings_to_abort = [
+                        other
+                        for (bk, _), other in self._groups.items()
+                        if bk == group.barrier_key and not other.opened
+                    ]
+                has_active_shards = any(
+                    bk == group.barrier_key for bk, _ in self._groups
+                )
+                assigned_total = self._group_assigned_total.get(group.barrier_key, 0)
+                expected_total = self._group_expected_total.get(group.barrier_key, 0)
+                if not has_active_shards and (
+                    assigned_total >= expected_total or group.open_failed is not None
+                ):
+                    self._group_assigned_total.pop(group.barrier_key, None)
+                    self._group_expected_total.pop(group.barrier_key, None)
+            if siblings_to_abort and group.open_failed is not None:
+                empty_siblings: list[_GroupCohortSession] = []
+                for other in siblings_to_abort:
+                    other.abort_waiters(group.open_failed, close=False)
+                    async with other.lock:
+                        if not other.alive_slots and not other.closed:
+                            other.closed = True
+                            empty_siblings.append(other)
+                for other in empty_siblings:
+                    await self._release_group(other)
+
+        await self._return_group_cohort(group)
+
+    async def _return_group_cohort(self, group: _GroupCohortSession) -> None:
         async with group.lock:
             if group.active_worker_ops > 0:
                 # Defer returning cohort until the in-flight worker thread finishes.

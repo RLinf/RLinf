@@ -38,6 +38,12 @@ def load_robot_use_libero(_env_cfg: Any = None) -> type[Any]:
     from rlinf.envs.process import ProcessConfig
 
     ProcessConfig.apply_software_render_env("opengl")
+    try:
+        from rlinf.envs.sim.libero.utils import ensure_libero_config_before_import
+
+        ensure_libero_config_before_import()
+    except Exception:
+        pass
     from rlinf.envs.robot_use.libero.env import LiberoRobotUseEnv
 
     return LiberoRobotUseEnv

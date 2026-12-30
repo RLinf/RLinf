@@ -27,6 +27,7 @@ import contextlib
 import errno
 import faulthandler
 import logging
+import multiprocessing.util
 import os
 import secrets
 import signal
@@ -747,6 +748,15 @@ class SubprocessCohortClient:
         if len(str(sock_path).encode("utf-8")) >= 100 and Path("/tmp").is_dir():
             sock_path = Path("/tmp") / sock_name
         self._sock_path = sock_path
+        self._live_handles: list[Any] = [None, None, self._sock_path]
+        # Reap the isolated child process group on GC or interpreter exit even
+        # if close() is never called explicitly.
+        self._exit_finalizer = multiprocessing.util.Finalize(
+            self,
+            self._finalize_child_handles,
+            args=(self._state_lock, self._live_handles),
+            exitpriority=0,
+        )
         authkey_hex = secrets.token_hex(16)
         authkey = bytes.fromhex(authkey_hex)
 
@@ -772,17 +782,22 @@ class SubprocessCohortClient:
             _sanitize_vulkan_icd_env(child_env)
             child_env[_AUTHKEY_ENV_VAR] = authkey_hex
 
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     py_exe,
                     "-m",
                     "rlinf.envs.robot_use.robodojo.process",
                     "--socket",
                     str(self._sock_path),
+                    "--parent-pid",
+                    str(os.getpid()),
                 ],
                 env=child_env,
                 start_new_session=True,
             )
+            with self._state_lock:
+                self._proc = proc
+                self._live_handles[1] = proc
 
             deadline = time.monotonic() + float(startup_timeout_s)
             conn = None
@@ -804,7 +819,9 @@ class SubprocessCohortClient:
                     conn = listener.accept()
                 except socket.timeout:
                     continue
-            self._conn = conn
+            with self._state_lock:
+                self._conn = conn
+                self._live_handles[0] = conn
             self._conn.send(
                 (
                     "init",
@@ -896,14 +913,34 @@ class SubprocessCohortClient:
             proc = self._proc
             self._conn = None
             self._proc = None
+            live = getattr(self, "_live_handles", None)
+            if live is not None:
+                live[0] = None
+                live[1] = None
             self._closed = True
         return conn, proc
+
+    @classmethod
+    def _finalize_child_handles(
+        cls,
+        state_lock: threading.Lock,
+        live_handles: list[Any],
+    ) -> None:
+        with state_lock:
+            conn = live_handles[0]
+            proc = live_handles[1]
+            sock_path = live_handles[2]
+            live_handles[0] = None
+            live_handles[1] = None
+        cls._terminate_handles(conn, proc, sock_path)
 
     @staticmethod
     def _terminate_proc(
         proc: subprocess.Popen[bytes] | None,
         sock_path: Path,
     ) -> None:
+        from rlinf.envs.sandbox.base import ProcessGroupMixin
+
         if proc is not None:
             pid = proc.pid
             try:
@@ -915,11 +952,11 @@ class SubprocessCohortClient:
                     proc.wait(timeout=5.0)
             except Exception:
                 with contextlib.suppress(Exception):
-                    try:
-                        os.killpg(pid, signal.SIGKILL)
-                    except OSError:
-                        proc.kill()
+                    ProcessGroupMixin.terminate_pgid(pid)
                     proc.wait(timeout=2.0)
+            # Unconditionally reap surviving grandchildren left in the child's
+            # session even if the direct child process already exited.
+            ProcessGroupMixin.terminate_pgid(pid)
         with contextlib.suppress(OSError):
             if sock_path.exists():
                 sock_path.unlink()
@@ -1065,17 +1102,25 @@ class SubprocessCohortClient:
                     self._closed = True
                     proc = self._proc
                     self._proc = None
+                    live = getattr(self, "_live_handles", None)
+                    if live is not None:
+                        live[1] = None
                     # If _call() has already exited its IPC finally block while
                     # still holding _rpc_lock to return, close() owns _conn.
                     conn = None if self._in_rpc else self._conn
                     if not self._in_rpc:
                         self._conn = None
+                        if live is not None:
+                            live[0] = None
                 # Terminate the child process first so peer EOF unblocks any
                 # active _call() thread, then close conn if close() took ownership.
                 self._terminate_handles(conn, proc, self._sock_path)
         finally:
             if acquired_rpc:
                 self._rpc_lock.release()
+                finalizer = getattr(self, "_exit_finalizer", None)
+                if finalizer is not None:
+                    finalizer.cancel()
 
 
 def _register_hang_dump_signal_handler() -> None:
@@ -1089,9 +1134,16 @@ def _register_hang_dump_signal_handler() -> None:
             faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
 
 
-def _worker_main(socket_path: str) -> None:
+def _worker_main(socket_path: str, parent_pid: int | None = None) -> None:
     """Main-thread IPC loop for one ``RoboDojoCohortProcess`` child worker."""
     _register_hang_dump_signal_handler()
+    parent_watch: threading.Event | None = None
+    if parent_pid is not None:
+        from rlinf.envs.sandbox.base import ProcessGroupMixin
+
+        parent_watch = ProcessGroupMixin.watch_parent_death(parent_pid, kill_group=True)
+        if parent_watch is None:
+            return
     authkey_hex = os.environ.pop(_AUTHKEY_ENV_VAR, "")
     if not authkey_hex:
         raise RuntimeError(f"Missing {_AUTHKEY_ENV_VAR} for cohort worker")
@@ -1136,6 +1188,8 @@ def _worker_main(socket_path: str) -> None:
             except Exception as exc:
                 conn.send(("err", (type(exc).__name__, str(exc))))
     finally:
+        if parent_watch is not None:
+            parent_watch.set()
         if worker is not None:
             with contextlib.suppress(Exception):
                 worker.close(False)
@@ -1146,5 +1200,11 @@ def _worker_main(socket_path: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="RLinf RoboDojo cohort worker")
     parser.add_argument("--socket", required=True, help="AF_UNIX IPC socket path")
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=None,
+        help="Parent PID to watch; terminate process group if parent dies.",
+    )
     parsed = parser.parse_args()
-    _worker_main(parsed.socket)
+    _worker_main(parsed.socket, parent_pid=parsed.parent_pid)
