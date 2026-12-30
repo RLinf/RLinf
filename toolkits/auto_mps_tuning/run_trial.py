@@ -41,9 +41,10 @@ from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
 from rlinf.utils.placement import EmbodiedComponentPlacement  # noqa: E402
 from rlinf.workers.env.env_worker import EnvWorker  # noqa: E402
 from rlinf.workers.rollout.utils import get_rollout_backend_worker  # noqa: E402
-
-WARMUP_WINDOWS_ENV = "RLINF_MPS_TRIAL_WARMUP_WINDOWS"
-MEASURE_WINDOWS_ENV = "RLINF_MPS_TRIAL_MEASURE_WINDOWS"
+from toolkits.auto_mps_tuning import (  # noqa: E402
+    MEASURE_WINDOWS_ENV,
+    WARMUP_WINDOWS_ENV,
+)
 
 
 class CalibrationRunner(EmbodiedRunner):

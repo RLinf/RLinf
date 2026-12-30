@@ -253,6 +253,27 @@ def test_mps_prerequisites(monkeypatch):
         nvidia_mps.check_mps_prerequisites(gpu_indices=(2,))
 
 
+def test_tuning_cli_path_and_budget(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "configs").mkdir()
+    options, args = tuning.parse_tuning_cli_args(
+        ["-cp", "configs", "--window-chunks=none", "--trial-timeout-s", "0.5"]
+    )
+    assert args == ["--config-path", str(tmp_path / "configs")]
+    assert options == {"window_chunks": None, "trial_timeout_s": 0.5}
+    defaults = tuning.validate_auto_tuning(_base_cfg())[0]
+    assert defaults["window_chunks"] == 4
+    for invalid in (
+        {"min_percentage": 100},
+        {"measure_windows": 0},
+        {"warmup_windows": True},
+        {"window_chunks": 0},
+        {"trial_timeout_s": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            tuning.validate_auto_tuning(_base_cfg(), invalid)
+
+
 def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
     """Verify CLI flags, guards, per-run preservation, outcomes, and reproducible YAML output."""
     overrides, hydra_args = tuning.parse_tuning_cli_args(
@@ -378,12 +399,16 @@ def test_cli_args_and_tune_config_flows(monkeypatch, tmp_path):
         ("p1_oom", "mps_tuned"),
     ):
         monkeypatch.setenv("STUB_MODE", mode)
-        assert (
-            tuning.tune_config(
-                scoped, log_dir=tmp_path, trial_script=stub, tuning_overrides=fast
-            )["reason"]
-            == expected
+        result = tuning.tune_config(
+            scoped, log_dir=tmp_path, trial_script=stub, tuning_overrides=fast
         )
+        assert result["reason"] == expected
+        assert result["recommended_pipeline_stage_num"] == (
+            1 if mode == "p1_faster" else 2
+        )
+        assert result["recommended_mps"]["enabled"] == (mode == "p1_oom")
+        if mode == "p1_oom":
+            assert result["pipeline_1_oom"] and result["pipeline_1_window_s"] is None
 
     base_mlp = OmegaConf.load(
         REPO_ROOT / "examples/embodiment/config/maniskill_ppo_mlp.yaml"

@@ -40,7 +40,7 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
       :link: ../mps_tuning
       :link-type: doc
 
-      Share NVIDIA GPUs concurrently across colocated env and rollout workers with tuned SM quotas.
+      Share a GPU between env and rollout workers with NVIDIA MPS and tune SM quotas automatically. Only single-node runs are supported. Multi-node support is planned.
 
    .. grid-item-card:: FUSCO Communication
       :link: ../../examples/system/fusco

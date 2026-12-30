@@ -40,7 +40,7 @@
       :link: ../mps_tuning
       :link-type: doc
 
-      让同卡 env 与 rollout worker 通过 NVIDIA MPS 并发共享 GPU，并自动校准 SM 配额。
+      让同卡 env 与 rollout worker 通过 NVIDIA MPS 并发共享 GPU，并自动校准 SM 配额。（当前仅支持单节点，多机使用待后续扩展）
 
    .. grid-item-card:: FUSCO 集合通信加速
       :link: ../../examples/system/fusco

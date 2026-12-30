@@ -11,3 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+WARMUP_WINDOWS_ENV = "RLINF_MPS_TRIAL_WARMUP_WINDOWS"
+MEASURE_WINDOWS_ENV = "RLINF_MPS_TRIAL_MEASURE_WINDOWS"
