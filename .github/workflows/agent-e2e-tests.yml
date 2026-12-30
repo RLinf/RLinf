@@ -621,7 +621,7 @@ jobs:
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          names=(test_ma_megatron_actor test_ckpt_convertor test_model_config)
+          names=(test_ma_megatron_actor test_ckpt_convertor test_model_config test_sglang_sync)
           pids=()
           python -m pytest tests/unit_tests/test_ma_megatron_actor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.log" 2>&1 &
           pids+=($!)
@@ -630,6 +630,8 @@ jobs:
           python -m pytest \
             tests/unit_tests/test_utils.py::TestMegatronModelConfig \
             -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml" >"$RLINF_CPU_TEST_XML_DIR/test_model_config.log" 2>&1 &
+          pids+=($!)
+          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml" >"$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.log" 2>&1 &
           pids+=($!)
           failed=0
           for i in "${!names[@]}"; do
@@ -648,7 +650,7 @@ jobs:
           from pathlib import Path
           import xml.etree.ElementTree as ET
           report_dir = Path(os.environ["RLINF_CPU_TEST_XML_DIR"])
-          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config"):
+          for name in ("test_ma_megatron_actor", "test_ckpt_convertor", "test_model_config", "test_sglang_sync"):
               root = ET.parse(report_dir / f"{name}.xml").getroot()
               skipped = sum(int(suite.get("skipped", 0)) for suite in root.iter("testsuite"))
               assert skipped == 0, f"{name}: expected no skipped tests, got {skipped}"

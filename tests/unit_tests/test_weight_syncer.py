@@ -18,11 +18,12 @@ import logging
 import unittest
 from collections import OrderedDict
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 from torch.distributed.tensor.placement_types import Partial, Replicate, Shard
 
 from rlinf.config import validate_weight_sync_overlap_cfg
@@ -3906,24 +3907,31 @@ class TestSGLang0522Compatibility:
                 for roundtrip in decoders:
                     self._assert_io_equal(io_mod, obj, roundtrip(obj))
 
-    def test_io_struct_real_sglang_ipc_and_pickle_roundtrip(self, monkeypatch):
+    def test_io_struct_real_sglang_ipc_and_pickle_roundtrip(self):
         import pickle
 
         sgl_io = pytest.importorskip("sglang.srt.managers.io_struct")
         from rlinf.hybrid_engines.sglang.common import io_struct
 
+        prev_pickle_ipc = getattr(sgl_io, "_USE_PICKLE_IPC", None)
         if io_struct._USE_MSGSPEC and hasattr(sgl_io, "_USE_PICKLE_IPC"):
-            monkeypatch.setattr(sgl_io, "_USE_PICKLE_IPC", False)
-        for obj in self._io_struct_cases(io_struct):
-            self._assert_io_equal(io_struct, obj, pickle.loads(pickle.dumps(obj)))
-            if (
-                io_struct._USE_MSGSPEC
-                and hasattr(sgl_io, "msgpack_encode")
-                and hasattr(sgl_io, "msgpack_decode")
-            ):
-                self._assert_io_equal(
-                    io_struct, obj, sgl_io.msgpack_decode(sgl_io.msgpack_encode(obj))
-                )
+            sgl_io._USE_PICKLE_IPC = False
+        try:
+            for obj in self._io_struct_cases(io_struct):
+                self._assert_io_equal(io_struct, obj, pickle.loads(pickle.dumps(obj)))
+                if (
+                    io_struct._USE_MSGSPEC
+                    and hasattr(sgl_io, "msgpack_encode")
+                    and hasattr(sgl_io, "msgpack_decode")
+                ):
+                    self._assert_io_equal(
+                        io_struct,
+                        obj,
+                        sgl_io.msgpack_decode(sgl_io.msgpack_encode(obj)),
+                    )
+        finally:
+            if io_struct._USE_MSGSPEC and hasattr(sgl_io, "_USE_PICKLE_IPC"):
+                sgl_io._USE_PICKLE_IPC = prev_pickle_ipc
 
     def test_sglang_worker_server_args_helpers_support_msgspec_struct(self):
         import dataclasses
@@ -4012,11 +4020,13 @@ class TestSGLang0522Compatibility:
 
         from omegaconf import OmegaConf
 
+        import rlinf.workers.rollout.sglang as sglang_pkg
         from rlinf.workers.rollout.backend import RlinfContext
         from rlinf.workers.rollout.sglang import backends as backends_mod
 
         # Importing backends.py does not pull sglang.srt or io_struct.
         with monkeypatch.context() as scoped:
+            scoped.setattr(sglang_pkg, "backends", backends_mod)
             for key in list(sys.modules):
                 if key in (
                     "sglang",
@@ -4347,6 +4357,55 @@ class TestSGLang0522Compatibility:
             )
             with pytest.raises(TypeError):
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
+
+    def test_embodied_scheduler_run_task_method_unpacks_io_struct(self, monkeypatch):
+        stubs = _ensure_embodied_sglang_stubs(monkeypatch)
+        from rlinf.hybrid_engines.sglang.common import embodied_scheduler, io_struct
+
+        def _assert_roundtrip(io_mod):
+            monkeypatch.setattr(
+                embodied_scheduler, "TaskMethodOutput", io_mod.TaskMethodOutput
+            )
+            sched = embodied_scheduler.Scheduler()
+            sched.echo = lambda a, b=0: {"sum": a + b}
+            sched.falsy = lambda val=None: val
+            for req, expected in (
+                (
+                    io_mod.TaskMethodInput(
+                        method_name="echo", args=[3], kwargs={"b": 4}
+                    ),
+                    {"sum": 7},
+                ),
+                (
+                    io_mod.TaskMethodInput(method_name="falsy", args=None, kwargs=None),
+                    None,
+                ),
+                (io_mod.TaskMethodInput(method_name="falsy", args=[0]), 0),
+                (io_mod.TaskMethodInput(method_name="falsy", args=[False]), False),
+            ):
+                batch = sched.run_task_method([req])
+                assert batch.output.unpacked_result() == expected
+                assert type(batch.output.unpacked_result()) is type(expected)
+
+                async def _fake_forward(obj, _req=req, _batch=batch):
+                    assert obj is _req
+                    return _batch
+
+                stubs.client_module.async_scheduler_client = SimpleNamespace(
+                    server_args=SimpleNamespace(dp_size=1),
+                    forward=_fake_forward,
+                )
+                actual = asyncio.run(
+                    embodied_scheduler._SchedulerManager().run_task_method(req, None)
+                )
+                assert actual == expected and type(actual) is type(expected)
+
+        _assert_roundtrip(io_struct)
+        modern_io, _, _ = self._load_isolated_io_struct(
+            monkeypatch, "_test_embodied_io_struct_msgspec", use_msgspec=True
+        )
+        assert modern_io._USE_MSGSPEC is True
+        _assert_roundtrip(modern_io)
 
 
 def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str):
@@ -4722,7 +4781,7 @@ def test_iter_named_tensor_buckets_releases_materialized_tensors_before_yield():
     gen.close()
 
 
-def test_copy_tensors_batched_groups_by_dtype_pair(monkeypatch):
+def test_copy_tensors_batched_groups_by_dtype_pair():
     """_copy_tensors_batched must group mixed (dst, src) dtypes into homogeneous launches."""
     from rlinf.utils.utils import _copy_tensors_batched
 
@@ -4733,21 +4792,23 @@ def test_copy_tensors_batched_groups_by_dtype_pair(monkeypatch):
         seen_dtype_pairs.append({(d.dtype, s.dtype) for d, s in zip(dsts, srcs)})
         return orig_foreach_copy(dsts, srcs)
 
-    monkeypatch.setattr(torch, "_foreach_copy_", _recording_foreach_copy)
-
-    srcs = [
-        torch.randn(8, dtype=torch.float32),
-        torch.randn(8, dtype=torch.bfloat16),
-        torch.randn(12, dtype=torch.float32),
-        torch.arange(6, dtype=torch.int64),
-    ]
-    dsts = [
-        torch.empty(8, dtype=torch.float16),
-        torch.empty(8, dtype=torch.float16),
-        torch.empty(12, dtype=torch.float16),
-        torch.empty(6, dtype=torch.int64),
-    ]
-    _copy_tensors_batched(dsts, srcs)
+    torch._foreach_copy_ = _recording_foreach_copy
+    try:
+        srcs = [
+            torch.randn(8, dtype=torch.float32),
+            torch.randn(8, dtype=torch.bfloat16),
+            torch.randn(12, dtype=torch.float32),
+            torch.arange(6, dtype=torch.int64),
+        ]
+        dsts = [
+            torch.empty(8, dtype=torch.float16),
+            torch.empty(8, dtype=torch.float16),
+            torch.empty(12, dtype=torch.float16),
+            torch.empty(6, dtype=torch.int64),
+        ]
+        _copy_tensors_batched(dsts, srcs)
+    finally:
+        torch._foreach_copy_ = orig_foreach_copy
 
     # Only the 2-element (float16, float32) group launches _foreach_copy_; singletons copy directly.
     assert seen_dtype_pairs == [{(torch.float16, torch.float32)}]
@@ -5171,3 +5232,1200 @@ def test_patch_weight_syncer_multi_step_state_machine(delta_encoding: bool) -> N
             suppress_health_check=[HealthCheck.too_slow],
         ),
     )
+
+
+def _assert_tensor_bits_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert torch.equal(
+        actual.detach().cpu().view(torch.uint8),
+        expected.detach().cpu().view(torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("operation", ["release", "resume"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
+    monkeypatch, operation, fail
+):
+    """Embodied SGLang Scheduler tracks partial offload/resume moves and blocks generation."""
+    _ensure_embodied_sglang_stubs(monkeypatch)
+    from rlinf.hybrid_engines.sglang.common.embodied_scheduler import Scheduler
+
+    class _MovableModule(torch.nn.Module):
+        def __init__(self, should_fail: bool = False):
+            super().__init__()
+            self.register_buffer("weight", torch.empty(2, device="meta"))
+            self.fail = should_fail
+
+        def to(self, device):
+            self.to_empty(device=device)
+            if self.fail:
+                raise RuntimeError("partial device move failed")
+            return self
+
+    sync_calls: list[str] = []
+    empty_cache_calls: list[str] = []
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(
+                synchronize=lambda: sync_calls.append("sync")
+            ),
+            empty_cache=lambda: empty_cache_calls.append("cache"),
+        ),
+    )
+    first, second = _MovableModule(), _MovableModule()
+    scheduler = Scheduler()
+    scheduler.worker = SimpleNamespace(
+        pipeline=SimpleNamespace(modules={"first": first, "second": second})
+    )
+    scheduler._rlinf_worker = object()
+    if operation == "resume":
+        scheduler.release_memory_occupation()
+        assert first.weight.device.type == second.weight.device.type == "cpu"
+    sync_calls.clear()
+    empty_cache_calls.clear()
+    second.fail = fail
+    move = (
+        scheduler.release_memory_occupation
+        if operation == "release"
+        else scheduler.resume_memory_occupation
+    )
+    if fail:
+        with pytest.raises(RuntimeError, match="partial device move failed"):
+            move()
+        expected = {"first"} if operation == "release" else {"second"}
+        assert set(scheduler._offloaded_modules) == expected
+        assert scheduler._is_offloaded
+        assert scheduler._sync_failed and not scheduler._weights_ready
+        assert sync_calls == ["sync"]
+        assert empty_cache_calls == (["cache"] if operation == "release" else [])
+        with pytest.raises(
+            RuntimeError, match="Serving weights are unavailable; restart the server"
+        ):
+            scheduler._handle_generation([])
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.sync_hf_weight([])
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.release_memory_occupation()
+        with pytest.raises(RuntimeError, match="Restart the server"):
+            scheduler.resume_memory_occupation()
+    else:
+        move()
+        expected = {"first", "second"} if operation == "release" else set()
+        assert set(scheduler._offloaded_modules) == expected
+        assert scheduler._is_offloaded == bool(expected)
+        assert scheduler._weights_ready and not scheduler._sync_failed
+        if operation == "release":
+            with pytest.raises(RuntimeError, match="Serving weights are offloaded"):
+                scheduler._handle_generation([])
+            scheduler.resume_memory_occupation()
+            for bad_tags, pat in (
+                (["missing"], "Unknown embodied offload tag"),
+                ([], "non-empty"),
+            ):
+                with pytest.raises(ValueError, match=pat):
+                    scheduler.release_memory_occupation(tags=bad_tags)
+                with pytest.raises(ValueError, match=pat):
+                    scheduler.resume_memory_occupation(tags=bad_tags)
+            scheduler.release_memory_occupation(tags=["first"])
+            scheduler.resume_memory_occupation(tags=["first"])
+            assert scheduler._weights_ready and not scheduler._sync_failed
+        assert not scheduler._is_offloaded
+        assert first.weight.device.type == second.weight.device.type == "meta"
+
+
+def test_embodied_offload_preserves_cpu_resident_buffers(monkeypatch):
+    """Embodied offload preserves CPU-resident buffers, shared tensors, and meta placeholders."""
+    _ensure_embodied_sglang_stubs(monkeypatch)
+    from rlinf.hybrid_engines.sglang.common.embodied_scheduler import Scheduler
+    from rlinf.utils.pinned_offload import pinned_offload_context
+
+    class _FakeAccelTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data, fake_dev="cuda:0"):
+            tensor = torch.Tensor._make_subclass(cls, data.clone(), data.requires_grad)
+            tensor._fake_dev = torch.device(fake_dev)
+            return tensor
+
+        @property
+        def device(self):
+            return self._fake_dev
+
+        def to(self, device, *args, **kwargs):
+            del args, kwargs
+            return _FakeAccelTensor(
+                self.as_subclass(torch.Tensor), torch.device(device)
+            )
+
+    class _MixedModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            shared = _FakeAccelTensor(torch.tensor([3.0, 4.0]), "cuda:0")
+            self.child_a = torch.nn.Module()
+            self.child_b = torch.nn.Module()
+            self.child_a.register_buffer("shared", shared)
+            self.child_b.register_buffer("shared", shared)
+            self.register_buffer("cpu_lut", torch.tensor([1.0, 2.0], device="cpu"))
+            self.register_buffer("meta_buf", torch.empty(2, device="meta"))
+
+    class _AllMetaModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("placeholder", torch.empty(2, device="meta"))
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(synchronize=lambda: None),
+            empty_cache=lambda: None,
+        ),
+    )
+    mixed = _MixedModule()
+    all_meta = _AllMetaModule()
+    scheduler = Scheduler()
+    scheduler.worker = SimpleNamespace(
+        pipeline=SimpleNamespace(modules={"mixed": mixed, "all_meta": all_meta})
+    )
+    scheduler._rlinf_worker = object()
+
+    scheduler.release_memory_occupation()
+    assert "all_meta" not in scheduler._offloaded_modules
+    assert all_meta.placeholder.device.type == "meta"
+    assert mixed.meta_buf.device.type == "meta"
+    assert mixed.child_a.shared.device.type == "cpu"
+    assert mixed.child_b.shared.device.type == "cpu"
+    assert mixed.child_a.shared is mixed.child_b.shared
+    assert mixed.cpu_lut.device.type == "cpu"
+    torch.testing.assert_close(mixed.cpu_lut, torch.tensor([1.0, 2.0]))
+
+    scheduler.resume_memory_occupation()
+    assert mixed.child_a.shared.device == torch.device("cuda:0")
+    assert mixed.child_b.shared.device == torch.device("cuda:0")
+    assert mixed.child_a.shared is mixed.child_b.shared
+    assert mixed.child_a.shared.as_subclass(torch.Tensor).tolist() == [3.0, 4.0]
+    assert mixed.cpu_lut.device.type == "cpu"
+    assert mixed.meta_buf.device.type == "meta"
+    torch.testing.assert_close(mixed.cpu_lut, torch.tensor([1.0, 2.0]))
+
+    meta_t = torch.empty(2, device="meta")
+    with pinned_offload_context():
+        with pytest.raises(NotImplementedError, match="Cannot copy out of meta tensor"):
+            meta_t.to("cpu")
+
+
+def test_embodied_weight_sync_drains_buckets_on_resume_failure(tmp_path, monkeypatch):
+    """Embodied sync_hf_weight drains all remaining actor buckets when resume OOMs."""
+    distributed = _ensure_embodied_sglang_stubs(monkeypatch).distributed
+    from rlinf.hybrid_engines.sglang.common.embodied_scheduler import Scheduler
+    from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+
+    _, _, _, target = _make_sglang_weight_target(tmp_path)
+    buckets = [
+        {"bucket_length": 2, "weight_version": 4, "w0": torch.ones(2)},
+        {"w1": torch.ones(2)},
+    ]
+    recv_log: list[str] = []
+
+    class _Handle:
+        def __init__(self, idx, payload):
+            self._idx = idx
+            self._payload = payload
+
+        def wait(self):
+            recv_log.append(f"wait:{self._idx}")
+            return self._payload
+
+    class _FakeWorker:
+        def __init__(self):
+            self._index = 0
+
+        def recv(self, *, src_group_name, src_rank, async_op=False):
+            del src_group_name, src_rank
+            idx = self._index
+            self._index += 1
+            recv_log.append(f"recv:{idx}:async={async_op}")
+            payload = buckets[idx]
+            return _Handle(idx, payload) if async_op else payload
+
+    class _OomOnResumeModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("weight", torch.empty(2, device="meta"))
+            self.fail_on_resume = False
+
+        def to(self, device):
+            if self.fail_on_resume:
+                raise RuntimeError("resume OOM")
+            self.to_empty(device=device)
+            return self
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            current_stream=lambda: SimpleNamespace(synchronize=lambda: None),
+            empty_cache=lambda: None,
+        ),
+    )
+    mod = _OomOnResumeModule()
+    scheduler = Scheduler()
+    scheduler._rlinf_worker = _FakeWorker()
+    scheduler._actor_group_name = "ActorGroup"
+    scheduler.actor_weight_rank = 0
+    scheduler.worker = SimpleNamespace(
+        rank=0, pipeline=SimpleNamespace(modules={"transformer": mod})
+    )
+    scheduler.weight_target = target
+    scheduler.release_memory_occupation()
+    mod.fail_on_resume = True
+    monkeypatch.setattr(
+        distributed,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=1, cpu_group=object()),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda results, local, *, group: results.__setitem__(slice(None), [local]),
+    )
+
+    with pytest.raises(RuntimeError, match="resume OOM"):
+        scheduler.sync_hf_weight([SyncHFWeightInput()])
+    assert recv_log == ["recv:0:async=False", "recv:1:async=True", "wait:1"]
+    assert scheduler._sync_failed and not scheduler._weights_ready
+
+
+def test_embodied_sglang_process_reports_child_error_and_closes_ready_pipe(monkeypatch):
+    """Embodied SGLangServerProcess reports child errors on ready pipe and terminates on shutdown."""
+    import sys
+    from types import ModuleType
+
+    from rlinf.workers.rollout.backend import RlinfContext
+    from rlinf.workers.rollout.sglang import process as proc_mod
+    from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+
+    sent: list[str] = []
+
+    class _FakePipe:
+        def __init__(self):
+            self.closed = False
+
+        def send(self, value: str) -> None:
+            sent.append(value)
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(proc_mod.os, "setpgrp", lambda: None)
+
+    class _NoopThread:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(proc_mod.threading, "Thread", _NoopThread)
+
+    def _boom(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("embodied launch failed")
+
+    fake_launch = ModuleType("sglang.multimodal_gen.runtime.launch_server")
+    fake_launch.dispatch_launch = _boom
+    fake_server_args = ModuleType("sglang.multimodal_gen.runtime.server_args")
+
+    class _FakeServerArgs:
+        @classmethod
+        def from_kwargs(cls, **kwargs):
+            inst = cls()
+            for k, v in kwargs.items():
+                setattr(inst, k, v)
+            return inst
+
+    fake_server_args.ServerArgs = _FakeServerArgs
+    fake_server_args.set_global_server_args = lambda args: None
+
+    monkeypatch.setitem(sys.modules, "sglang", ModuleType("sglang"))
+    monkeypatch.setitem(
+        sys.modules, "sglang.multimodal_gen", ModuleType("sglang.multimodal_gen")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.multimodal_gen.runtime",
+        ModuleType("sglang.multimodal_gen.runtime"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.multimodal_gen.runtime.launch_server", fake_launch
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.multimodal_gen.runtime.server_args", fake_server_args
+    )
+
+    pipe = _FakePipe()
+    with pytest.raises(RuntimeError, match="embodied launch failed"):
+        proc_mod._run_sglang_server(
+            "embodied",
+            {"scheduler_ports": [30001]},
+            30002,
+            pipe,
+            apply_rlinf_patch=False,
+            parent_pid=12345,
+        )
+    assert sent == ["RuntimeError('embodied launch failed')"]
+
+    sp = proc_mod.SGLangServerProcess(
+        server_args_kwargs={},
+        acquire_free_port=lambda max_port_num=None: 30000,
+        server_type="embodied",
+        apply_rlinf_patch=False,
+    )
+    sp._ready_pipe = pipe
+    sp.terminate()
+    assert pipe.closed is True
+    assert sp._ready_pipe is None
+
+    terminated: list[str] = []
+
+    class _FailingClient:
+        async def aclose(self):
+            raise RuntimeError("close failed")
+
+    class _RecordingProc:
+        def terminate(self):
+            terminated.append("terminated")
+
+    backend = SGLangServerBackend(
+        {},
+        RlinfContext(
+            parent_address=None,
+            weight_reload="sync",
+            placement=None,
+            cfg=OmegaConf.create({}),
+            model_instance_id=0,
+        ),
+        acquire_free_port=lambda max_port_num=None: 30000,
+        log_info=lambda _msg: None,
+        log_error=lambda _msg: None,
+        server_type="embodied",
+    )
+    backend._client = _FailingClient()
+    backend._process = _RecordingProc()
+    with pytest.raises(RuntimeError, match="close failed"):
+        asyncio.run(backend.async_shutdown())
+    assert terminated == ["terminated"]
+
+
+def _build_local_sglang_worker(
+    cfg: DictConfig,
+    *,
+    placement: Any = None,
+    weight_reload: str | None = "sync",
+    num_accelerators: int = 1,
+):
+    from testing_workers import local_worker_env
+
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    if placement is None:
+        placement = SimpleNamespace(
+            is_auto=False,
+            is_collocated=True,
+            rollout_node_rank_in_model_instance=lambda _rank: 0,
+            rollout_gpus_per_process=num_accelerators,
+            get_world_size=lambda _name: 1,
+        )
+    with local_worker_env(
+        group_name="RolloutGroup", cpu_torch=True, num_accelerators=num_accelerators
+    ):
+        worker = SGLangWorker(cfg, placement, weight_reload=weight_reload)
+    worker._port_lock.close()
+    return worker
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [None, {}, {"version": None}, {"version": True}, {"version": "3"}],
+)
+def test_embodied_sglang_requires_fresh_integer_version(reply):
+    """EmbodiedRunner + SGLangWorker reject missing, non-int, or mismatched weight versions."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from testing_workers import build_local_embodied_runner
+
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "runner": {
+                "task_type": "embodied",
+                "only_eval": False,
+                "max_epochs": 1,
+                "weight_sync_interval": 1,
+            },
+            "env": {},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "enable_offload": False,
+                "enable_cuda_graph": False,
+                "model": {"model_type": "cosmos3", "model_path": "/unused"},
+                "sglang": {"serving_mode": "embodied"},
+            },
+        }
+    )
+    worker = _build_local_sglang_worker(cfg, weight_reload="sync")
+    worker._backend = SimpleNamespace(
+        sync_weights=AsyncMock(side_effect=[{"version": 2}, reply, {"version": 3}])
+    )
+
+    session_server = MagicMock()
+    runner = build_local_embodied_runner(
+        EmbodiedRunner,
+        cfg,
+        actor=MagicMock(),
+        rollout=SimpleNamespace(
+            worker_info_list=[0],
+            sync_model_from_actor=lambda: SimpleNamespace(
+                wait=lambda: [asyncio.run(worker.sync_model_from_actor())]
+            ),
+        ),
+        env=MagicMock(),
+        session_server=session_server,
+    )
+
+    with pytest.raises(RuntimeError, match="Expected weight version 1"):
+        runner.update_rollout_weights()
+    with pytest.raises(RuntimeError, match="integer weight version"):
+        runner.update_rollout_weights()
+    session_server.set_loaded_versions.assert_not_called()
+    assert worker._weight_version == 2
+
+    runner.update_rollout_weights()
+    session_server.set_loaded_versions.assert_called_once_with({0: 3})
+
+
+def test_sglang_worker_partial_tag_offload_and_non_entry_guard(monkeypatch):
+    """SGLangWorker tracks partial-tag offload/reload state, mid-way failures, and non-entry ranks."""
+    from transformers import AutoTokenizer
+
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: SimpleNamespace()),
+    )
+    calls: list[tuple[str, object]] = []
+    offloaded_set: set[str] = set()
+
+    class _TagBackend:
+        def __init__(self):
+            self.fail_offload = False
+            self.fail_onload = False
+            self.async_shutdown_called = False
+
+        async def offload(self, tags=None):
+            calls.append(("offload", tags))
+            if self.fail_offload:
+                raise RuntimeError("offload failed mid-way")
+            if tags is None or "weights" in tags:
+                offloaded_set.update({"transformer", "vae"})
+            else:
+                offloaded_set.update(tags)
+            return {"offloaded": sorted(offloaded_set)}
+
+        async def onload(self, tags=None):
+            calls.append(("onload", tags))
+            if self.fail_onload:
+                raise RuntimeError("onload failed mid-way")
+            if tags is None or "weights" in tags:
+                resumed = sorted(offloaded_set)
+                offloaded_set.clear()
+            else:
+                resumed = sorted(tag for tag in tags if tag in offloaded_set)
+                offloaded_set.difference_update(tags)
+            return {"resumed": resumed, "offloaded": sorted(offloaded_set)}
+
+        async def sync_weights(self, pause_mode=None):
+            calls.append(("sync_weights", pause_mode))
+            return {"version": 9}
+
+        async def async_shutdown(self):
+            self.async_shutdown_called = True
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "only_eval": False},
+            "session_server": {"enable": True},
+            "algorithm": {
+                "sampling_params": {"do_sample": False, "max_new_tokens": 16}
+            },
+            "rollout": {
+                "rollout_backend": "sglang",
+                "return_logprobs": False,
+                "model": {"model_path": "/unused", "trust_remote_code": False},
+            },
+        }
+    )
+    worker = _build_local_sglang_worker(cfg, weight_reload="sync")
+    backend = _TagBackend()
+    worker._backend = backend
+
+    async def _run():
+        await worker.offload_model(tags=["transformer"])
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        await worker.offload_model(tags=["vae"])
+        await worker.offload_model()
+        assert worker._is_offloaded is True and worker._fully_offloaded is True
+        await worker.reload_model(tags=["cpu_only"])
+        assert worker._is_offloaded is True and worker._fully_offloaded is True
+        await worker.offload_model()
+        backend.fail_onload = True
+        with pytest.raises(RuntimeError, match="onload failed mid-way"):
+            await worker.reload_model()
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        backend.fail_onload = False
+        await worker.offload_model()
+        assert worker._fully_offloaded is True
+        await worker.reload_model(tags=["transformer"])
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        await worker.reload_model(tags=["vae"])
+        assert worker._is_offloaded is False and worker._fully_offloaded is False
+        await worker.reload_model()
+
+        backend.fail_offload = True
+        with pytest.raises(RuntimeError, match="offload failed mid-way"):
+            await worker.offload_model()
+        assert worker._is_offloaded is True and worker._fully_offloaded is False
+        backend.fail_offload = False
+        assert await worker.sync_model_from_actor() == 9
+        assert worker._is_offloaded is False
+
+        worker._is_model_instance_entry = False
+        await worker.offload_model()
+        worker._is_offloaded = True
+        await worker.reload_model()
+
+        await worker._shutdown_backend_quietly()
+        assert backend.async_shutdown_called is True
+        assert worker._backend is None
+
+    asyncio.run(_run())
+    assert calls == [
+        ("offload", ["transformer"]),
+        ("offload", ["vae"]),
+        ("offload", None),
+        ("onload", ["cpu_only"]),
+        ("onload", None),
+        ("offload", None),
+        ("onload", ["transformer"]),
+        ("onload", ["vae"]),
+        ("offload", None),
+        ("onload", None),
+        ("sync_weights", None),
+    ]
+
+
+def _make_embodied_sglang_lifecycle_fixture(
+    monkeypatch, adapter_key: str, *, supports_router: bool = True
+):
+    from test_placement import create_fake_cluster
+
+    from rlinf.models.embodiment.sglang_adapter import (
+        SGLangEmbodiedAdapter,
+        register_sglang_adapter,
+    )
+    from rlinf.scheduler.hardware import AcceleratorUtil
+    from rlinf.utils.placement import EmbodiedComponentPlacement
+    from rlinf.workers.rollout.sglang import backends as backends_mod
+
+    class _Adapter(SGLangEmbodiedAdapter):
+        supports_training = True
+
+        def __init__(self, cfg, rank):
+            raise AssertionError(
+                "SGLangWorker control plane must not instantiate the data-plane adapter"
+            )
+
+        @classmethod
+        def validate_training(cls, cfg) -> None:
+            del cfg
+
+    _Adapter.supports_router = supports_router
+    events: list[tuple] = []
+    captured: list[dict[str, Any]] = []
+
+    class _FakeBackend:
+        def __init__(self, url: str):
+            self.server_url = url
+
+        async def initialize(self) -> None:
+            events.append(("initialize",))
+
+        async def offload(self, tags=None) -> None:
+            events.append(("offload", tags))
+
+        async def onload(self, tags=None) -> None:
+            events.append(("onload", tags))
+
+        async def sync_weights(self, pause_mode=None) -> dict:
+            events.append(("sync_weights", pause_mode))
+            return {"version": 7}
+
+        async def async_shutdown(self) -> None:
+            events.append(("shutdown",))
+
+    def _fake_make_backend(backend_type, server_args, rlinf_ctx, **kwargs):
+        captured.append(
+            {
+                "backend_type": backend_type,
+                "server_args": dict(server_args),
+                "weight_reload": rlinf_ctx.weight_reload,
+                "model_instance_id": rlinf_ctx.model_instance_id,
+                **kwargs,
+            }
+        )
+        return _FakeBackend("http://127.0.0.1:31000")
+
+    monkeypatch.setattr(backends_mod, "make_backend", _fake_make_backend)
+    monkeypatch.setattr(
+        AcceleratorUtil,
+        "get_visible_devices",
+        classmethod(lambda cls, acc_type: [0, 1]),
+    )
+    register_sglang_adapter(adapter_key, lambda: _Adapter, force=True)
+
+    def _make_cfg(*, only_eval: bool, enable_offload: bool, launch_router: bool):
+        return OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 1,
+                    "node_groups": None,
+                    "component_placement": {"actor,env,rollout": "0-1"},
+                },
+                "runner": {
+                    "task_type": "embodied_eval" if only_eval else "embodied",
+                    "only_eval": only_eval,
+                    "ckpt_path": None,
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "enable_offload": enable_offload,
+                    "enable_cuda_graph": False,
+                    "model": {
+                        "model_type": adapter_key,
+                        "model_path": "/nonexistent/diffusers-model",
+                    },
+                    "router": {"enable": launch_router},
+                    "sglang": {
+                        "serving_mode": "embodied",
+                        "launch_server": True,
+                        "server": {"dp_size": 1, "tp_size": 2},
+                    },
+                },
+            }
+        )
+
+    def _build(cfg):
+        placement = EmbodiedComponentPlacement(cfg, create_fake_cluster(1, 2))
+        return _build_local_sglang_worker(cfg, placement=placement, num_accelerators=2)
+
+    return _make_cfg, _build, events, captured
+
+
+def test_sglang_worker_embodied_train_lifecycle(monkeypatch):
+    """SGLangWorker embodied training validates CUDA graphs, offloads, syncs weights, and stops."""
+    from rlinf.models.embodiment.sglang_adapter import _SGLANG_ADAPTER_REGISTRY
+
+    adapter_key = "test_embodied_sglang_train_adapter"
+    make_cfg, build_worker, events, captured = _make_embodied_sglang_lifecycle_fixture(
+        monkeypatch, adapter_key, supports_router=True
+    )
+    try:
+        bad_graph_cfg = make_cfg(
+            only_eval=False, enable_offload=False, launch_router=False
+        )
+        bad_graph_cfg.rollout.enable_cuda_graph = True
+        with pytest.raises(ValueError, match="CUDA graphs disabled"):
+            build_worker(bad_graph_cfg)
+
+        train_cfg = make_cfg(only_eval=False, enable_offload=True, launch_router=False)
+        worker = build_worker(train_cfg)
+
+        async def _run():
+            await worker.init_worker()
+            assert worker.get_server_url() == "http://127.0.0.1:31000"
+            await worker.offload_model()
+            await worker.reload_model()
+            await worker.reload_model()
+            await worker.offload_model()
+            assert await worker.sync_model_from_actor() == 7
+            await worker.stop()
+            with pytest.raises(RuntimeError, match="Initialize the SGLang server"):
+                worker.get_server_url()
+
+        asyncio.run(_run())
+        assert captured[-1]["backend_type"] == "server"
+        assert captured[-1]["server_type"] == "embodied"
+        assert captured[-1]["server_args"]["num_gpus"] == 2
+        assert captured[-1]["apply_rlinf_patch"] is True
+        assert captured[-1]["weight_reload"] == "sync"
+        assert events == [
+            ("initialize",),
+            ("offload", None),
+            ("onload", None),
+            ("offload", None),
+            ("sync_weights", None),
+            ("shutdown",),
+        ]
+    finally:
+        _SGLANG_ADAPTER_REGISTRY.pop(adapter_key, None)
+
+
+def test_sglang_worker_embodied_eval_and_router_lifecycle(monkeypatch):
+    """SGLangWorker embodied eval skips RLinf patch, rejects sync, and enforces adapter router guard."""
+    from rlinf.models.embodiment.sglang_adapter import _SGLANG_ADAPTER_REGISTRY
+
+    adapter_key = "test_embodied_sglang_eval_adapter"
+    make_cfg, build_worker, _, captured = _make_embodied_sglang_lifecycle_fixture(
+        monkeypatch, adapter_key, supports_router=True
+    )
+    try:
+        eval_cfg = make_cfg(only_eval=True, enable_offload=False, launch_router=False)
+        eval_worker = build_worker(eval_cfg)
+        assert eval_worker.weight_reload is None
+
+        async def _run_eval():
+            await eval_worker.init_worker()
+            assert eval_worker.get_server_url() == "http://127.0.0.1:31000"
+            with pytest.raises(RuntimeError, match="Standalone evaluation"):
+                await eval_worker.sync_model_from_actor()
+            await eval_worker.stop()
+
+        asyncio.run(_run_eval())
+        assert captured[-1]["apply_rlinf_patch"] is False
+        assert captured[-1]["weight_reload"] is None
+
+        make_cfg2, build_worker2, _, _ = _make_embodied_sglang_lifecycle_fixture(
+            monkeypatch, adapter_key, supports_router=False
+        )
+        router_cfg = make_cfg2(only_eval=True, enable_offload=False, launch_router=True)
+        router_worker = build_worker2(router_cfg)
+        with pytest.raises(ValueError, match="rollout.router.enable=true"):
+            asyncio.run(router_worker.init_worker())
+    finally:
+        _SGLANG_ADAPTER_REGISTRY.pop(adapter_key, None)
+
+
+@pytest.fixture
+def sglang_args_worker(monkeypatch):
+    native = pytest.importorskip("sglang.srt.server_args")
+    from testing_workers import local_worker_env
+    from transformers import AutoTokenizer
+
+    from rlinf.config import validate_megatron_cfg, validate_rollout_cfg
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    # ServerArgs initialization probes hardware and reads the checkpoint.
+    monkeypatch.setattr(native.ServerArgs, "__post_init__", lambda self: None)
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: SimpleNamespace()),
+    )
+
+    def make(
+        model_type="qwen3_5",
+        training_backend="megatron",
+        load_mtp=True,
+        sglang_options=None,
+        weight_reload="sync",
+        is_collocated=True,
+        is_auto=False,
+    ):
+        cfg = OmegaConf.create(
+            {
+                "actor": {
+                    "training_backend": training_backend,
+                    "model": {
+                        "model_type": model_type,
+                        "load_mtp": load_mtp,
+                        "precision": "bf16",
+                        "activation": "swiglu",
+                        "normalization": "rmsnorm",
+                    },
+                    "megatron": {"mbridge": True, "use_hf_ckpt": True},
+                    "optim": {},
+                    "lr_sched": {},
+                },
+                "algorithm": {
+                    "sampling_params": {
+                        "do_sample": False,
+                        "max_new_tokens": 16,
+                    }
+                },
+                "runner": {"resume_dir": None},
+                "rollout": {
+                    "model": {
+                        "model_type": model_type,
+                        "model_path": "/unused/checkpoint",
+                        "trust_remote_code": False,
+                        "precision": "bf16",
+                    },
+                    "sglang": sglang_options or {},
+                    "enforce_eager": False,
+                    "tensor_parallel_size": 4,
+                    "return_logprobs": True,
+                    "validate_weight": False,
+                    "cuda_graph_max_bs": 8,
+                    "max_running_requests": 8,
+                },
+            }
+        )
+        if training_backend == "megatron":
+            pytest.importorskip("megatron.training")
+            validate_megatron_cfg(cfg.actor)
+        if training_backend is None:
+            del cfg.actor
+        validated_rollout = validate_rollout_cfg(
+            cfg.rollout, OmegaConf.create({}), cfg.get("actor")
+        )
+        placement = SimpleNamespace(
+            is_collocated=is_collocated,
+            is_auto=False,
+            rollout_node_rank_in_model_instance=lambda _rank: 0,
+        )
+        with local_worker_env(
+            group_name="RolloutGroup", rank=1, world_size=2, cpu_torch=True
+        ):
+            worker = SGLangWorker(
+                cfg,
+                placement,
+                weight_reload=weight_reload,
+                config_rollout=validated_rollout,
+            )
+        worker._port_lock.close()
+        worker._port_lock = SimpleNamespace(acquire=lambda port: True)
+        placement.is_auto = is_auto
+        return worker
+
+    return make
+
+
+@pytest.fixture
+def weight_sync_receiver(monkeypatch):
+    native = pytest.importorskip("sglang.srt.managers.scheduler")
+    from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+    from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+    from rlinf.utils.placement import RolloutSyncMode
+
+    def make(expected, buckets, *, multimodal=False, header=True):
+        model = torch.nn.Module()
+        for name, value in expected.items():
+            model.register_parameter(name, torch.nn.Parameter(torch.zeros_like(value)))
+        events, replies = [], []
+
+        def load_weights(weights):
+            for name, value in weights:
+                if name.startswith("mtp."):
+                    continue
+                events.append(("load", name))
+                default_weight_loader(model.get_parameter(name), value)
+
+        model.load_weights = load_weights
+        messages = []
+        for index, bucket in enumerate(buckets):
+            payload = dict(bucket)
+            if index == 0 and header:
+                payload["bucket_length"] = torch.tensor([len(buckets)])
+            messages.append(payload)
+        pending = iter(messages)
+
+        def recv(*args, async_op=False, **kwargs):
+            del args, kwargs
+            payload = next(pending)
+            events.append(("recv", async_op))
+            if async_op:
+                return SimpleNamespace(wait=lambda: payload)
+            return payload
+
+        def flush_cache(self):
+            events.append(("flush", tuple(self.waiting_queue)))
+            return False
+
+        def _native_init(self, *args, **kwargs):
+            del args, kwargs
+            self.tp_size = 1
+            self.tp_rank = 0
+            self.tp_worker = SimpleNamespace(
+                worker=SimpleNamespace(model_runner=SimpleNamespace(model=model))
+            )
+            self._request_dispatcher = SimpleNamespace(_mapping={})
+            self.running_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
+            self.waiting_queue = []
+            self.chunked_req = None
+            self.enable_overlap = False
+            self.model_config = SimpleNamespace(is_multimodal=multimodal)
+
+        monkeypatch.setattr(native.Scheduler, "__init__", _native_init)
+        monkeypatch.setattr(native.Scheduler, "flush_cache", flush_cache)
+        monkeypatch.setattr(
+            Worker,
+            "torch_platform",
+            SimpleNamespace(synchronize=lambda: events.append(("sync", None))),
+        )
+        scheduler = Scheduler()
+        scheduler._rlinf_worker = SimpleNamespace(
+            recv=recv,
+            send=lambda message, *args: replies.append(message),
+            get_parent_rank=lambda: 0,
+            log_info=lambda message: events.append(("info", message)),
+        )
+        scheduler._actor_group_name = "actor"
+        scheduler.actor_weight_rank = 0
+        scheduler.cfg = SimpleNamespace(rollout=SimpleNamespace(enforce_eager=False))
+        scheduler.rollout_sync_mode = RolloutSyncMode.DISAGGREGATED
+        scheduler.weight_reload = "sync"
+        return scheduler, model, events, replies
+
+    return make
+
+
+class TestMegatronSGLangWeightSync:
+    @pytest.mark.parametrize("vision_dp", [None, False, True])
+    @pytest.mark.parametrize("load_mtp", [False, True])
+    def test_qwen35_server_args_preserve_vision_dp(
+        self, vision_dp, load_mtp, sglang_args_worker
+    ):
+        from sglang.srt.server_args import ServerArgs
+
+        worker = sglang_args_worker(
+            load_mtp=load_mtp,
+            sglang_options={}
+            if vision_dp is None
+            else {"mm_enable_dp_encoder": vision_dp},
+        )
+        args = worker._build_server_args()
+        actual = ServerArgs(**args)
+        assert actual.mm_enable_dp_encoder is (vision_dp is True)
+        assert actual.speculative_algorithm == ("NEXTN" if load_mtp else None)
+        assert actual.speculative_draft_model_path == (
+            "/unused/checkpoint" if load_mtp else None
+        )
+
+    @pytest.mark.parametrize(
+        "load_mtp,weight_reload,validate,first,resume,expected",
+        [
+            (False, "sync", False, False, None, "dummy"),
+            (True, "sync", False, False, None, "dummy"),
+            (True, "sync", True, False, None, "auto"),
+            (True, "sync", False, True, None, "auto"),
+            (True, "sync", False, False, "/resumed/actor", "dummy"),
+            (True, "cpu", False, False, None, "auto"),
+            (True, None, False, False, None, "auto"),
+        ],
+    )
+    def test_qwen35_uses_common_initial_load_format(
+        self,
+        load_mtp,
+        weight_reload,
+        validate,
+        first,
+        resume,
+        expected,
+        sglang_args_worker,
+    ):
+        worker = sglang_args_worker(load_mtp=load_mtp, weight_reload=weight_reload)
+        worker._cfg_rollout.validate_weight = validate
+        worker._cfg_rollout.validate_weight_first_sync = first
+        worker._cfg.runner.resume_dir = resume
+        assert worker._build_server_args()["load_format"] == expected
+
+    @pytest.mark.parametrize(
+        "model_type,backend,load_mtp,algorithm",
+        [
+            ("qwen3_5", "fsdp", False, "NEXTN"),
+            ("deepseek_v3", "megatron", False, "NEXTN"),
+            ("glm4_moe_lite", "megatron", False, "NEXTN"),
+        ],
+    )
+    @pytest.mark.parametrize("resume", [None, "/resumed/actor"])
+    @pytest.mark.parametrize("has_draft_load_format", [True, False])
+    def test_independent_draft_loads_checkpoint(
+        self,
+        model_type,
+        backend,
+        load_mtp,
+        algorithm,
+        resume,
+        has_draft_load_format,
+        sglang_args_worker,
+        monkeypatch,
+    ):
+        from sglang.srt.server_args import ServerArgs
+
+        from rlinf.workers.rollout.sglang import sglang_worker
+        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
+
+        fields = set(get_server_args_fields(ServerArgs)) | {
+            "enable_draft_weights_cpu_backup",
+        }
+        if has_draft_load_format:
+            fields.add("speculative_draft_load_format")
+        else:
+            fields.discard("speculative_draft_load_format")
+        monkeypatch.setattr(
+            sglang_worker, "get_server_args_fields", lambda _cls: fields
+        )
+
+        worker = sglang_args_worker(
+            model_type=model_type,
+            training_backend=backend,
+            load_mtp=load_mtp,
+            sglang_options={
+                "speculative_algorithm": algorithm,
+                "speculative_draft_model_path": "/external/draft",
+            },
+        )
+        worker._cfg.runner.resume_dir = resume
+        args = worker._build_server_args()
+        if has_draft_load_format:
+            assert args["load_format"] == "dummy"
+            assert args["speculative_draft_load_format"] == "auto"
+        else:
+            assert args["load_format"] == "auto"
+        assert args["enable_draft_weights_cpu_backup"] is True
+
+        if model_type == "qwen3_5" and resume is None and has_draft_load_format:
+            auto_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                is_collocated=False,
+                is_auto=True,
+                sglang_options={"speculative_algorithm": "NEXTN"},
+            )._build_server_args()
+            assert auto_args["enable_draft_weights_cpu_backup"] is True
+
+    @pytest.mark.parametrize(
+        "load_mtp,corrupt",
+        [
+            (False, None),
+            (False, "target"),
+            (True, None),
+            (True, "target"),
+            (True, "draft"),
+        ],
+    )
+    def test_sglang_first_sync_validation_checks_target_and_draft(
+        self, load_mtp, corrupt, weight_sync_receiver
+    ):
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
+            validate_weight_init,
+        )
+
+        expected = {
+            "embedding": torch.tensor([1.0, 2.0]),
+            "head": torch.tensor([3.0, 4.0]),
+        }
+        bucket = {name: value.clone() for name, value in expected.items()}
+        if corrupt == "target":
+            bucket["head"].add_(10)
+        mtp = torch.tensor([5.0, 6.0])
+        if load_mtp:
+            bucket["mtp.fc"] = mtp + (10 if corrupt == "draft" else 0)
+        scheduler, target, events, _ = weight_sync_receiver(expected, [bucket])
+        scheduler.model_instance_id = 0
+        with torch.no_grad():
+            for name, value in expected.items():
+                target.get_parameter(name).copy_(value)
+        scheduler.weight_norm_dict = {"target": validate_weight_init(target)}
+        target.get_embed_and_head = lambda: (target.embedding, target.head)
+        if load_mtp:
+            draft = torch.nn.Module()
+            draft.fc = torch.nn.Parameter(mtp.clone())
+            draft.embedding = torch.nn.Parameter(target.embedding.detach().clone())
+            draft.head = torch.nn.Parameter(target.head.detach().clone())
+            draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
+
+            def load_weights(weights):
+                for name, value in weights:
+                    default_weight_loader(
+                        draft.get_parameter(name.removeprefix("mtp.")), value
+                    )
+
+            draft.load_weights = load_weights
+            scheduler._sync_draft_model = draft
+            scheduler.weight_norm_dict["draft"] = validate_weight_init(draft)
+            with torch.no_grad():
+                for value in draft.parameters():
+                    value.fill_(float("nan"))
+        if corrupt:
+            with pytest.raises(RuntimeError, match=rf"{corrupt}\."):
+                scheduler.sync_hf_weight(SyncHFWeightInput())
+            assert not any(event[0] == "info" for event in events)
+        else:
+            scheduler.sync_hf_weight(SyncHFWeightInput())
+            assert scheduler.weight_norm_dict is None
+            for name, value in expected.items():
+                _assert_tensor_bits_equal(target.get_parameter(name), value)
+            if load_mtp:
+                _assert_tensor_bits_equal(draft.fc, mtp)
+                _assert_tensor_bits_equal(draft.embedding, expected["embedding"])
+                _assert_tensor_bits_equal(draft.head, expected["head"])
+
+    @pytest.mark.parametrize("shared_storage", [False, True])
+    def test_sglang_weight_sync_loads_mtp_and_refreshes_shared_weights(
+        self, shared_storage, weight_sync_receiver
+    ):
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+
+        expected = {
+            "embedding": torch.tensor([[-0.0, 1.0], [2.0, 3.0]]),
+            "head": torch.tensor([[4.0, 5.0], [6.0, 7.0]]),
+        }
+        mtp_weight = torch.tensor([[8.0, 9.0], [10.0, 11.0]])
+        scheduler, target, events, replies = weight_sync_receiver(
+            expected, [{"mtp.fc": mtp_weight}, expected], multimodal=True
+        )
+        draft = torch.nn.Module()
+        draft.fc = torch.nn.Parameter(torch.zeros_like(mtp_weight))
+        for name in expected:
+            source = target.get_parameter(name)
+            draft.register_parameter(
+                name,
+                source
+                if shared_storage
+                else torch.nn.Parameter(torch.zeros_like(source)),
+            )
+
+        def load_draft_weights(weights):
+            for name, value in weights:
+                events.append(("draft_load", name))
+                default_weight_loader(
+                    draft.get_parameter(name.removeprefix("mtp.")), value
+                )
+
+        target.get_embed_and_head = lambda: (target.embedding, target.head)
+        draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
+        draft.load_weights = load_draft_weights
+        scheduler._sync_draft_model = draft
+        scheduler.sync_hf_weight(SyncHFWeightInput())
+
+        for model in (target, draft):
+            for name, value in expected.items():
+                _assert_tensor_bits_equal(model.get_parameter(name), value)
+        _assert_tensor_bits_equal(draft.fc, mtp_weight)
+        assert [event for event in events if event[0] == "draft_load"] == [
+            ("draft_load", "mtp.fc")
+        ]
+        assert replies == []

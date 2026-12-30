@@ -3749,6 +3749,7 @@ def _make_fake_group(worker_specs):
     return Connection(
         ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1"),
         name="test",
+        rank=0,
         start_work_queues=False,
     )
 

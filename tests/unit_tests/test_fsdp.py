@@ -9835,3 +9835,39 @@ def test_fp32_master_adamw_matches_torch_adamw_differential_property() -> None:
         )
 
     _check()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "grads",
+    [([3.0, 0.0], [4.0]), ([0.1, 0.2], [0.3])],
+)
+def test_get_grad_norm_host_and_device_tensor_parity_and_empty_grads(grads):
+    """get_grad_norm matches torch L2 norm in scalar and tensor modes and handles empty grads."""
+    from rlinf.hybrid_engines.fsdp.utils import get_grad_norm
+
+    first = torch.nn.Parameter(torch.zeros(2))
+    second = torch.nn.Parameter(torch.zeros(1))
+    first.grad, second.grad = (torch.tensor(g, dtype=torch.float32) for g in grads)
+
+    scalar_norm = get_grad_norm([first, second], dp_group=None, as_tensor=False)
+    tensor_norm = get_grad_norm([first, second], dp_group=None, as_tensor=True)
+    expected = torch.linalg.vector_norm(
+        torch.cat([first.grad.reshape(-1), second.grad.reshape(-1)])
+    )
+
+    assert not torch.is_tensor(scalar_norm)
+    assert torch.is_tensor(tensor_norm)
+    assert tensor_norm.device == first.device
+    torch.testing.assert_close(
+        torch.tensor(scalar_norm, dtype=torch.float32), expected, atol=1e-6, rtol=1e-6
+    )
+    torch.testing.assert_close(tensor_norm, expected, atol=1e-6, rtol=1e-6)
+
+    # Empty gradients with as_tensor=True must stay on the parameters' device.
+    empty = torch.nn.Parameter(torch.zeros(2))
+    zero_tensor = get_grad_norm([empty], dp_group=None, as_tensor=True)
+    zero_scalar = get_grad_norm([empty], dp_group=None, as_tensor=False)
+    assert torch.is_tensor(zero_tensor) and zero_tensor.device == empty.device
+    assert float(zero_tensor) == 0.0
+    assert zero_scalar == 0.0

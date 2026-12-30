@@ -8074,3 +8074,329 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
         finally:
             env.close()
+
+
+def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
+    """GimArmEnv reopens its camera and retries when a frame read raises queue.Empty."""
+    import queue
+
+    from rlinf.envs.real.gim_arm import base as gim_base
+    from rlinf.robotics.parts.arms.gim_arm import GimArmRobotState
+    from rlinf.robotics.robots.gim_arm import GimArmConfig, GimArmRobot
+
+    class _StallingCamera:
+        name = "wrist_1"
+
+        def __init__(self):
+            self.reads = 0
+            self.reopens = 0
+
+        def get_frame(self):
+            self.reads += 1
+            if self.reads == 1:
+                raise queue.Empty
+            return np.full((16, 16, 3), 42, dtype=np.uint8)
+
+        def reopen(self):
+            self.reopens += 1
+
+    class _FakeArm:
+        def is_robot_up(self):
+            return True
+
+        def reset_joint(self, qpos):
+            del qpos
+
+        def get_state(self):
+            return GimArmRobotState()
+
+    camera = _StallingCamera()
+
+    class _FakeGimArmRobot:
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            return action
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {"wrist_1": camera}
+
+    monkeypatch.setattr(gim_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(GimArmRobot, "build", lambda **kwargs: _FakeGimArmRobot())
+
+    env = GimArmEnv(
+        config=GimArmEnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(GimArmConfig(node_rank=0, camera_serials=["s1"])),
+        env_idx=0,
+    )
+    try:
+        obs, _ = env.reset()
+        assert camera.reopens == 1
+        assert camera.reads == 2
+        assert obs["frames"]["wrist_1"].shape == (128, 128, 3)
+        assert int(obs["frames"]["wrist_1"][0, 0, 0]) == 42
+    finally:
+        env.close()
+
+
+def test_so101_camera_failure_uses_camera_retry_policy(monkeypatch):
+    """SO101Env forwards camera retry limits to BaseCamera.get_frame and fails loudly on Empty."""
+    import queue
+
+    from rlinf.envs.real.so101.base import SO101Env, SO101EnvConfig
+    from rlinf.robotics.parts.base import RobotPart
+    from rlinf.robotics.robots.so101 import SO101Robot
+
+    class _FailingCamera:
+        name = "wrist_1"
+
+        def __init__(self):
+            self.calls: list[dict[str, Any]] = []
+
+        def get_frame(self, **kwargs):
+            self.calls.append(kwargs)
+            raise queue.Empty
+
+    class _FakeArm(RobotPart):
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        @property
+        def observation_features(self):
+            return {}
+
+        def get_observation(self):
+            return {
+                "arm_joint_position": np.zeros(5, dtype=np.float64),
+                "end_effector": {"state": np.zeros(1, dtype=np.float64)},
+            }
+
+        def send_action(self, action):
+            del action
+
+    camera = _FailingCamera()
+
+    class _FakeSO101Robot:
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            return action
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {"wrist_1": camera}
+
+    monkeypatch.setattr(SO101Robot, "build", lambda **kwargs: _FakeSO101Robot())
+
+    env = SO101Env(
+        config=SO101EnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            reset_on_init=False,
+            camera_max_age=0.5,
+            camera_reopen_attempts=5,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(
+            SO101Config(
+                node_rank=0,
+                serial_port="/dev/mock-so101",
+                calibration_id="bench",
+                camera_serials=["s1"],
+            )
+        ),
+        env_idx=0,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
+            env.step(np.zeros(6, dtype=np.float32))
+        assert camera.calls == [{"timeout": 0.5, "attempts": 5, "max_age": 0.5}]
+    finally:
+        env.close()
+
+
+def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure(monkeypatch):
+    """SO101Env retains its robot handle when disconnect fails so a retry can finish cleanup."""
+    from rlinf.envs.real.so101.base import SO101Env, SO101EnvConfig
+    from rlinf.robotics.parts.base import RobotPart
+    from rlinf.robotics.robots.so101 import SO101Robot
+
+    class _FakeArm(RobotPart):
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        @property
+        def observation_features(self):
+            return {}
+
+        def get_observation(self):
+            return {
+                "arm_joint_position": np.zeros(5, dtype=np.float64),
+                "end_effector": {"state": np.zeros(1, dtype=np.float64)},
+            }
+
+        def send_action(self, action):
+            del action
+
+    class _FlakyDisconnectRobot:
+        def __init__(self):
+            self.disconnect_calls = 0
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            self.disconnect_calls += 1
+            if self.disconnect_calls == 1:
+                raise RuntimeError("disconnect failed")
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {}
+
+    robot = _FlakyDisconnectRobot()
+    monkeypatch.setattr(SO101Robot, "build", lambda **kwargs: robot)
+
+    env = SO101Env(
+        config=SO101EnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            reset_on_init=False,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(
+            SO101Config(
+                node_rank=0,
+                serial_port="/dev/mock-so101",
+                calibration_id="bench",
+            )
+        ),
+        env_idx=0,
+    )
+    with pytest.raises(RuntimeError, match="disconnect failed"):
+        env.close()
+    assert env.robot is robot
+    assert robot.disconnect_calls == 1
+
+    env.close()
+    assert env.robot is None
+    assert robot.disconnect_calls == 2
+
+
+def _make_turtle2_env_with_cameras(
+    monkeypatch: pytest.MonkeyPatch,
+    camera_ids: list[int],
+    ready_flags: list[bool],
+) -> Turtle2Env:
+    from rlinf.envs.real.xsquare import base as xsquare_base
+    from rlinf.robotics.robots.turtle2 import Turtle2Config, Turtle2Robot
+
+    class _FakeCamera:
+        def __init__(self, ready: bool):
+            self._ready = ready
+
+        def is_ready(self) -> bool:
+            return self._ready
+
+    class _FakeTurtle2Robot:
+        def __init__(self):
+            self._poses = {
+                "left": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                "right": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            }
+            self._cameras = {
+                f"wrist_{idx + 1}": _FakeCamera(flag)
+                for idx, flag in enumerate(ready_flags)
+            }
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            for side in ("left", "right"):
+                if side in action:
+                    self._poses[side][:6] = action[side]["arm"]["tcp_pose"]
+                    self._poses[side][6] = action[side]["gripper"]["target"][0]
+
+        def get_observation(self):
+            obs = {
+                side: {"arm": {"tcp_pose": self._poses[side].copy()}}
+                for side in ("left", "right")
+            }
+            for cam_name in self._cameras:
+                obs[cam_name] = {"frame": np.zeros((16, 16, 3), dtype=np.uint8)}
+            return obs
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return dict(self._cameras)
+
+    monkeypatch.setattr(xsquare_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(Turtle2Robot, "build", lambda **kwargs: _FakeTurtle2Robot())
+    return Turtle2Env(
+        config=Turtle2EnvConfig(is_dummy=False, step_frequency=1000.0),
+        worker_info=None,
+        robot_info=_robot_info(Turtle2Config(node_rank=0, camera_ids=camera_ids)),
+        env_idx=0,
+    )
+
+
+def test_turtle2_accepts_a_camera_selected_by_a_nonzero_id(monkeypatch):
+    """Turtle2Env indexes camera parts by position even when camera_ids selects nonzero IDs."""
+    for camera_ids, ready in (
+        ([2], [True]),
+        ([1], [True]),
+        ([0, 1, 2], [True, True, True]),
+    ):
+        env = _make_turtle2_env_with_cameras(monkeypatch, camera_ids, ready)
+        env.close()
+
+
+def test_turtle2_refuses_a_camera_that_is_not_delivering(monkeypatch):
+    """Turtle2Env reports the failing hardware camera ID when a camera is missing or stalled."""
+    with pytest.raises(ValueError, match="Camera 3 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [2], [False])
+    with pytest.raises(ValueError, match="Camera 3 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [2], [])
+    with pytest.raises(ValueError, match="Camera 2 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [0, 1, 2], [True, False, True])

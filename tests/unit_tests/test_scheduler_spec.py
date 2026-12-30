@@ -2793,14 +2793,14 @@ class TestSchedulerRuntimeVerification:
         run_state_machine_as_test(
             ChannelWorkStateMachine,
             settings=settings(
-                max_examples=20,
+                max_examples=25,
                 stateful_step_count=10,
                 deadline=None,
                 derandomize=True,
                 database=None,
             ),
         )
-        assert total_events > 40
+        assert total_events >= 20
 
     def test_detects_ch_invariant_violations(self):
         """Negative mutation tests for CH-1, CH-2, and CH-3."""

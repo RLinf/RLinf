@@ -4950,6 +4950,7 @@ def test_decoupled_rollout_workers_split_any_step_among_themselves():
 def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(probe_pool):
     cfg = OmegaConf.create(
         {
+            "runner": {"enable_decoupled_mode": True},
             "env": {"group_name": "EnvGroup"},
             "rollout": {"rollout_queue_size": 2},
         }
@@ -7111,6 +7112,96 @@ def test_rollout_terminal_values_preserve_observations_and_routes(
         assert completed[2].final_prev_values.tolist() == [[4.0], [6.0]]
 
     _run_rollout_scenario(probe_pool, cfg, _scenario)
+
+
+@pytest.mark.parametrize("use_chat_template", [False, True])
+def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
+    tmp_path, monkeypatch, use_chat_template
+):
+    """VLMTrendRewardSFTDataset aligns SFT prompt-mask boundary with inference prefix."""
+    import json
+
+    from rlinf.data.datasets.vlm import vlm_trend_reward as vlm_trend_mod
+    from rlinf.data.datasets.vlm.vlm_trend_reward import VLMTrendRewardSFTDataset
+
+    class _Processor:
+        video_token = "<|video_pad|>"
+        assistant_prefix = "<|im_start|>assistant\n"
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert not tokenize
+            text = "".join(
+                f"<|im_start|>{msg['role']}\n{msg['content']}<|im_end|>\n"
+                for msg in messages
+            )
+            return text + self.assistant_prefix if add_generation_prompt else text
+
+        def __call__(self, *, text, **kwargs):
+            del kwargs
+            input_ids = torch.tensor([[ord(char) for char in text[0]]])
+            return {
+                "input_ids": input_ids,
+                "attention_mask": torch.ones_like(input_ids),
+            }
+
+    processor = _Processor()
+    monkeypatch.setattr(
+        vlm_trend_mod.AutoProcessor,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: processor),
+    )
+
+    data_file = tmp_path / "vlm_trend.jsonl"
+    data_file.write_text(
+        json.dumps(
+            {
+                "question": "Did the robot finish?",
+                "answer": "Yes",
+                "full_video": "full.mp4",
+                "video_clip": "clip.mp4",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_path": str(tmp_path)}},
+            "data": {
+                "system_prompt": "Score the attempt.",
+                "use_chat_template": use_chat_template,
+                "image_keys": [],
+                "prompt_key": "question",
+                "answer_key": "answer",
+                "max_prompt_length": 512,
+                "video_fps": 24.0,
+            },
+        }
+    )
+    dataset = VLMTrendRewardSFTDataset(
+        str(data_file),
+        cfg,
+        tokenizer=SimpleNamespace(eos_token_id=2),
+    )
+    videos = [torch.zeros(2, 3, 2, 2), torch.zeros(1, 3, 2, 2)]
+    question, answer = "Did the robot finish?", "Yes"
+    prompt, prefix, _ = dataset.process_inputs(
+        processor, dataset.system_prompt, use_chat_template, [question], videos
+    )
+    ids, length, attention_mask, label_mask, _ = dataset.encode_prompt(
+        question, videos, answer
+    )
+
+    assert prompt.count(processor.video_token) == 2
+    assert prompt.endswith(processor.assistant_prefix)
+    assert label_mask.shape == prefix["input_ids"].shape
+    prefix_length = int(label_mask.sum())
+    torch.testing.assert_close(ids[:prefix_length], prefix["input_ids"][0])
+    assert (
+        "".join(chr(token) for token in ids[prefix_length:].tolist())
+        == "Yes<|im_end|>\n"
+    )
+    assert length == int(attention_mask.sum())
 
 
 def test_vlm_trend_batch_video_metadata_stays_nested_per_sample():

@@ -9165,24 +9165,66 @@ class _PointReachDefaultChunkEnv(VectorEnv):
 
 def test_env_worker_inherits_process_into_struct_cfg_and_cli_ttl_parsing(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """EnvWorker inherits env.process into structured DictConfig splits and YAML/CLI parse idle_timeout_s."""
     import argparse
+    import contextlib
+
+    from testing_workers import local_worker_env
 
     from rlinf.cli.env import EnvCLI
     from rlinf.workers.env.env_worker import EnvWorker
 
-    struct_cfg = OmegaConf.create(
+    struct_cfg = make_cpu_placement_cfg(
         {
+            "cluster": {
+                "num_nodes": 1,
+                "component_placement": {
+                    "actor,env,rollout": {"node_group": "cluster", "placement": "0"}
+                },
+            },
             "env": {
                 "process": {"num_threads": 2},
                 "train": {"env_type": "shell", "total_num_envs": 1},
-            }
+            },
         }
     )
     OmegaConf.set_struct(struct_cfg, True)
-    resolved_cfg = EnvWorker.resolve_local_env_cfg(struct_cfg, struct_cfg.env.train)
-    assert resolved_cfg.process.num_threads == 2
+    captured: dict[str, Any] = {}
+
+    class _CapturedRoot:
+        def sync(self):
+            return self
+
+        def connect(self):
+            return None
+
+        def close(self):
+            return None
+
+        def __getitem__(self, idx: int):
+            return self
+
+    def _capture_launch(*args, **kwargs):
+        captured["env_cfg"] = kwargs["env_cfg"]
+        return _CapturedRoot()
+
+    monkeypatch.setattr(EnvClient, "launch", _capture_launch)
+    with local_worker_env(group_name="EnvGroup", cpu_torch=True, num_accelerators=1):
+        worker = EnvWorker(struct_cfg)
+    worker._port_lock.close()
+    with contextlib.ExitStack() as stack:
+        worker._launch_local_env(
+            assignment=worker.train_assignment,
+            num_envs_per_stage=1,
+            insert_delay=False,
+            split="train",
+            compression="none",
+            worker_device=None,
+            cleanup_stack=stack,
+        )
+    assert captured["env_cfg"].process.num_threads == 2
     assert "process" not in struct_cfg.env.train
 
     ttl_yaml = tmp_path / "ttl_env.yaml"

@@ -12908,3 +12908,353 @@ def test_standalone_openpi_eval_policy_without_external_openpi(tmp_path, monkeyp
     assert dummy_model.seen_sample_kwargs == {"num_steps": 5}
     assert out["actions"].shape == (train_cfg.model.action_horizon, 7)
     assert "prompt" in obs
+
+
+def test_dreamzero_sglang_adapter_orders_by_input_index_and_per_env_reset_mask(
+    monkeypatch,
+):
+    """DreamZeroSGLangAdapter validates reset_mask length and reorders actions by input_index."""
+    import importlib.util
+
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    dz_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "dreamzero"
+        / "sglang_adapter.py"
+    )
+    dz_spec = importlib.util.spec_from_file_location(
+        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
+    )
+    dz_module = importlib.util.module_from_spec(dz_spec)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
+    )
+    dz_spec.loader.exec_module(dz_module)
+    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
+
+    class _LocalDreamZeroAdapter(DreamZeroSGLangAdapter):
+        def __init__(self):
+            self.rank = 0
+            self._model = "dreamzero"
+            self._seed = 7
+
+        def _unapply(self, actions, obs=None):
+            del obs
+            return actions
+
+        def _actions_from_unapply(self, act_dict):
+            return act_dict.numpy()
+
+    adapter = _LocalDreamZeroAdapter()
+    payload = adapter._build_payload(
+        {
+            "state": np.zeros((3, 1, 7), dtype=np.float32),
+            "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+        },
+        RequestContext(mode="eval", stage_id=0, reset=[False, True, False]),
+    )
+    assert payload["parameters"]["reset_mask"] == [False, True, False]
+
+    with pytest.raises(ValueError, match="reset_mask length"):
+        adapter._build_payload(
+            {
+                "state": np.zeros((3, 1, 7), dtype=np.float32),
+                "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+            },
+            RequestContext(mode="eval", stage_id=0, reset=[True, False]),
+        )
+
+    actions, _ = adapter.decode_response(
+        {
+            "data": [
+                {"input_index": 1, "action": {"values": np.full((2, 7), 2.0)}},
+                {"input_index": 0, "action": {"values": np.full((2, 7), 1.0)}},
+            ]
+        },
+        converted_obs={},
+        mode="eval",
+    )
+    assert actions.shape == (2, 2, 7)
+    assert torch.all(actions[0] == 1.0)
+    assert torch.all(actions[1] == 2.0)
+
+
+def _make_local_lingbotvlav2_sft(vla_model: torch.nn.Module, **attrs):
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
+    )
+
+    class _LocalSft(LingbotVLAV2SftModel):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.vla_model = vla_model
+            self.sft_teachers = None
+            self.log_detailed_sft_metrics = False
+            self._moe_load_balance_cfg = None
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+    return _LocalSft()
+
+
+def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode():
+    """LingbotVLAV2SftModel keeps the VLM backbone in train mode unlike the RL action model."""
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+
+    class _Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.qwenvl_with_expert = torch.nn.Module()
+            self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
+
+    class _LocalRL(LingbotVLAV2ActionModel):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.vla_model = _Policy()
+
+    sft_model = _make_local_lingbotvlav2_sft(_Policy())
+    sft_model.train()
+
+    rl_model = _LocalRL()
+    rl_model.train()
+
+    assert sft_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not rl_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not hasattr(rl_model, "apply_fsdp2")
+    assert not hasattr(rl_model, "register_optimizer_hooks")
+
+
+def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
+    """LingbotVLAV2SftModel.sft_forward forwards batch tensors unmodified and filters metrics."""
+
+    class _CapturingPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+            self.received = None
+
+        def forward(self, **kwargs):
+            self.received = kwargs
+            scalar = torch.tensor(1.0)
+            loss_dict = {
+                "router_z_loss": torch.tensor(0.1),
+                "moe_summary/entropy_avg_rank0": torch.tensor(0.5),
+                "batch_mean_losses": torch.tensor([1.0, 2.0]),
+                "extra_detail": torch.tensor(0.25),
+            }
+            return scalar, scalar, scalar, scalar, scalar, scalar, loss_dict, None
+
+    policy = _CapturingPolicy()
+    adapter = _make_local_lingbotvlav2_sft(policy)
+    joint_mask = torch.tensor([[[True, False], [True, True]]])
+    action_is_pad = torch.tensor([[False, True]])
+    noise = torch.randn(1, 2, 2)
+    time_t = torch.tensor([0.25])
+    data = {
+        "images": torch.randn(1, 1, 3, 2, 2),
+        "img_masks": torch.ones(1, 1, dtype=torch.bool),
+        "state": torch.randn(1, 2),
+        "lang_tokens": torch.ones(1, 2, dtype=torch.long),
+        "lang_masks": torch.ones(1, 2, dtype=torch.bool),
+        "actions": torch.randn(1, 2, 2),
+        "joint_mask": joint_mask,
+        "action_is_pad": action_is_pad,
+        "noise": noise,
+        "time": time_t,
+        "depth_targets": torch.randn(1, 3, 2),
+        "future_depth_targets": torch.randn(1, 3, 2),
+        "future_video_targets": torch.randn(1, 3, 2),
+        "future_video_current_patch": torch.randn(1, 3, 2),
+    }
+    original_joint_mask = joint_mask.clone()
+    original_noise = noise.clone()
+    original_time = time_t.clone()
+
+    output = adapter.sft_forward(data)
+
+    assert torch.equal(policy.received["joint_mask"], original_joint_mask)
+    assert torch.equal(policy.received["action_is_pad"], action_is_pad)
+    assert torch.equal(policy.received["noise"], original_noise)
+    assert torch.equal(policy.received["time"], original_time)
+    assert torch.equal(data["joint_mask"], original_joint_mask)
+    assert policy.received["state"].dtype == data["state"].dtype
+    for key in (
+        "depth_targets",
+        "future_depth_targets",
+        "future_video_targets",
+        "future_video_current_patch",
+    ):
+        torch.testing.assert_close(policy.received[key], data[key], rtol=0, atol=0)
+    assert "router_z_loss" in output
+    assert "moe_summary/entropy_avg" in output
+    assert "moe_summary/entropy_avg_rank0" not in output
+    assert "batch_mean_losses" not in output
+    assert "extra_detail" not in output
+
+    adapter.log_detailed_sft_metrics = True
+    detailed = adapter.sft_forward(data)
+    assert "extra_detail" in detailed
+    assert "batch_mean_losses" not in detailed
+
+
+@pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
+def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
+    """AlignmentTeachers.add_targets fails fast when future alignment lacks future_pil_images."""
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        AlignmentTeachers,
+    )
+
+    class _LocalAlignmentTeachers(AlignmentTeachers):
+        def __init__(self, align_params):
+            self.align_params = align_params
+            self.depth_models = None
+            self.video_teacher = None
+
+    teachers = _LocalAlignmentTeachers({"depth": None, "use_future_video": True})
+    batch = {"pil_images": torch.ones(1), **future_images}
+
+    with pytest.raises(ValueError, match="requires future_pil_images"):
+        teachers.add_targets(batch, torch.device("cpu"), "cpu")
+
+
+def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook():
+    """LingbotVLAV2SftModel attaches the MoE bias update hook only when configured."""
+    pytest.importorskip("lingbotvla.models.vla.lingbot_vla.moe_load_balance")
+    from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla import (
+        Qwen2TokenMoeBlock,
+    )
+
+    class _LocalMoeBlock(Qwen2TokenMoeBlock):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.register_buffer("tokens_per_expert", torch.tensor([10.0, 2.0]))
+            self.register_buffer("e_score_correction_bias", torch.zeros(2))
+            self.register_buffer("last_tokens_per_expert", torch.zeros(2))
+
+    param = torch.nn.Parameter(torch.randn(2, 2))
+    adapter = _make_local_lingbotvlav2_sft(
+        torch.nn.Linear(2, 2),
+        moe=_LocalMoeBlock(),
+        _moe_load_balance_cfg={
+            "coeff": 0.5,
+            "bias_centering": False,
+            "update_interval": 1,
+        },
+    )
+    opt_sft = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_sft)
+    opt_sft.step()
+    torch.testing.assert_close(
+        adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
+    )
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
+
+    adapter_no_moe = _make_local_lingbotvlav2_sft(
+        torch.nn.Linear(2, 2),
+        moe=_LocalMoeBlock(),
+        _moe_load_balance_cfg=None,
+    )
+    opt_no_moe = torch.optim.SGD([param], lr=1e-3)
+    adapter_no_moe.register_optimizer_hooks(opt_no_moe)
+    opt_no_moe.step()
+    torch.testing.assert_close(
+        adapter_no_moe.moe.e_score_correction_bias, torch.zeros(2)
+    )
+    torch.testing.assert_close(
+        adapter_no_moe.moe.tokens_per_expert, torch.tensor([10.0, 2.0])
+    )
+
+
+def _make_openpi_prefix_harness(rlt_cfg):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.prefix import OpenPiPrefixMixin
+
+    class _OpenPiPrefixHarness(OpenPiPrefixMixin, torch.nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.rlt_cfg = cfg
+
+        _select_rlt_prefix_embeddings = Pi0._select_rlt_prefix_embeddings
+
+    return _OpenPiPrefixHarness(rlt_cfg)
+
+
+def test_encode_vlm_prefix_flat_mean_pool_with_mask():
+    """OpenPiPrefixMixin masked_mean pooling averages only unmasked prefix positions."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    model = _make_openpi_prefix_harness(
+        OpenPiPytorchRLTConfig(prefix_pool="masked_mean")
+    )
+    prefix = torch.tensor(
+        [
+            [[1.0, 0.0], [3.0, 0.0], [9.0, 0.0]],
+            [[2.0, 0.0], [4.0, 0.0], [8.0, 0.0]],
+        ]
+    )
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    pooled = model._encode_vlm_prefix_flat(prefix, mask)
+    torch.testing.assert_close(pooled[0], torch.tensor([2.0, 0.0]))
+    torch.testing.assert_close(pooled[1], torch.tensor([2.0, 0.0]))
+
+
+def test_encode_vlm_prefix_flat_mean_pool_without_mask():
+    """OpenPiPrefixMixin mean pooling ignores mask and averages all prefix tokens."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    model = _make_openpi_prefix_harness(OpenPiPytorchRLTConfig(prefix_pool="mean"))
+    prefix = torch.ones(2, 4, 3)
+    pooled = model._encode_vlm_prefix_flat(prefix, torch.ones(2, 4, dtype=torch.bool))
+    torch.testing.assert_close(pooled, torch.ones(2, 3))
+
+
+def test_encode_vlm_prefix_flat_uses_shared_pool_prefix():
+    """OpenPiPrefixMixin delegates last-token pooling directly to shared pool_prefix."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+    from rlinf.models.embodiment.prefix_features import pool_prefix
+
+    model = _make_openpi_prefix_harness(OpenPiPytorchRLTConfig(prefix_pool="last"))
+    prefix = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    mask = torch.tensor([[True, False], [True, True]])
+    pooled = model._encode_vlm_prefix_flat(prefix, mask)
+    torch.testing.assert_close(pooled, pool_prefix(prefix, mask, mode="last"))
+
+
+def test_prefix_pooling_requires_rlt_only_for_rlt_tokens():
+    """OpenPiPrefixMixin requires the RLT head only when prefix_pool resolves to rlt_token."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    for pool, use_rlt, required in (
+        ("masked_mean", False, False),
+        ("rlt_token", True, True),
+    ):
+        model = _make_openpi_prefix_harness(
+            OpenPiPytorchRLTConfig(use_rlt=use_rlt, prefix_pool=pool)
+        )
+        assert model._stage2_requires_rlt() is required
+
+
+@pytest.mark.parametrize("image_only,expected", [(True, 2.0), (False, 51.0)])
+def test_stage2_pooling_respects_explicit_image_only_setting(image_only, expected):
+    """OpenPiPrefixMixin._encode_stage2_z slices language tokens out when image_only=True."""
+    from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+
+    cfg = OmegaConf.create(
+        {
+            "prefix": {"pool": "masked_mean", "image_only": image_only},
+            "openpi": {"use_rlt": False},
+        }
+    )
+    model = _make_openpi_prefix_harness(build_rlt_config(cfg.openpi, parent_cfg=cfg))
+    hidden = torch.tensor([[[2.0], [4.0], [100.0]]])
+    mask = torch.tensor([[True, False, True]])
+    language = torch.ones(1, 1, dtype=torch.long)
+    pooled = model._encode_stage2_z(hidden, mask, language)
+    torch.testing.assert_close(pooled, torch.tensor([[expected]]))

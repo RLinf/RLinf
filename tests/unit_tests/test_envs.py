@@ -4062,3 +4062,374 @@ def test_embodied_runners_delegate_eval_finalization_to_env_hook():
         logger=fake_logger,
     )
     assert fallback_runner.evaluate()["success_once"] == pytest.approx(0.5)
+
+
+class _ConstantWorldModelReward(torch.nn.Module):
+    def __init__(self, reward: float):
+        super().__init__()
+        self.reward = reward
+
+    def predict_rew(self, frames):
+        return torch.full((frames.shape[0],), self.reward, device=frames.device)
+
+
+class _ScriptedWorldModelReward(torch.nn.Module):
+    def __init__(self, scores: list[float]):
+        super().__init__()
+        self.scores = list(scores)
+        self.calls = 0
+
+    def predict_rew(self, frames):
+        self.calls += 1
+        return torch.full((frames.shape[0],), self.scores.pop(0), device=frames.device)
+
+
+class _BlankWorldModelBackend:
+    supports_kir = False
+    condition_frame_length = 2
+    image_size = (8, 8)
+
+    def __init__(self, cfg, device):
+        del device
+        self.chunk = cfg.chunk
+        self.last_seeds = None
+
+    @staticmethod
+    def load_reward_model(cfg):
+        return _ConstantWorldModelReward(cfg.unit_test_reward)
+
+    def reward_instructions(self, env):
+        del env
+        return None
+
+    def open_session(self, env_ids, init_frames, init_actions, seeds):
+        del env_ids, init_frames, init_actions
+        self.last_seeds = list(seeds)
+
+    def generate(self, env_ids, actions):
+        del actions
+        return torch.zeros(len(env_ids), 3, self.chunk, *self.image_size)
+
+    def close_session(self, env_ids):
+        del env_ids
+
+    def offload(self):
+        pass
+
+    def onload(self):
+        pass
+
+
+class _ScriptedWorldModelBackend(_BlankWorldModelBackend):
+    @staticmethod
+    def load_reward_model(cfg):
+        return _ScriptedWorldModelReward(cfg.unit_test_scores)
+
+
+def _make_blank_world_model_env(
+    tmp_path, *, backend_name: str, reward: float, **overrides
+):
+    from rlinf.envs.sim.world_model import registry
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+
+    if registry.get_backend_name("unit_test_blank") is None:
+        registry.register_backend("unit_test_blank")(_BlankWorldModelBackend)
+    if registry.get_backend_name("unit_test_scripted") is None:
+        registry.register_backend("unit_test_scripted")(_ScriptedWorldModelBackend)
+
+    frame = {
+        "image": np.zeros((8, 8, 3), dtype=np.uint8),
+        "task": "adjust the bottle",
+        "delta_action": np.zeros(14, dtype=np.float32),
+    }
+    for episode in range(2):
+        np.save(tmp_path / f"episode_{episode}.npy", np.array([frame, frame]))
+    cfg = OmegaConf.create(
+        {
+            "backend": backend_name,
+            "wm_env_type": "robotwin",
+            "seed": 0,
+            "auto_reset": True,
+            "ignore_terminations": True,
+            "max_episode_steps": 4,
+            "chunk": 2,
+            "action_dim": 14,
+            "reward_coef": 1.0,
+            "unit_test_reward": reward,
+            "initial_image_path": str(tmp_path),
+            "enable_kir": False,
+            "use_fixed_reset_state_ids": True,
+            "group_size": 1,
+            "video_cfg": {"save_video": False},
+            **overrides,
+        }
+    )
+    env = WorldModelEnv(cfg, num_envs=2, seed_offset=0, total_num_processes=1)
+    env.reset()
+    return env
+
+
+def test_world_model_env_episode_reward_pays_the_window_peak_at_the_limit(tmp_path):
+    """WorldModelEnv scores only post-warmup frames and resets window peak each episode."""
+    env = _make_blank_world_model_env(
+        tmp_path,
+        backend_name="unit_test_scripted",
+        reward=0.0,
+        unit_test_scores=[1.0, 0.5],
+        reward_mode="episode_window_max",
+        reward_first_frame=3,
+        terminate_at_max_episode_steps=True,
+    )
+    actions = torch.zeros(2, 2, 14)
+
+    rewards = [env.chunk_step(actions)[1] for _ in range(4)]
+
+    assert env.reward_model.calls == 2
+    assert not rewards[0].any()
+    assert rewards[1][:, -1].eq(1).all() and not rewards[1][:, :-1].any()
+    assert not rewards[2].any() and not rewards[3].any()
+
+
+def test_world_model_env_echoes_the_last_command_as_state(tmp_path):
+    """WorldModelEnv echoes the final chunk command as state and resets to rest_action."""
+    rest = [0.0] * 6 + [1.0] + [0.0] * 6 + [1.0]
+    env = _make_blank_world_model_env(
+        tmp_path,
+        backend_name="unit_test_blank",
+        reward=0.0,
+        seed=11,
+        state_from_last_action=True,
+        rest_action=rest,
+    )
+    assert env.backend.last_seeds == [11, 11]
+    rest_states = torch.tensor([rest, rest])
+    actions = torch.arange(2 * 2 * 14, dtype=torch.float32).reshape(2, 2, 14)
+
+    obs, _ = env.reset()
+    assert torch.equal(obs["states"].cpu(), rest_states)
+
+    obs_list, *_ = env.chunk_step(actions)
+    assert torch.equal(obs_list[0]["states"].cpu(), actions[:, -1])
+
+    obs_list, _, _, _, infos = env.chunk_step(actions + 1)
+    assert torch.equal(obs_list[0]["states"].cpu(), rest_states)
+    assert torch.equal(
+        infos[0]["final_observation"]["states"].cpu(), actions[:, -1] + 1
+    )
+
+
+def test_bwm_history_condition_noises_all_but_the_reset_frame():
+    """BWM history conditioning keeps frame 0 noiseless and deterministically noises history."""
+    from rlinf.envs.sim.world_model.backend import bwm
+
+    first = torch.ones(1, 2, 3, 2, 2)
+
+    def _condition(noise: bool, seed: int = 5):
+        latents = torch.zeros(1, 2, 5, 2, 2)
+        inputs = {"first_frame_latents": first, "latents": latents, "seed": seed}
+        cond, history_t = bwm._history_condition_latents(
+            None, inputs, use_history_condition_noise_in_inference=noise
+        )
+        assert history_t == 3
+        assert torch.equal(latents[:, :, :3], cond)
+        assert latents[:, :, 3:].eq(0).all()
+        return cond
+
+    assert torch.equal(_condition(noise=False), first)
+    noised = _condition(noise=True)
+    assert torch.equal(noised[:, :, 0], first[:, :, 0])
+    assert not torch.equal(noised[:, :, 1:], first[:, :, 1:])
+    assert torch.equal(noised, _condition(noise=True))
+    assert not torch.equal(noised, _condition(noise=True, seed=6))
+
+
+def test_bwm_backend_rolls_its_condition_window(monkeypatch):
+    """BwmBackend keeps frame 0 pinned and rolls generated frames and bridged poses."""
+    from rlinf.envs.sim.world_model.backend import bwm
+
+    class _RecordingPipeline:
+        torch_dtype = torch.float32
+
+        def __init__(self, image_size):
+            self.image_size = image_size
+            self.calls: list[dict[str, Any]] = []
+
+        def __call__(self, **kwargs):
+            self.calls.append(kwargs)
+            return torch.full((1, 3, 61, *self.image_size), float(len(self.calls)))
+
+    class _HalfActionBridge:
+        def __init__(self, **kwargs):
+            del kwargs
+
+        def __call__(self, joint14):
+            return np.asarray(joint14, dtype=np.float32) * 0.5
+
+    class _LocalPipelineBwmBackend(bwm.BwmBackend):
+        def __init__(self, cfg, device, pipe):
+            self._test_pipe = pipe
+            super().__init__(cfg, device)
+
+        def _build_pipeline(self):
+            return self._test_pipe
+
+    pipe = _RecordingPipeline((4, 6))
+    monkeypatch.setattr(bwm, "RobotwinActionBridge", _HalfActionBridge)
+    cfg = OmegaConf.create(
+        {
+            "chunk": 50,
+            "condition_frame_length": 9,
+            "image_size": [4, 6],
+            "num_inference_steps": 2,
+            "action_dim": 14,
+            "rest_action": [0.0] * 14,
+            "action_bridge": {
+                "urdf_path": "",
+                "srdf_path": "",
+                "stat_path": "",
+                "robot_pose": [0.0] * 7,
+            },
+        }
+    )
+    backend = _LocalPipelineBwmBackend(cfg, torch.device("cpu"), pipe)
+    reset_window = [torch.full((3, 1, 4, 6), -1.0)] * 9
+    backend.open_session([0], [reset_window], torch.zeros(1, 9, 14), seeds=[7])
+
+    frames = backend.generate([0], torch.ones(1, 50, 14))
+    backend.generate([0], torch.full((1, 50, 14), 2.0))
+
+    assert frames.shape == (1, 3, 50, 4, 6)
+    first, second = pipe.calls
+    assert (first["seed"], second["seed"]) == (7, 8)
+    assert first["action"][0, :9].eq(0.0).all()
+    assert first["action"][0, 9:].eq(0.5).all()
+    assert second["input_video"][0, :, 0].eq(-1.0).all()
+    assert second["input_video"][0, :, 1:].eq(1.0).all()
+    assert second["action"][0, 0].eq(0.0).all()
+    assert second["action"][0, 1:9].eq(0.5).all()
+    assert second["action"][0, 9:].eq(1.0).all()
+
+
+def test_art_cluster_features_measure_full_eef_and_object_rotations():
+    """ART cluster features map positions, SO(3) chordal rotations, gripper, and time."""
+    from rlinf.envs.sim.libero.art_state import (
+        ART_ANGLE_UNIT_RAD,
+        cluster_features,
+        object_state,
+    )
+
+    state = {
+        "object_position": np.zeros(3),
+        "goal_position": np.ones(3) * 0.01,
+        "object_quaternion": np.array([1.0, 0.0, 0.0, 0.0]),
+        "eef_position": np.ones(3) * 0.02,
+        "eef_rotation": np.eye(3),
+    }
+    baseline = cluster_features(state, np.array([0.01, -0.01]), 20)
+    assert baseline.shape == (26,)
+    np.testing.assert_allclose(baseline[:6], [2, 2, 2, -1, -1, -1])
+    np.testing.assert_allclose(baseline[-2:], [2, 1])
+    for angle in np.radians([10, 45, 60, 90, 180]):
+        c, s = np.cos(angle), np.sin(angle)
+        for axis in range(3):
+            rotation = np.eye(3)
+            i, j = (axis + 1) % 3, (axis + 2) % 3
+            rotation[i, i] = rotation[j, j] = c
+            rotation[i, j], rotation[j, i] = -s, s
+            quaternion = np.zeros(4)
+            quaternion[0], quaternion[axis + 1] = np.cos(angle / 2), np.sin(angle / 2)
+            expected = 2 * np.sin(angle / 2) / ART_ANGLE_UNIT_RAD
+            for key, value in (
+                ("eef_rotation", rotation),
+                ("object_quaternion", quaternion),
+            ):
+                feature = cluster_features(
+                    dict(state, **{key: value}), np.array([0.01, -0.01]), 20
+                )
+                np.testing.assert_allclose(np.linalg.norm(feature - baseline), expected)
+                if key == "object_quaternion":
+                    np.testing.assert_allclose(
+                        feature,
+                        cluster_features(
+                            dict(state, object_quaternion=-quaternion),
+                            np.array([0.01, -0.01]),
+                            20,
+                        ),
+                    )
+
+    # Verify object_state extracts free-joint pose, fixture goal, and contact phase.
+    def _make_sim_env(grasped: bool, contact: bool):
+        qpos = np.array([0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0])
+        sim_data = SimpleNamespace(
+            get_joint_qpos=lambda j: qpos if j == "mug_joint" else np.zeros(1),
+            body_xpos=np.array([[0.0, 0.0, 0.0], [0.4, 0.5, 0.6]]),
+            site_xpos=np.array([[0.7, 0.8, 0.9]]),
+            site_xmat=np.array([np.eye(3).ravel()]),
+        )
+        sim_model = SimpleNamespace(
+            body_name2id=lambda name: 1 if name == "plate_root" else 0
+        )
+        core = SimpleNamespace(
+            obj_of_interest=["mug", "plate"],
+            objects_dict={"mug": SimpleNamespace(joints=["mug_joint"])},
+            fixtures_dict={"plate": SimpleNamespace(root_body="plate_root")},
+            sim=SimpleNamespace(data=sim_data, model=sim_model),
+            robots=[SimpleNamespace(gripper="g0", eef_site_id=0)],
+            _check_grasp=lambda _g, _o: grasped,
+            check_contact=lambda _g, _o: contact,
+        )
+        return SimpleNamespace(env=core)
+
+    assert object_state(_make_sim_env(False, False))["phase"] == "free"
+    assert object_state(_make_sim_env(False, True))["phase"] == "contact"
+    grasped_state = object_state(_make_sim_env(True, True))
+    assert grasped_state["phase"] == "grasped"
+    np.testing.assert_allclose(grasped_state["goal_position"], [0.4, 0.5, 0.6])
+
+
+def test_scatter_at_last_valid_step_places_values_at_last_valid_index():
+    """scatter_at_last_valid_step writes values to each row's last executed slot."""
+    from rlinf.envs.utils import scatter_at_last_valid_step
+
+    vals = torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.float32)
+    full = scatter_at_last_valid_step(vals, chunk_size=3, counts=None)
+    torch.testing.assert_close(
+        full,
+        torch.tensor(
+            [
+                [0.0, 0.0, 1.5],
+                [0.0, 0.0, 2.5],
+                [0.0, 0.0, 3.5],
+                [0.0, 0.0, 4.5],
+            ]
+        ),
+    )
+
+    partial = scatter_at_last_valid_step(vals, chunk_size=4, counts=[0, 1, 3, 9])
+    torch.testing.assert_close(
+        partial,
+        torch.tensor(
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [2.5, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 3.5, 0.0],
+                [0.0, 0.0, 0.0, 4.5],
+            ]
+        ),
+    )
+
+    flags = scatter_at_last_valid_step(
+        torch.tensor([True, True, False]), chunk_size=3, counts=torch.tensor([2, 0, 3])
+    )
+    assert flags.dtype == torch.bool
+    assert flags.tolist() == [
+        [False, True, False],
+        [False, False, False],
+        [False, False, False],
+    ]
+    assert scatter_at_last_valid_step(
+        vals, chunk_size=0, counts=[1, 1, 1, 1]
+    ).shape == (
+        4,
+        0,
+    )

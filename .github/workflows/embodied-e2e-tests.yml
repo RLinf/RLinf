@@ -1978,6 +1978,13 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install embodied --model lingbotvlav2 --env robotwin
 
+      - name: LingBotVLA V2 unit tests
+        timeout-minutes: 5
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py -k lingbotvlav2
+
       - name: RoboTwin-LingBotVLA V2 PPO test
         timeout-minutes: 30
         run: |
