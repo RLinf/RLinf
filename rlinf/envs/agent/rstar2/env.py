@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import sys
 import uuid
@@ -26,20 +25,20 @@ from typing import Annotated, Any, ClassVar
 from rlinf.envs.agent_env import AgentEnv, ToolSpec, tool
 from rlinf.envs.env import EvalResult
 from rlinf.envs.manifest import cfg_get
+from rlinf.envs.sandbox.base import CoWWorkspaceMixin
 from rlinf.envs.sandbox.container import ContainerSandbox
 
-# Executed inside each isolated call via ``python -u -I -c _RUNNER_SOURCE <payload_file>``.
-# Reads and unlinks the per-call JSON payload before running untrusted code in a
-# fresh temp directory so concurrent calls cannot interfere or shadow stdlib.
+# Executed inside each isolated per-call directory via
+# ``python -u -I -c _RUNNER_SOURCE payload.json``.
+# Reads and unlinks the JSON payload before running untrusted code so
+# concurrent calls cannot interfere or shadow stdlib.
 _RUNNER_SOURCE = r"""
 import ast
 import contextlib
 import io
 import json
 import os
-import shutil
 import sys
-import tempfile
 import threading
 import traceback
 
@@ -117,18 +116,21 @@ class PersistentExecutor:
             if last_expr:
                 try:
                     compiled_expr = compile(last_expr, "<string>", "eval")
-                    with stdout_context, stderr_context:
-                        last_value = eval(compiled_expr, self.exec_globals)
-                    if last_value is not None:
-                        print(repr(last_value), file=sys.stdout)
-                except Exception:
-                    try:
+                except SyntaxError:
+                    compiled_expr = None
+                try:
+                    if compiled_expr is not None:
+                        with stdout_context, stderr_context:
+                            last_value = eval(compiled_expr, self.exec_globals)
+                        if last_value is not None:
+                            print(repr(last_value), file=sys.stdout)
+                    else:
                         compiled_stmt = compile(last_expr, "<string>", "exec")
                         with stdout_context, stderr_context:
                             exec(compiled_stmt, self.exec_globals)
-                    except Exception as exc:
-                        line_offset = len(main_code.splitlines()) if main_code else 0
-                        raise CodeExecutionError(exc, last_expr, line_offset)
+                except Exception as exc:
+                    line_offset = len(main_code.splitlines()) if main_code else 0
+                    raise CodeExecutionError(exc, last_expr, line_offset)
         except Exception as exc:
             if isinstance(exc, CodeExecutionError):
                 print(str(exc), file=sys.stderr)
@@ -150,9 +152,7 @@ def _main() -> None:
     code = str(payload.get("code", ""))
     stdin_text = str(payload.get("input", ""))
 
-    run_dir = tempfile.mkdtemp(prefix=".rstar2-call-", dir=os.getcwd())
-
-    def _cleanup() -> None:
+    def _flush() -> None:
         try:
             sys.stdout.flush()
         except Exception:
@@ -161,10 +161,9 @@ def _main() -> None:
             sys.stderr.flush()
         except Exception:
             pass
-        shutil.rmtree(run_dir, ignore_errors=True)
 
     def _finish(exit_code: int) -> None:
-        _cleanup()
+        _flush()
         os._exit(exit_code)
 
     raw_timeout = os.environ.get("RLINF_TIMEOUT_S")
@@ -180,13 +179,12 @@ def _main() -> None:
             timer.start()
 
     try:
-        os.chdir(run_dir)
         sys.stdin = io.StringIO(stdin_text)
         PersistentExecutor().execute_code(code, _finish)
     finally:
         if timer is not None:
             timer.cancel()
-        _cleanup()
+        _flush()
 
 
 if __name__ == "__main__":
@@ -283,21 +281,29 @@ class Rstar2CodeEnv(AgentEnv):
             )
 
         sb = self.sandboxes["code"]
-        payload_rel = f".rstar2-payload-{uuid.uuid4().hex[:12]}.json"
+        call_dir = f".rstar2-call-{uuid.uuid4().hex[:12]}"
+        payload_rel = f"{call_dir}/payload.json"
         payload_bytes = json.dumps({"code": code, "input": input}).encode("utf-8")
 
-        try:
-            await sb.put_file(payload_rel, payload_bytes)
-            async with self._get_semaphore():
+        async with self._get_semaphore():
+            try:
+                await sb.put_file(payload_rel, payload_bytes)
                 res = await sb.exec(
-                    [self._python_bin, "-u", "-I", "-c", _RUNNER_SOURCE, payload_rel],
+                    [
+                        self._python_bin,
+                        "-u",
+                        "-I",
+                        "-c",
+                        _RUNNER_SOURCE,
+                        "payload.json",
+                    ],
                     timeout_s=self._timeout_s + 1.0,
+                    cwd=call_dir,
                     env={"RLINF_TIMEOUT_S": str(self._timeout_s)},
                 )
-        finally:
-            if sb.workdir is not None:
-                with contextlib.suppress(OSError):
-                    (sb.workdir / payload_rel).unlink(missing_ok=True)
+            finally:
+                if sb.workdir is not None:
+                    CoWWorkspaceMixin.remove_workspace(sb.workdir / call_dir)
 
         if not res.timed_out and res.exit_code == 0:
             parts = ["Tool call success"]

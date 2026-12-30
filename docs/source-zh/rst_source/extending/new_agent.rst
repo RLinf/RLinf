@@ -325,7 +325,7 @@
      print_outputs: False
      is_dynamic_rollout_batch: False
 
-在入口脚本中拉起两个 Worker 组并传入 ``AgentRunner``\ （完整示例见 ``examples/agent/searchr1/train.py``）：
+在入口脚本中拉起两个 Worker 组并传入 ``AgentRunner``\ （基于 ``AgentEnv`` 的完整 ``AgentRunner`` 入口脚本见 ``examples/agent/searchr1/train.py``）：
 
 .. code-block:: python
 

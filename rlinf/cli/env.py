@@ -435,16 +435,13 @@ class EnvCLI:
             except (FileNotFoundError, ValueError):
                 return resolved, "train"
 
-        if candidate.suffix.lower() in {".yaml", ".yml"}:
-            return raw_config, explicit_split or "train"
-
         try:
             root = RecipeCatalog.find_repo_root(repo_root)
-        except FileNotFoundError:
-            raise FileNotFoundError(
-                f"YAML config not found: {candidate.resolve()}"
-            ) from None
-        spec = RecipeCatalog(root).resolve_any_mode(raw_config)
+            spec = RecipeCatalog(root).resolve_any_mode(raw_config)
+        except (FileNotFoundError, ValueError):
+            if candidate.suffix.lower() in {".yaml", ".yml"}:
+                return raw_config, explicit_split or "train"
+            raise
         split = explicit_split or ("eval" if spec.mode is RecipeMode.EVAL else "train")
         return spec.config_file.resolve(), split
 

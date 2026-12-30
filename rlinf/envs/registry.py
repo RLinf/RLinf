@@ -185,12 +185,16 @@ class EnvRegistry:
             # override install metadata (e.g. deps/sandbox/python); inherit omitted
             # fields and keep live in-process loader objects when unchanged.
             overrides: dict[str, Any] = {}
-            special_fields = frozenset({"name", "loader", "sandbox", "env_vars"})
+            special_fields = frozenset(
+                {"name", "loader", "sandbox", "env_vars", "max_clients"}
+            )
             for f in dataclass_fields(EnvManifest):
                 if f.name in special_fields:
                     continue
                 if f.name not in raw or raw[f.name] is None:
                     overrides[f.name] = getattr(base, f.name)
+            if "max_clients" not in raw:
+                overrides["max_clients"] = base.max_clients
             overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
                 overrides["sandbox"] = (

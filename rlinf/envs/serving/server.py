@@ -2156,21 +2156,6 @@ class EnvServer(Generic[EnvT]):
             total_num_processes=self._total_num_processes,
         )
 
-        if self._manifest.max_clients == 1:
-            resolved_factory = self._runtime.resolve_factory()
-            resolved_cls = _EnvInspector.unwrap_factory(resolved_factory)
-            if (
-                isinstance(resolved_cls, type)
-                and issubclass(resolved_cls, Env)
-                and resolved_cls.max_clients != 1
-            ):
-                self._manifest = replace(
-                    self._manifest, max_clients=resolved_cls.max_clients
-                )
-                self._runtime.manifest = self._manifest
-                self._pool.max_clients = resolved_cls.max_clients
-                self._meta["max_clients"] = resolved_cls.max_clients
-
         if self._manifest.batched or self._pool.is_shared:
             for entry in self._pool.envs:
                 if self._closed:

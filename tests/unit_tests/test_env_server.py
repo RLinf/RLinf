@@ -16855,24 +16855,101 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                         for s in multi_sessions:
                             await s.close()
 
-        # 7. Bounded max_clients=2 admits 2 concurrent clients, rejects 3rd with 409, then admits after release.
-        async with EnvServer(_BoundedSharedEnv, num_envs=1) as b_srv:
-            async with (
-                b_srv.client() as c1,
-                b_srv.client() as c2,
-                b_srv.client() as c3,
-            ):
+                        # Sequential open/close sessions stay balanced across shards instead of pinning to shard 0.
+                        c1_seq = srv1._pool.envs[0].env.calls
+                        c2_seq = srv2._pool.envs[0].env.calls
+                        for idx in range(6):
+                            async with multi.new_session() as sess:
+                                assert (
+                                    await sess.call_tool(
+                                        "slow_echo",
+                                        {"value": f"s{idx}", "delay_s": 0.0},
+                                    )
+                                    == f"echo:s{idx}"
+                                )
+                        assert srv1._pool.envs[0].env.calls - c1_seq == 3
+                        assert srv2._pool.envs[0].env.calls - c2_seq == 3
+
+        # 6b. Shared _post_op fails over cleanly to a healthy shard when its pinned shard goes down.
+        srv_a = EnvServer(_ConcurrentSharedEnv, num_envs=1)
+        srv_b = EnvServer(_ConcurrentSharedEnv, num_envs=1)
+        await srv_a.start()
+        await srv_b.start()
+        try:
+            async with EnvServer.from_endpoints([srv_a.url, srv_b.url]) as head_fo:
+                async with head_fo.client() as fo_client:
+                    await fo_client.allocate()
+                    assert fo_client._allocation is not None
+                    first_url = fo_client._allocation.url
+                    victim = srv_a if first_url == srv_a.url else srv_b
+                    survivor = srv_b if victim is srv_a else srv_a
+                    await victim.close()
+                    assert (
+                        await fo_client.call_tool(
+                            "slow_echo", {"value": "failover", "delay_s": 0.0}
+                        )
+                        == "echo:failover"
+                    )
+                    assert fo_client._allocation.url == survivor.url
+        finally:
+            await srv_a.close()
+            await srv_b.close()
+
+        # 7. Bounded max_clients=2 admits 2 concurrent clients, rejects 3rd with 409, then admits after release,
+        #    and allocate_batch_locked handles uneven load + 409 without corrupting entry state.
+        async with EnvServer(_BoundedSharedEnv, num_envs=2) as b_srv:
+            async with b_srv.client(env_index=0) as c0, b_srv.client(env_index=0) as c1:
+                await c0.allocate()
                 await c1.allocate()
-                await c2.allocate()
-                with pytest.raises(RPCError) as cap_exc:
-                    await c3.allocate()
-                assert cap_exc.value.status == 409
-                await c1.release()
-                await c3.allocate()
-                assert (
-                    await c3.call_tool("slow_echo", {"value": "ok", "delay_s": 0.0})
-                    == "echo:ok"
-                )
+                async with b_srv.client(env_index=0) as c_over:
+                    with pytest.raises(RPCError) as cap_exc:
+                        await c_over.allocate()
+                    assert cap_exc.value.status == 409
+                # env[0] is full (2/2), env[1] has 2 free slots: batch of 2 succeeds, batch of 3 fails cleanly.
+                async with b_srv._pool.lock:
+                    with pytest.raises(RPCError) as batch_over:
+                        b_srv._pool.allocate_batch_locked(["x1", "x2", "x3"])
+                    assert batch_over.value.status == 409
+                    assert b_srv._pool.envs[1].is_free
+                    batch = b_srv._pool.allocate_batch_locked(["b1", "b2"])
+                    assert [entry.env_index for _, entry in batch] == [1, 1]
+                    b_srv._pool.detach_client_locked("b1")
+                    b_srv._pool.detach_client_locked("b2")
+                await c0.release()
+                async with b_srv.client(env_index=0) as c_reused:
+                    await c_reused.allocate()
+                    assert (
+                        await c_reused.call_tool(
+                            "slow_echo", {"value": "ok", "delay_s": 0.0}
+                        )
+                        == "echo:ok"
+                    )
+
+        # 8. Explicit EnvManifest(max_clients=1) is honored on AgentEnv, and raw max_clients=None overrides base.
+        forced_manifest = EnvManifest(
+            name="forced_excl_shared", loader=_ConcurrentSharedEnv, max_clients=1
+        )
+        async with EnvServer.from_manifest(forced_manifest, num_envs=1) as excl_srv:
+            assert excl_srv._pool.max_clients == 1
+            assert excl_srv._pool.is_exclusive
+        with EnvRegistry._LOCK:
+            prev_reg = EnvRegistry._MANIFESTS.get("tmp_max_clients_base")
+            EnvRegistry._MANIFESTS["tmp_max_clients_base"] = EnvManifest(
+                name="tmp_max_clients_base",
+                loader=_BoundedSharedEnv,
+                max_clients=2,
+            )
+        try:
+            merged_null = EnvRegistry.from_raw_manifest(
+                {"name": "tmp_max_clients_base", "max_clients": None}
+            )
+            assert merged_null.max_clients is None
+        finally:
+            with EnvRegistry._LOCK:
+                if prev_reg is None:
+                    EnvRegistry._MANIFESTS.pop("tmp_max_clients_base", None)
+                else:
+                    EnvRegistry._MANIFESTS["tmp_max_clients_base"] = prev_reg
 
     asyncio.run(_run())
 
@@ -16973,13 +17050,17 @@ def test_rstar2_code_env_execution_and_schema():
                 assert out_stdin.startswith("Tool call success\n")
                 assert "stdout: 42" in out_stdin
 
-                # 3. Runtime error formats line number, flushes stdout before exit, and includes 'error'.
+                # 3. Runtime error formats line number, flushes stdout before exit, runs last_expr once, and includes 'error'.
                 out_err = await client.call_tool(
                     "python_code_with_standard_io",
-                    {"code": "print('before_err')\na = 1\nb = a / 0", "input": ""},
+                    {
+                        "code": "print('before_err')\na = 1\n(print('ONCE') or a / 0)",
+                        "input": "",
+                    },
                 )
                 assert out_err.startswith("Tool call failure\nreason: Runtime error")
                 assert "stdout: before_err" in out_err
+                assert out_err.split("\nstderr:", 1)[0].count("ONCE") == 1
                 assert "ZeroDivisionError at line 3" in out_err
                 assert "error" in out_err.lower()
 
@@ -17015,7 +17096,7 @@ def test_rstar2_code_env_execution_and_schema():
                 assert out_to.startswith("Tool call failure\nreason: Timeout error")
                 assert "error" in out_to.lower()
 
-                # 5. Large payload (>32 KiB) uses temp file and cleans it up afterwards.
+                # 5. Large payload (>32 KiB), os._exit, and cancel_group leave zero .rstar2-call-* dirs behind.
                 big_code = "# " + ("a" * 40000) + "\n123 + 456"
                 out_big = await client.call_tool(
                     "python_code_with_standard_io",
@@ -17023,9 +17104,29 @@ def test_rstar2_code_env_execution_and_schema():
                 )
                 assert out_big.startswith("Tool call success\n")
                 assert "stdout: 579" in out_big
+                out_exit = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {
+                        "code": "import os, pathlib\npathlib.Path('leftover.txt').write_text('x')\nos._exit(0)",
+                        "input": "",
+                    },
+                )
+                assert out_exit.startswith("Tool call success\n")
+                async with client.new_session(group_id="g-rstar2-cancel") as c_sess:
+                    slow_task = asyncio.create_task(
+                        c_sess.call_tool(
+                            "python_code_with_standard_io",
+                            {"code": "import time\ntime.sleep(5)", "input": ""},
+                        )
+                    )
+                    await asyncio.sleep(0.15)
+                    assert await client.cancel_group("g-rstar2-cancel") >= 1
+                    with pytest.raises(RPCError) as cancel_exc:
+                        await slow_task
+                    assert cancel_exc.value.status in (409, 410)
                 sb = srv._pool.envs[0].sandboxes["code"]
                 assert sb.workdir is not None
-                leftover = list(sb.workdir.glob(".rstar2-payload-*.json"))
+                leftover = list(sb.workdir.glob(".rstar2-*"))
                 assert leftover == []
 
     asyncio.run(_run())

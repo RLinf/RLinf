@@ -15,7 +15,7 @@
 """Qdrant/FAISS retrieval encoder, batching, and EnvServer retrieval tests."""
 
 import asyncio
-import importlib
+import json
 import sys
 from pathlib import Path
 
@@ -32,11 +32,9 @@ RETRIEVER_DIR = (
 
 @pytest.fixture(scope="module")
 def encoder_module():
-    sys.path.insert(0, str(RETRIEVER_DIR))
-    try:
-        yield importlib.import_module("qdrant_encoder")
-    finally:
-        sys.path.remove(str(RETRIEVER_DIR))
+    from rlinf.envs.agent.retrieval import encoder
+
+    return encoder
 
 
 @pytest.fixture(scope="module")
@@ -215,6 +213,32 @@ def test_faiss_retrieval_and_page_access_via_env_server(model_path, tmp_path):
                 assert a_out == "FULL-MARS"
 
     asyncio.run(_run())
+
+
+@pytest.mark.cpu_only
+def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeypatch):
+    """Auto-detection ignores PATH qdrant without storage, missing pages_path fails fast, bad JSONL errors."""
+    import shutil
+
+    from rlinf.envs.agent.retrieval.service import RetrievalService, _FaissBackend
+
+    # 1. qdrant binary on PATH alone must not trigger backend='qdrant' when config is empty.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/qdrant")
+    with pytest.raises(ValueError, match="Cannot infer retrieval backend"):
+        RetrievalService.from_cfg({"retriever_model": "e5"})
+
+    # 2. Explicit nonexistent pages_path raises FileNotFoundError instead of silently serving empty pages.
+    with pytest.raises(FileNotFoundError, match="Pages file not found"):
+        RetrievalService._resolve_pages_path(
+            {"pages_path": str(tmp_path / "missing_pages.jsonl")},
+            corpus_dir=None,
+        )
+
+    # 3. Malformed JSONL corpus raises JSONDecodeError instead of shifting FAISS doc indices.
+    bad_corpus = tmp_path / "bad_corpus.jsonl"
+    bad_corpus.write_text('{"contents": "ok"}\nnot-json\n{"contents": "shifted"}\n')
+    with pytest.raises(json.JSONDecodeError):
+        _FaissBackend._load_corpus(bad_corpus)
 
 
 def test_index_and_env_server_retrieval(model_path, device, tmp_path):

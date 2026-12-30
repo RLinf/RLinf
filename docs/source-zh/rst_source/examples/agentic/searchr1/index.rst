@@ -75,11 +75,11 @@ Search-R1 强化学习训练
 
          rlinf env serve --config searchr1/train_qwen2.5 --port 8000
 
-      待 ``curl -fsS http://127.0.0.1:8000/health`` 返回正常后，在训练或评测命令中传入 ``env.train.endpoint=http://127.0.0.1:8000`` 接入（跨机时将 ``127.0.0.1`` 替换为 ``hostname -I`` 查到的服务节点 IP）。
+      待 ``curl -fsS http://127.0.0.1:8000/health`` 返回正常后，训练时传入 ``env.train.endpoint=http://127.0.0.1:8000``，评测时传入 ``env.eval.endpoint=http://127.0.0.1:8000`` 接入（跨机时将 ``127.0.0.1`` 替换为 ``hostname -I`` 查到的服务节点 IP）。
 
       .. dropdown:: 自定义路径、加速卡编码、容器化 Qdrant 与 FAISS 后端
 
-         **自定义路径与加速卡编码：** 如果语料或 E5 模型放在其他目录，覆盖 ``env.train.corpus_dir`` 与 ``env.train.retriever_model``。如需用 GPU 或 Ascend NPU 编码查询，追加 ``env.train.encoder_device=cuda:0`` 或 ``env.train.encoder_device=npu:0``。
+         **自定义路径与加速卡编码：** 如果语料或 E5 模型放在其他目录，覆盖 ``env.train.corpus_dir`` 与 ``env.train.retriever_model``\ （评测对应 ``env.eval.*``）。如需用 GPU 或 Ascend NPU 编码查询，追加 ``env.train.encoder_device=cuda:0`` 或 ``env.train.encoder_device=npu:0``。
 
          **容器化或外部 Qdrant：** 可在 YAML 中为环境挂载 ``qdrant`` 容器沙箱（见 :doc:`环境服务与隔离 </rst_source/guides/env_server>`），或传入 ``env.train.qdrant_url=http://127.0.0.1:6333`` 连接已有 Qdrant 服务。
 

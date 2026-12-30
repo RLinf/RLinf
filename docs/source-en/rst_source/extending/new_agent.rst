@@ -325,7 +325,7 @@ Select your registered parser under ``agentloop`` in YAML (starting from ``examp
      print_outputs: False
      is_dynamic_rollout_batch: False
 
-Launch both worker groups in your entry script and pass them to ``AgentRunner`` (see ``examples/agent/searchr1/train.py`` for the full script):
+Launch both worker groups in your entry script and pass them to ``AgentRunner`` (for a complete ``AgentRunner`` entry script using ``AgentEnv`` instead of ``tool_workers``, see ``examples/agent/searchr1/train.py``):
 
 .. code-block:: python
 

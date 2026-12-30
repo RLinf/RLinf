@@ -1760,7 +1760,8 @@ class EnvClient(Generic[EnvT]):
                     and _is_shard_unavailable_error(exc)
                 ):
                     self._unhealthy_urls.add(target_url)
-                    await self._clear_stale_allocation(alloc)
+                    if target_url in self._shard_free_envs:
+                        self._shard_free_envs[target_url] = 0
                     await self._ensure_allocated(
                         group_id=self._default_group_id,
                         stale_allocation=alloc,
@@ -2270,7 +2271,10 @@ class EnvClient(Generic[EnvT]):
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
         if released > 0 and alloc.url in self._shard_free_envs:
-            self._shard_free_envs[alloc.url] += released
+            if not self._is_shared:
+                self._shard_free_envs[alloc.url] += released
+            elif self._shard_free_envs[alloc.url] == 0:
+                self._shard_free_envs[alloc.url] = 1
         return released
 
     async def release(self) -> int:

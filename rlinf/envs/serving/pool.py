@@ -652,20 +652,24 @@ class EnvPool:
                 f"Requested {count} env(s) but only {len(free_entries)} of "
                 f"{len(self.envs)} are free.",
             )
-        if not free_entries:
+        if self.max_clients is not None:
+            available = sum(self.max_clients - len(e.owners) for e in free_entries)
+            if available < count:
+                raise RPCError(
+                    409,
+                    f"Requested {count} env(s) exceeds available instance client "
+                    f"capacity ({available}).",
+                )
+        elif not free_entries:
             raise RPCError(409, f"Requested {count} env(s) but 0 are available.")
 
         now = time.monotonic()
         allocated: list[tuple[_Allocation, _HostedEnv]] = []
-        for idx, cid in enumerate(normalized_ids):
-            entry = free_entries[idx % len(free_entries)]
-            if not self.entry_has_capacity(entry):
-                for prev_alloc, prev_entry in allocated:
-                    self.allocations.pop(prev_alloc.client_id, None)
-                    prev_entry.owners.discard(prev_alloc.client_id)
-                raise RPCError(
-                    409, f"Requested {count} env(s) exceeds instance client capacity."
-                )
+        for cid in normalized_ids:
+            entry = min(
+                (e for e in free_entries if self.entry_has_capacity(e)),
+                key=lambda e: (len(e.owners), e.env_index),
+            )
             entry.add_owner(cid)
             alloc = _Allocation(
                 client_id=cid,

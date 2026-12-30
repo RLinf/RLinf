@@ -3019,6 +3019,23 @@ def test_env_serve_resolves_catalog_recipes_and_eval_split():
     )
     assert forced_split == "train"
 
+    # Bare <recipe>.yaml catalog names resolve just like bare recipe stems.
+    bare_train, bare_train_split = EnvCLI._resolve_serve_config(
+        "train_qwen2.5.yaml",
+        explicit_split=None,
+        repo_root=REPO_ROOT,
+    )
+    assert bare_train == train_path
+    assert bare_train_split == "train"
+
+    bare_eval, bare_eval_split = EnvCLI._resolve_serve_config(
+        "eval_qwen2.5.yaml",
+        explicit_split=None,
+        repo_root=REPO_ROOT,
+    )
+    assert bare_eval == eval_path
+    assert bare_eval_split == "eval"
+
     # External reasoning_eval YAML path resolves to RecipeMode.EVAL.
     e2e_eval = REPO_ROOT / "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml"
     spec = RecipeCatalog(REPO_ROOT).resolve_any_mode(str(e2e_eval))

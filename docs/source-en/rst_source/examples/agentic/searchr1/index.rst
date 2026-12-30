@@ -75,11 +75,11 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          rlinf env serve --config searchr1/train_qwen2.5 --port 8000
 
-      Wait until ``curl -fsS http://127.0.0.1:8000/health`` succeeds, then attach any job with ``env.train.endpoint=http://127.0.0.1:8000`` (replace ``127.0.0.1`` with the server IP from ``hostname -I`` for remote nodes).
+      Wait until ``curl -fsS http://127.0.0.1:8000/health`` succeeds, then attach a job with ``env.train.endpoint=http://127.0.0.1:8000`` for training or ``env.eval.endpoint=http://127.0.0.1:8000`` for evaluation (replace ``127.0.0.1`` with the server IP from ``hostname -I`` for remote nodes).
 
       .. dropdown:: Custom paths, accelerator encoding, Qdrant container, and FAISS backend
 
-         **Custom paths & accelerator encoding:** Override ``env.train.corpus_dir`` and ``env.train.retriever_model`` if your files live elsewhere. To encode queries on a GPU or Ascend NPU, pass ``env.train.encoder_device=cuda:0`` or ``env.train.encoder_device=npu:0``.
+         **Custom paths & accelerator encoding:** Override ``env.train.corpus_dir`` and ``env.train.retriever_model`` (or ``env.eval.*`` for evaluation) if your files live elsewhere. To encode queries on a GPU or Ascend NPU, pass ``env.train.encoder_device=cuda:0`` or ``env.train.encoder_device=npu:0``.
 
          **Containerized or external Qdrant:** Attach a ``qdrant`` container sandbox in YAML (see :doc:`Serve and Isolate Environments </rst_source/guides/env_server>`) or pass ``env.train.qdrant_url=http://127.0.0.1:6333`` to connect to an existing Qdrant service.
 

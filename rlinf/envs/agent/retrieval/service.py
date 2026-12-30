@@ -188,9 +188,19 @@ class _BatchEncoder:
             )
             for dev in devices
         ]
+
+        def _init_encoder_thread(device: Any, torch_platform: Any) -> None:
+            if device.type != "cpu" and device.index is not None:
+                torch_platform.set_device(device)
+
         self._executors: list[ThreadPoolExecutor] = [
-            ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"rlinf-enc-{idx}")
-            for idx in range(len(self._encoders))
+            ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"rlinf-enc-{idx}",
+                initializer=_init_encoder_thread,
+                initargs=(enc.device, enc.torch_platform),
+            )
+            for idx, enc in enumerate(self._encoders)
         ]
         self._busy: list[bool] = [False] * len(self._encoders)
         self._rr: int = 0
@@ -558,10 +568,7 @@ class _FaissBackend(_RetrievalBackend):
                     line = line.strip()
                     if not line:
                         continue
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
+                    rows.append(json.loads(line))
             return rows
 
     def _search_index_sync(self, vec: Any, topk: int) -> list[RetrievalHit]:
@@ -947,7 +954,10 @@ class RetrievalService:
     def _resolve_pages_path(cfg: Any, corpus_dir: Path | None) -> Path | None:
         raw_pages = cfg_get(cfg, "pages_path", None)
         if raw_pages:
-            return Path(str(raw_pages)).expanduser().resolve()
+            path = Path(str(raw_pages)).expanduser().resolve()
+            if not path.is_file():
+                raise FileNotFoundError(f"Pages file not found: {path}")
+            return path
         if corpus_dir is not None:
             cand = corpus_dir / "wiki_webpages.jsonl"
             if cand.is_file():
@@ -997,13 +1007,13 @@ class RetrievalService:
             elif "qdrant" in sbs or cfg_get(cfg, "qdrant_url", None):
                 backend_name = "qdrant"
             else:
-                qdrant_bin, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
+                _, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
                 index_path, _ = cls._resolve_faiss_paths(cfg, corpus_dir)
                 if cfg_get(cfg, "index_path", None) or (
                     index_path is not None and qdrant_storage is None
                 ):
                     backend_name = "faiss"
-                elif qdrant_storage is not None or qdrant_bin is not None:
+                elif qdrant_storage is not None or cfg_get(cfg, "qdrant_binary", None):
                     backend_name = "qdrant"
                 else:
                     raise ValueError(
