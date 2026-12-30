@@ -26,6 +26,7 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 install_robosuite_egl_device_shim()
 
 if TYPE_CHECKING:
+    from .agent_env import AgentEnv, ToolArgumentError, ToolResult, ToolSpec, tool
     from .env import (
         ActionContext,
         Env,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, str] = {
     # env contracts & built-in pure-Python env
     "ActionContext": ".env",
+    "AgentEnv": ".agent_env",
     "BatchVectorEnv": ".vector_env",
     "Env": ".env",
     "EnvConfigPolicy": ".env",
@@ -86,8 +88,12 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SandboxMode": ".env",
     "ShardConfig": ".env",
     "ShellEnv": ".shell",
+    "ToolArgumentError": ".agent_env",
+    "ToolResult": ".agent_env",
+    "ToolSpec": ".agent_env",
     "VectorEnv": ".vector_env",
     "local_only": ".env",
+    "tool": ".agent_env",
     # manifest & registry
     "EnvManifest": ".manifest",
     "EnvRegistry": ".registry",
@@ -128,6 +134,7 @@ _LAZY_EXPORTS: dict[str, str] = {
 
 __all__ = [
     "ActionContext",
+    "AgentEnv",
     "BatchVectorEnv",
     "BwrapSandbox",
     "ContainerSandbox",
@@ -161,6 +168,9 @@ __all__ = [
     "ShellEnv",
     "StartMethod",
     "SyncEnvClient",
+    "ToolArgumentError",
+    "ToolResult",
+    "ToolSpec",
     "VectorEnv",
     "WrapperContext",
     "WrapperSpec",
@@ -168,6 +178,7 @@ __all__ = [
     "local_only",
     "per_env",
     "register_env",
+    "tool",
 ]
 
 

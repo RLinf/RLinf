@@ -54,6 +54,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from collections import defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
@@ -623,6 +624,12 @@ def _make_worker(worker_cls, verify, base_url):
     worker._session_binding = contextvars.ContextVar(
         "rlinf_agent_session_binding", default=None
     )
+    worker._group_id_binding = contextvars.ContextVar(
+        "rlinf_agent_group_id", default=None
+    )
+    worker._env_root_clients = weakref.WeakKeyDictionary()
+    worker._group_env_targets = {}
+    worker._agentloop_task = None
     worker.init_worker(
         None,
         None,
@@ -2477,6 +2484,12 @@ class TestChatCompletionsAgentLoop:
         worker._session_binding = contextvars.ContextVar(
             "rlinf_agent_session_binding", default=None
         )
+        worker._group_id_binding = contextvars.ContextVar(
+            "rlinf_agent_group_id", default=None
+        )
+        worker._env_root_clients = weakref.WeakKeyDictionary()
+        worker._group_env_targets = {}
+        worker._agentloop_task = None
         worker.init_worker(
             None,
             None,
@@ -13565,10 +13578,13 @@ class TestTieredPayloadOffload:
             def consume_durations(self):
                 return {}
 
+        from rlinf.runners.agent_runner import RunnerEnvServer
+
         for fail_in_stop_rollouts in (False, True):
             events: list[str] = []
             runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
             runner._checkpoint_manager = CheckpointManager()
+            runner._env_server = RunnerEnvServer(OmegaConf.create({}), split="train")
             runner.global_steps = 0
             runner.max_steps = 1
             runner.run_timer = SimpleNamespace(

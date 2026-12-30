@@ -15,8 +15,12 @@
 """LIBERO observations, episode history, grouped resets, and ART features."""
 
 import importlib
+import multiprocessing
+import os
 import sys
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from typing import Any
 from unittest.mock import Mock
 
@@ -241,48 +245,144 @@ def libero_reset_env(tmp_path_factory):
         "class Benchmark:\n"
         "    def get_task(self, task_id):\n"
         "        return SimpleNamespace(problem_folder='spatial',\n"
-        "            bddl_file='task.bddl', language='move the object')\n"
+        "            bddl_file=f'task{task_id}.bddl', language='move the object')\n"
         "    def get_task_init_states(self, task_id):\n"
         "        return np.arange(6).reshape(3, 2)\n"
     )
+    robosuite_ctx = root / "robosuite" / "renderers" / "context"
+    robosuite_ctx.mkdir(parents=True)
+    for pkg_dir in (
+        root / "robosuite",
+        root / "robosuite" / "renderers",
+        robosuite_ctx,
+    ):
+        (pkg_dir / "__init__.py").write_text("")
+    (robosuite_ctx / "egl_context.py").write_text(
+        """
+import threading
+
+EGL_DISPLAY = object()
+_bound_by_thread = {}
+_owner_by_ctx = {}
+
+
+class EGL:
+    EGL_NO_SURFACE = None
+    EGL_NO_CONTEXT = None
+
+    @staticmethod
+    def eglMakeCurrent(display, draw, read, ctx):
+        assert display is EGL_DISPLAY
+        tid = threading.get_ident()
+        prev = _bound_by_thread.pop(tid, None)
+        if prev is not None and _owner_by_ctx.get(prev) == tid:
+            del _owner_by_ctx[prev]
+        if ctx is not None:
+            owner = _owner_by_ctx.get(ctx)
+            if owner is not None and owner != tid:
+                raise RuntimeError("EGL_BAD_ACCESS: context current on another thread")
+            _bound_by_thread[tid] = ctx
+            _owner_by_ctx[ctx] = tid
+        return True
+
+
+def current_context():
+    return _bound_by_thread.get(threading.get_ident())
+"""
+    )
     (package / "envs.py").write_text(
         """
+import os
+from types import SimpleNamespace
+
 import gymnasium as gym
 import numpy as np
+from robosuite.renderers.context import egl_context
+
+class Context:
+    def make_current(self):
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            self,
+        )
+
 
 class OffScreenRenderEnv(gym.Env):
     observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(2,))
     action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
 
-    def __init__(self, **kwargs):
+    def __init__(self, close_log=None, bddl_file_name="", **kwargs):
+        if bddl_file_name.endswith("task1.bddl"):
+            raise ValueError("invalid simulator")
+        self.close_log = close_log
         self.fixture_pos = np.zeros(3)
         self.dynamic_state = np.zeros(2)
+        self.new_context()
+
+    def new_context(self):
+        self.context = Context()
+        self.context.make_current()
+        self.sim = SimpleNamespace(
+            _render_context_offscreen=SimpleNamespace(gl_ctx=self.context),
+            render=self.render,
+        )
 
     def seed(self, seed):
         self.reset_seed = seed
-        self.rng = np.random.default_rng(seed)
+        np.random.seed(seed)
         return [seed]
 
     def reset(self):
-        self.fixture_pos = self.rng.uniform(size=3)
+        assert egl_context.current_context() is self.context
+        self.new_context()
+        self.fixture_pos = np.random.uniform(size=3)
         self.dynamic_state = np.zeros(2)
-        return self.dynamic_state.copy()
+        return self.fixture_pos[0]
 
     def set_init_state(self, state):
+        assert egl_context.current_context() is self.context
         # Like LIBERO, restoring dynamic state leaves fixture poses alone.
         self.dynamic_state = np.array(state, copy=True)
         return self.dynamic_state.copy()
 
     def get_sim_state(self):
         return {
+            "pid": os.getpid(),
             "reset_seed": self.reset_seed,
             "fixture_pos": self.fixture_pos.copy(),
             "dynamic_state": self.dynamic_state.copy(),
         }
+
+    def step(self, action):
+        assert egl_context.current_context() is self.context
+        if action is None:
+            np.random.random()
+            raise ValueError("missing action")
+        return np.random.random(), 0.0, False, {}
+
+    def render(self, **kwargs):
+        assert egl_context.current_context() is self.context
+        return self.dynamic_state.copy()
+
+    def close(self):
+        assert egl_context.current_context() is self.context
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_CONTEXT,
+        )
+        del self.sim
+        if self.close_log is not None:
+            with open(self.close_log, "a") as log:
+                print(self.reset_seed, file=log)
 """
     )
     module_names = (
         "libero",
+        "robosuite",
         "rlinf.envs.sim.libero.libero_env",
         "rlinf.envs.sim.libero.utils",
     )
@@ -321,6 +421,136 @@ class OffScreenRenderEnv(gym.Env):
                     for prefix in module_names
                 ):
                     del sys.modules[name]
+
+
+def _in_process_libero_env(template, **params):
+    env = copy(template)
+    env.num_envs = 2
+    env.is_eval = False
+    env.cfg = OmegaConf.create(
+        OmegaConf.to_container(template.cfg), flags={"allow_objects": True}
+    )
+    env.cfg.use_subproc_vector_env = False
+    env.cfg.init_params = params
+    env.task_ids = template.task_ids[:2].copy()
+    env.trial_ids = template.trial_ids[:2].copy()
+    return env
+
+
+def test_libero_in_process_switches_context_and_rng(libero_reset_env, tmp_path):
+    from rlinf.envs.process import per_env
+
+    log = str(tmp_path / "closed")
+    env = _in_process_libero_env(libero_reset_env, close_log=log)
+    parent = np.random.get_state()
+    first, second = np.random.RandomState(11), np.random.RandomState(12)
+    third = np.random.RandomState(13)
+    try:
+        env._init_env()
+        assert env.env.in_process
+        with env.env as batch:
+            assert {s["pid"] for s in batch.get_sim_state()} == {os.getpid()}
+            batch.seed(per_env([11, 12]))
+            assert batch.on([1, 0]).reset() == [
+                second.uniform(size=3)[0],
+                first.uniform(size=3)[0],
+            ]
+            batch.on([1, 0]).set_init_state(per_env([[1], [0]]))
+            assert [x.item() for x in batch.on([1, 0]).render_camera()] == [1, 0]
+            assert batch[1].step(0)[0] == second.random()
+            assert batch[0].step(0)[0] == first.random()
+            batch[1].reconfigure({"seed": 13, "close_log": log})
+            assert batch[1].reset() == third.uniform(size=3)[0]
+            with pytest.raises(ValueError, match="missing action"):
+                batch[1].step(None)
+            third.random()
+            assert batch[0].step(0)[0] == first.random()
+            assert batch[1].step(0)[0] == third.random()
+        assert (tmp_path / "closed").read_text().splitlines() == ["12", "11", "13"]
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        np.random.set_state(parent)
+
+
+def test_libero_in_process_batches_share_current_process(libero_reset_env):
+    pids = {s["pid"] for s in libero_reset_env.env.get_sim_state()}
+    assert len(pids) == libero_reset_env.num_envs
+    assert os.getpid() not in pids
+
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    train, evaluation, stage = [
+        _in_process_libero_env(libero_reset_env) for _ in range(3)
+    ]
+    evaluation.is_eval = True
+    batches = [train, evaluation, stage]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(lambda env: env._init_env(), batches))
+    try:
+        assert {s["pid"] for env in batches for s in env.env.get_sim_state()} == {
+            os.getpid()
+        }
+        assert {proc.pid for proc in multiprocessing.active_children()} == before
+        # Concurrent resets on different threads mirror EnvWorker.bootstrap_step().
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(lambda env: env.env.reset(), batches))
+        train.close()
+        train.close()
+        stage.close()
+        evaluation.env.on([1, 0]).reset()
+        assert evaluation.env[0].get_sim_state()["pid"] == os.getpid()
+    finally:
+        for env in batches:
+            env.close()
+
+
+def test_libero_in_process_rolls_back_failed_batch(libero_reset_env, tmp_path):
+    log = tmp_path / "closed"
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
+    env.task_ids[1] = 1
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="invalid simulator"):
+        env._init_env()
+    assert log.read_text().splitlines() == [str(env.seed)]
+    assert {proc.pid for proc in multiprocessing.active_children()} == before
+
+
+def test_libero_in_process_config_validation(libero_reset_env):
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.use_subproc_vector_env = "false"
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+        env._init_env()
+
+
+def test_libero_in_process_failed_reconfigure(libero_reset_env, tmp_path):
+    log = tmp_path / "closed"
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
+    env._init_env()
+    with env.env as batch:
+        batch[0].seed(11)
+        batch[1].seed(12)
+        with pytest.raises(ValueError, match="invalid simulator"):
+            batch[0].reconfigure({"seed": 13, "bddl_file_name": "task1.bddl"})
+        batch[0].close()
+        assert batch[1].get_sim_state()["reset_seed"] == 12
+    assert log.read_text().splitlines() == ["11", "12"]
+
+
+def test_libero_in_process_art_grouped_reset(libero_reset_env):
+    parent = np.random.get_state()
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.art_grouped_reset = True
+    env._init_env()
+    try:
+        env._reconfigure([0, 0], [0, 1])
+        left, right = env.env.get_sim_state()
+        np.testing.assert_array_equal(left["fixture_pos"], right["fixture_pos"])
+        np.testing.assert_array_equal(
+            left["fixture_pos"], np.random.RandomState(84).uniform(size=3)
+        )
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        env.close()
+        np.random.set_state(parent)
 
 
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):

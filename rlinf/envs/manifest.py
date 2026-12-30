@@ -132,8 +132,9 @@ class EnvManifest:
         batched: Whether one environment instance natively manages multiple
             parallel environments (such as a :class:`VectorEnv` simulator).
         sandbox: Optional default sandbox type name (e.g. ``"process"``, ``"local"``,
-            ``"nono"``, ``"bwrap"``, ``"container"``), or ``None`` for unsandboxed
-            in-process execution.
+            ``"nono"``, ``"bwrap"``, ``"container"``), named ``{role: sandbox_type}``
+            mapping for multi-sandbox :class:`AgentEnv` tasks, or ``None`` for
+            unsandboxed in-process execution.
         loader: Python class, :class:`LazyEnvLoader`, callable factory, or
             ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
@@ -152,7 +153,7 @@ class EnvManifest:
 
     name: str
     batched: bool = False
-    sandbox: str | None = None
+    sandbox: str | dict[str, str] | None = None
     loader: EnvLoaderRef | None = None
     physical: bool = False
     image: str | None = None
@@ -180,12 +181,44 @@ class EnvManifest:
                 f"Expected EnvManifest.batched to be bool, got "
                 f"{type(self.batched).__name__} ({self.batched!r})."
             )
-        if self.sandbox is not None and (
-            not isinstance(self.sandbox, str) or not self.sandbox.strip()
-        ):
-            raise ValueError(
-                f"EnvManifest.sandbox must be None or a non-empty string, got {self.sandbox!r}."
-            )
+        if self.sandbox is not None:
+            if isinstance(self.sandbox, str):
+                cleaned = self.sandbox.strip()
+                if not cleaned:
+                    raise ValueError(
+                        f"EnvManifest.sandbox must be None, a non-empty string, or a "
+                        f"non-empty {{role: type}} mapping, got {self.sandbox!r}."
+                    )
+                if cleaned != self.sandbox:
+                    object.__setattr__(self, "sandbox", cleaned)
+            elif isinstance(self.sandbox, Mapping):
+                if not self.sandbox:
+                    raise ValueError(
+                        "EnvManifest.sandbox mapping must be non-empty; use None for unsandboxed."
+                    )
+                normalized_sbs: dict[str, str] = {}
+                for role, sb_type in self.sandbox.items():
+                    if not isinstance(role, str) or not role.strip():
+                        raise ValueError(
+                            f"Expected non-empty sandbox role name in EnvManifest.sandbox, "
+                            f"got {role!r}."
+                        )
+                    role_name = role.strip()
+                    self.validate_safe_name(
+                        role_name, field_name="EnvManifest.sandbox role"
+                    )
+                    if not isinstance(sb_type, str) or not sb_type.strip():
+                        raise ValueError(
+                            f"Expected non-empty sandbox type for EnvManifest.sandbox[{role_name!r}], "
+                            f"got {sb_type!r}."
+                        )
+                    normalized_sbs[role_name] = sb_type.strip()
+                object.__setattr__(self, "sandbox", normalized_sbs)
+            else:
+                raise ValueError(
+                    f"EnvManifest.sandbox must be None, a non-empty string, or a "
+                    f"{{role: type}} mapping, got {self.sandbox!r}."
+                )
         if not isinstance(self.network, bool):
             raise TypeError(
                 f"Expected EnvManifest.network to be bool, got "
@@ -281,7 +314,9 @@ class EnvManifest:
         data: dict[str, Any] = {
             "name": self.name,
             "batched": self.batched,
-            "sandbox": self.sandbox,
+            "sandbox": dict(self.sandbox)
+            if isinstance(self.sandbox, dict)
+            else self.sandbox,
             "image": self.image,
             "deps": list(self.deps),
             "env_vars": dict(self.env_vars),
@@ -314,11 +349,16 @@ class EnvManifest:
         else:
             loader = raw_loader
         raw_sandbox = data.get("sandbox")
-        sandbox = (
-            str(raw_sandbox).strip()
-            if raw_sandbox is not None and str(raw_sandbox).strip()
-            else None
-        )
+        sandbox: Any
+        if raw_sandbox is None:
+            sandbox = None
+        elif isinstance(raw_sandbox, Mapping):
+            sandbox = dict(raw_sandbox)
+        elif isinstance(raw_sandbox, str):
+            sb_str = raw_sandbox.strip()
+            sandbox = sb_str if sb_str else None
+        else:
+            sandbox = raw_sandbox
         raw_batched = data.get("batched", False)
         if raw_batched is None:
             raw_batched = False

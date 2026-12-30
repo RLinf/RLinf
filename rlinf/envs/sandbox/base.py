@@ -93,11 +93,41 @@ class SandboxSpec:
     env_vars: dict[str, str] = field(default_factory=dict)
     network: bool | None = None
     env_dir: Path | None = None
+    ports: dict[str, int] = field(default_factory=dict)
+
+    @staticmethod
+    def validate_ports(ports: Mapping[str, int] | None) -> dict[str, int]:
+        """Validate and normalize a logical ``{port_name: port_number}`` mapping."""
+        if ports is None:
+            return {}
+        if not isinstance(ports, Mapping):
+            raise ValueError(
+                f"Expected mapping for sandbox ports, got {type(ports).__name__}."
+            )
+        normalized: dict[str, int] = {}
+        for raw_name, raw_port in ports.items():
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValueError(
+                    f"Expected non-empty string port name, got {raw_name!r}."
+                )
+            name = raw_name.strip()
+            EnvManifest.validate_safe_name(name, field_name="ports key")
+            if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+                raise ValueError(
+                    f"Expected integer port for {name!r}, got {raw_port!r}."
+                )
+            if not (1 <= raw_port <= 65535):
+                raise ValueError(
+                    f"Expected port in [1, 65535] for {name!r}, got {raw_port}."
+                )
+            normalized[name] = raw_port
+        return normalized
 
     def __post_init__(self) -> None:
         EnvManifest.validate_safe_name(
             self.instance_id, field_name="SandboxSpec.instance_id"
         )
+        self.ports = self.validate_ports(self.ports)
 
 
 @dataclass(frozen=True)
@@ -482,6 +512,7 @@ class Sandbox(ABC):
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
+        ports: Mapping[str, int] | None = None,
     ) -> None:
         if cpu is not None:
             if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or cpu <= 0:
@@ -524,9 +555,11 @@ class Sandbox(ABC):
             {str(k): str(v) for k, v in env_vars.items()} if env_vars else {}
         )
         self.warm_size: int | None = int(warm_size) if warm_size is not None else None
+        self.ports: dict[str, int] = SandboxSpec.validate_ports(ports)
 
         self.instance_id: str | None = None
         self.workdir: Path | None = None
+        self.endpoints: dict[str, str] = {}
         self._started: bool = False
         self._alive: bool = False
 
@@ -588,7 +621,9 @@ class Sandbox(ABC):
             return SandboxSpec(
                 instance_id=f"sb-{uuid.uuid4().hex[:10]}",
                 resources=merged_res,
+                ports=dict(self.ports),
             )
+        merged_ports = {**self.ports, **spec.ports}
         return SandboxSpec(
             instance_id=spec.instance_id,
             task=dict(spec.task),
@@ -599,6 +634,7 @@ class Sandbox(ABC):
             env_vars=dict(spec.env_vars),
             network=spec.network,
             env_dir=spec.env_dir,
+            ports=merged_ports,
         )
 
     def to_config(self) -> dict[str, Any]:
@@ -616,6 +652,8 @@ class Sandbox(ABC):
             data["env_vars"] = dict(self.env_vars)
         if self.warm_size is not None:
             data["warm_size"] = self.warm_size
+        if self.ports:
+            data["ports"] = dict(self.ports)
         return data
 
     @classmethod
@@ -815,6 +853,9 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         )
         self.instance_id = spec.instance_id
         self.workdir = workdir
+        self.endpoints = {
+            name: f"127.0.0.1:{port}" for name, port in spec.ports.items()
+        }
         self._owns_workdir = spec.workdir is None
         self._started = True
         self._alive = True
@@ -880,6 +921,7 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
 
     async def close(self) -> None:
         self._alive = False
+        self.endpoints = {}
         await self.terminate_active_execs()
         if self._owns_workdir and self.workdir is not None:
             self.remove_workspace(self.workdir)
