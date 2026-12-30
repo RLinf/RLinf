@@ -62,21 +62,6 @@ RUA-R1 在九项仿真基准上的平均分为 **57.3**，比同样使用 RUA-Ha
 
 两个仓库均使用 `reproduce/rua-r1` 分支。[RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) 用 128 张卡训练和采样，[RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) 另用 64 张卡[运行仿真器](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md)。试跑和正式评测都需独占一台配备 8 张 H100（每张 80 GB）的节点。
 
-<details>
-<summary>对比两个阶段的训练配置</summary>
-
-| 配置 | Stage 1 | Stage 2 |
-| --- | --- | --- |
-| 更新步数 | 第 1–65 步 | 第 66–200 步 |
-| 仿真器 | LIBERO、RoboLab-120、ManiSkill 3、Meta-World、ArkPaint（`robopaint`） | 保留前五个，加入 RoboTwin 2.0 和 RoboDojo |
-| 任务数 / 场景数 | 218 / 7,650 | 332 / 13,890 |
-| 任务采样 | 在各仿真器内均匀采样 | 按难度采样（Frontier Sampling） |
-| 保存间隔 | 每 13 步 | 每 10 步 |
-
-两个阶段每次更新都使用 128 组数据，每组 8 条轨迹，学习率固定为 `1e-6`。
-
-</details>
-
 [RLinf 文档](https://rlinf.readthedocs.io/zh-cn/latest/) · [RPent 文档](https://rpent.readthedocs.io/zh-cn/latest/) · [微信](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
 
 <details>

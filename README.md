@@ -62,21 +62,6 @@ Episode counts include only LIBERO rollouts that contributed to training after f
 
 Use the `reproduce/rua-r1` branch of both repositories. [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) uses 128 GPUs for training and rollout. [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) uses 64 more to [run the simulators](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md). For either evaluation, use one dedicated node with eight 80 GB H100s.
 
-<details>
-<summary>Compare the two training configurations</summary>
-
-| Setting | Stage 1 | Stage 2 |
-| --- | --- | --- |
-| Updates | 1–65 | 66–200 |
-| Simulators | LIBERO, RoboLab-120, ManiSkill 3, Meta-World, ArkPaint (`robopaint`) | All five plus RoboTwin 2.0 and RoboDojo |
-| Tasks / scenarios | 218 / 7,650 | 332 / 13,890 |
-| Task sampling | Uniform within each simulator | Frontier sampling |
-| Checkpoints | Every 13 steps | Every 10 steps |
-
-Both configurations use 128 groups of 8 episodes per update and a constant learning rate of `1e-6`.
-
-</details>
-
 [RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/) · [WeChat](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
 
 <details>
