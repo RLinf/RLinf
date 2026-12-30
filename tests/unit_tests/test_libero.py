@@ -21,6 +21,7 @@ import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
@@ -192,8 +193,6 @@ def test_libero_partial_reset_preserves_other_histories(
 @pytest.fixture
 def render_backend(monkeypatch):
     """Record vendor context bindings and frees without requiring a GPU."""
-    from types import SimpleNamespace
-
     active = []
     released = []
 
@@ -240,6 +239,112 @@ def render_backend(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "mujoco", Mock())
     return load, active, released
+
+
+@pytest.mark.parametrize("orientation", [1, -1])
+def test_libero_shared_render_worker(monkeypatch, render_backend, orientation):
+    """Run the worker and scene cache with only the vendor APIs replaced."""
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import _SharedRenderWorker
+
+    load, active, released = render_backend
+    sim = load("physics")
+    rob = SimpleNamespace(
+        render_gpu_device_id=0,
+        render_collision_mesh=False,
+        render_visual_mesh=True,
+        control_freq=20,
+        add_observable=Mock(),
+        hard_reset=True,
+        model=SimpleNamespace(get_xml=Mock(side_effect=["initial", "table", "sink"])),
+        camera_names=["agentview", "wrist"],
+        camera_widths=[4, 3],
+        camera_heights=[3, 2],
+        camera_depths=[True, False],
+    )
+    env = SimpleNamespace(env=rob, sim=sim, seed=Mock(), reset=Mock(), close=Mock())
+    control = Mock(return_value=env)
+    monkeypatch.setitem(
+        sys.modules,
+        "libero.libero.envs.env_wrapper",
+        SimpleNamespace(ControlEnv=control),
+    )
+    sensor = Mock(return_value=lambda fn: fn)
+    monkeypatch.setitem(
+        sys.modules,
+        "robosuite.utils.observables",
+        SimpleNamespace(
+            sensor=sensor,
+            Observable=lambda name, **kw: SimpleNamespace(name=name, **kw),
+        ),
+    )
+    macros = SimpleNamespace(IMAGE_CONVENTION="test")
+    monkeypatch.setitem(sys.modules, "robosuite", SimpleNamespace(macros=macros))
+    monkeypatch.setitem(
+        sys.modules,
+        "robosuite.utils.mjcf_utils",
+        SimpleNamespace(IMAGE_CONVENTION_MAPPING={"test": orientation}),
+    )
+
+    def read_pixels(rgb, z, viewport, con):
+        rows = np.arange(len(rgb)) + con.sim.data.cam_xpos[0, 0]
+        rgb[:] = rows[:, None, None]
+        rgb[-1] = [255, 0, 255]
+        if z is not None:
+            z[:] = rows[:, None] / 8
+
+    sys.modules["mujoco"].mjr_readPixels.side_effect = read_pixels
+    worker = _SharedRenderWorker(
+        {"seed": 7, "bddl_file_name": "task.bddl"}, is_libero_mem=False
+    )
+    try:
+        control.assert_called_once_with(
+            bddl_file_name="task.bddl",
+            has_renderer=False,
+            has_offscreen_renderer=False,
+            use_camera_obs=False,
+        )
+        env.seed.assert_called_once_with(7)
+        sensor.assert_called_once_with(modality="image")
+        rob.add_observable.assert_called_once()
+        observable = rob.add_observable.call_args.args[0]
+        assert (observable.name, observable.sampling_rate) == ("render_state", 20)
+        worker.set_camera_rendering(False)
+        assert observable.sensor({}).size == 0
+        worker.set_camera_rendering(True)
+        sim.data.cam_xpos[0, 0] = 2
+        sample = observable.sensor({})
+        sim.data.cam_xpos[0, 0] = 4
+
+        # A direct request before reset renders the live pose in native row order.
+        assert not active
+        live = worker.render_camera(width=4, height=3)
+        np.testing.assert_array_equal(live[:, 0, 0], [4, 5, 6])
+        assert active == ["initial"]
+        worker.seed(7)
+        xml = worker.reset()
+        assert xml == "table"
+        assert worker.reset() is None
+        worker.seed(8)
+        assert worker.reset() == "sink"
+        worker.set_scenes({0: "sink", 1: xml})
+        assert released == [("initial", "initial")]
+
+        frames = worker.render_batch({1: sample})[1]
+        assert set(frames) == {"agentview_image", "agentview_depth", "wrist_image"}
+        rgb, z = frames["agentview_image"], frames["agentview_depth"]
+        wrist = frames["wrist_image"]
+        assert rgb.shape == (3, 4, 3) and z.shape == (3, 4, 1)
+        assert wrist.shape == (2, 3, 3)
+        rows = np.array([2, 3, 4])
+        np.testing.assert_array_equal(rgb[:, 0, 0], rows[::orientation])
+        np.testing.assert_array_equal(z[:, 0, 0], rows[::orientation] / 8)
+        np.testing.assert_array_equal(wrist[:, 0, 0], rows[:2][::orientation])
+    finally:
+        worker.close()
+    worker.close()
+    env.close.assert_called_once()
+    assert released == [("initial", "initial"), ("table", "table")]
 
 
 def test_libero_shared_scene_lifetime_and_camera_samples(render_backend):
@@ -312,6 +417,7 @@ def test_libero_readback_retries_same_sample_once(
         assert rgb.shape == (5, 9, 3) and not rgb.any()
         assert z.shape == (5, 9) and (z == 0.5).all()
     assert len(calls) == (2 if failures else 1)
+    vendor.mjr_resizeOffscreen.assert_not_called()
     assert vendor.mjr_rectangle.call_count == len(calls)
     vendor.MjrRect.assert_any_call(0, 5, 9, 1)
     vendor.MjrRect.assert_any_call(0, 0, 9, 6)
@@ -321,6 +427,31 @@ def test_libero_readback_retries_same_sample_once(
     assert vendor.mjr_finish.call_count == int(bool(failures))
     scenes.close()
     assert vendor.mjr_finish.call_count == len(calls)
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(641, 5, (641, 480)), (9, 480, (640, 481)), (641, 481, (641, 482))],
+)
+def test_libero_offscreen_resize(render_backend, width, height, expected):
+    """Grow only the overflowing axes, including space for the readback marker."""
+    from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
+
+    load, _, _ = render_backend
+    state = capture_visuals(load("table"))
+    scenes = RenderScenes(0, False, True)
+    scenes.update({0: "table"})
+    context = scenes.prepare(0, state)
+    vendor = sys.modules["mujoco"]
+
+    def read_pixels(rgb, z, viewport, con):
+        vendor.mjr_resizeOffscreen.assert_called_once_with(*expected, context.con)
+        rgb[-1] = [255, 0, 255]
+
+    vendor.mjr_readPixels.side_effect = read_pixels
+    rgb = scenes.render(0, state, "agentview", width, height, False)
+    assert rgb.shape == (height, width, 3)
+    scenes.close()
 
 
 @pytest.mark.parametrize(
@@ -687,7 +818,13 @@ def test_libero_in_process_config_validation(libero_reset_env):
 
 def test_libero_shared_renderer_config_validation(libero_reset_env, monkeypatch):
     """Reject incompatible modes before launching any worker."""
-    env = _in_process_libero_env(libero_reset_env, renderer="shared_mujoco")
+    env = _in_process_libero_env(libero_reset_env)
+    for invalid in ("false", 1, None):
+        env.cfg.shared_rendering = invalid
+        with pytest.raises(TypeError, match="shared_rendering"):
+            env._init_env()
+
+    env.cfg.shared_rendering = True
     with pytest.raises(ValueError, match="use_subproc_vector_env"):
         env._init_env()
 
@@ -697,6 +834,15 @@ def test_libero_shared_renderer_config_validation(libero_reset_env, monkeypatch)
         with pytest.raises(ValueError, match="standard LIBERO"):
             env._init_env()
     monkeypatch.setenv("LIBERO_TYPE", "standard")
+    env.is_libero_mem = True
+    with pytest.raises(ValueError, match="standard LIBERO"):
+        env._init_env()
+    env.is_libero_mem = False
+    for renderer in ("nvisii", None):
+        env.cfg.init_params.renderer = renderer
+        with pytest.raises(ValueError, match=r"init_params\.renderer"):
+            env._init_env()
+    env.cfg.init_params.renderer = "mujoco"
     env.cfg.init_params.camera_segmentations = "instance"
     with pytest.raises(ValueError, match="camera_segmentations"):
         env._init_env()
@@ -1318,7 +1464,6 @@ def test_libero_chunk_step_aligns_rewards_dones_and_valid_action_mask():
 
 def test_libero_eval_collect_episode_respects_mid_chunk_done(tmp_path):
     import pickle
-    from types import SimpleNamespace
 
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
     from rlinf.envs.wrappers.collect_episode import CollectEpisode

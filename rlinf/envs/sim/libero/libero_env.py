@@ -284,7 +284,6 @@ class _SharedRenderWorker(_LiberoWorkerEnv):
         # OffScreenRenderEnv unconditionally creates a GL context during construction.
         physics = dict(
             params,
-            renderer="mujoco",
             has_renderer=False,
             has_offscreen_renderer=False,
             use_camera_obs=False,
@@ -610,23 +609,36 @@ class LiberoEnv(gym.Env):
             raise TypeError(
                 f"Expected use_subproc_vector_env to be a bool, got {use_subproc!r}."
             )
-        self._shared_rendering = self.cfg.init_params.get("renderer") == "shared_mujoco"
+        self._shared_rendering = self.cfg.get("shared_rendering", False)
+        if not isinstance(self._shared_rendering, bool):
+            raise TypeError(
+                f"Expected a bool for shared_rendering, got {self._shared_rendering!r}."
+            )
         if self._shared_rendering:
             if not use_subproc:
                 raise ValueError(
-                    "shared_mujoco requires use_subproc_vector_env=true, got false."
+                    "shared_rendering requires use_subproc_vector_env=true, got false."
                 )
             variant = os.environ.get(
                 "LIBERO_TYPE", self.cfg.get("libero_variant", "standard")
             ).lower()
+            if self.is_libero_mem:
+                variant = "libero_mem"
             if variant != "standard":
                 raise ValueError(
-                    f"shared_mujoco requires standard LIBERO, got {variant!r}."
+                    f"shared_rendering requires standard LIBERO, got {variant!r}."
+                )
+            renderer = self.cfg.init_params.get("renderer", "mujoco")
+            if renderer != "mujoco":
+                raise ValueError(
+                    "shared_rendering requires init_params.renderer='mujoco', "
+                    f"got {renderer!r}."
                 )
             segmentation = self.cfg.init_params.get("camera_segmentations")
             if segmentation is not None:
                 raise ValueError(
-                    f"shared_mujoco supports RGB and depth cameras, got camera_segmentations={segmentation!r}."
+                    "shared_rendering supports RGB and depth cameras, "
+                    f"got camera_segmentations={segmentation!r}."
                 )
         process = ProcessConfig.from_cfg(self.cfg)
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(

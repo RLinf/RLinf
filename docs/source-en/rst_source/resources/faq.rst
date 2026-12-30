@@ -305,15 +305,33 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 LIBERO Stalls or Returns Black Frames
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-With EGL, LIBERO cameras can return black or nearly black frames even when simulation states and rewards look normal. If ``reset()`` or ``step()`` takes minutes, check the worker stacks for ``mjr_render`` or ``mjr_readPixels``.
+**Symptom:** With EGL, LIBERO can take minutes to reset or step. Camera frames may be black or nearly black even when states and rewards look normal.
 
-By default, each environment renders in its own subprocess. If the problem occurs only when several processes render on the same GPU, use one EGL rendering process per affected GPU. Choose one of these modes.
+**Cause:** By default, each environment renders in a separate subprocess. On some GPUs, concurrent EGL rendering can stall or leave the image buffer unchanged after a read. If LIBERO stalls, check the subprocess stacks for ``mjr_render`` or ``mjr_readPixels``.
 
-**Keep physics parallel.** For standard LIBERO with RGB or depth cameras, add ``++env.train.init_params.renderer=shared_mujoco`` to the training command. For standalone evaluation, use ``++env.eval.init_params.renderer=shared_mujoco``. One subprocess per pool renders all views in sequence. If a readback fails its check, the renderer redraws the same frame once. A second failure raises an error.
+**Fix:** For standard LIBERO with MuJoCo RGB or depth cameras, enable shared rendering. One subprocess per pool renders all cameras while physics runs in parallel. Use ``train`` for training and ``eval`` for standalone evaluation.
 
-If the driver hangs, use ``++env.train.process.rpc_timeout_s=240`` or ``++env.eval.process.rpc_timeout_s=240`` to limit the wait for each subprocess call. The timeout is in seconds. Allow enough time for startup and resets.
+.. code-block:: yaml
 
-**Run all environments in one process.** Keep the default ``renderer`` and disable subprocesses as shown below. If training and evaluation share a worker process, apply the setting to both pools.
+   env:
+     train:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+     eval:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+
+If a read fails, the renderer redraws the same frame once. A second failure identifies the camera and the environment slot. The optional timeout limits the wait for each subprocess call in seconds. Allow enough time for startup and resets.
+
+.. warning::
+
+   With periodic evaluation (``runner.val_check_interval > 0``), training and evaluation use separate pools. Enabling shared rendering only for training leaves one EGL process per evaluation environment. Enabling it for both still leaves two rendering processes if the pools share a GPU.
+
+   Run evaluation on another GPU or leave shared rendering off for evaluation and set both ``MUJOCO_GL`` and ``PYOPENGL_PLATFORM`` to ``osmesa`` under ``env.eval.process.env_vars``.
+
+If both pools share a worker, you can turn off shared rendering and run both pools in one process.
 
 .. code-block:: yaml
 
@@ -325,7 +343,7 @@ If the driver hangs, use ``++env.train.process.rpc_timeout_s=240`` or ``++env.ev
 
 This mode steps environments in sequence, which can reduce throughput. If other code in the same process generates random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox.
 
-Check both cameras and compare step times with the same number of environments. If EGL still fails, switch to OSMesa as described above and use the default renderer.
+Check both cameras and compare step times with the same number of environments. If EGL still fails, switch to OSMesa as described above and leave shared rendering off.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
