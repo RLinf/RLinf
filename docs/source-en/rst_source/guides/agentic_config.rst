@@ -333,6 +333,7 @@ actor
     enable_dp_load_balance: False
     calculate_flops: False
     seed: 1234
+    use_fp32_head: False
 
     model:
       precision: fp16
@@ -428,8 +429,9 @@ actor
       offload_pin_memory: False
       reshard_after_forward: True
       activation_cpu_offload: False
-      activation_cpu_offload_min_bytes: 1048576
-      activation_cpu_offload_slab_max_bytes: 4294967296
+      activation_cpu_offload_pin_memory: True
+      activation_cpu_offload_gpu_limit_gb: 0.0
+      activation_cpu_offload_pinned_pool_gb: null
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -717,9 +719,21 @@ Used when ``actor.training_backend`` is ``fsdp``.
    * - ``actor.fsdp_config.activation_cpu_offload``
      - Boolean, default ``false``. Offload large saved forward activations to a
        pinned host slab pool during actor forward/backward passes (useful for
-       very long multimodal sequences). Tune the size threshold and slab cap
-       with ``activation_cpu_offload_min_bytes`` (default 1 MiB) and
-       ``activation_cpu_offload_slab_max_bytes`` (default 4 GiB).
+       very long multimodal sequences; internal defaults use a 1 MiB minimum
+       tensor threshold and 4 GiB slab cap).
+   * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
+     - Boolean, default ``true``. Back offloaded activations with a reusable
+       pinned host slab pool when ``activation_cpu_offload`` is enabled.
+   * - ``actor.fsdp_config.activation_cpu_offload_gpu_limit_gb``
+     - Float in GiB, default ``0.0``. Offload eligible activations only after
+       allocated GPU memory exceeds this threshold (``0.0`` offloads
+       immediately).
+   * - ``actor.fsdp_config.activation_cpu_offload_pinned_pool_gb``
+     - Optional float in GiB, default ``null``. Cap total pinned host memory
+       reserved by the activation offload pool. When ``null``, RLinf computes a
+       bounded per-rank default (up to 35% of host RAM divided by local ranks,
+       capped at 128 GiB and floored at 256 MiB, with a 16 GiB fallback if host
+       RAM cannot be queried).
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - Communicate/update only after the last micro-batch. Speeds up training at
        the cost of GPU memory.
@@ -761,7 +775,10 @@ Used when ``actor.training_backend`` is ``fsdp``.
        in ``param_dtype`` (e.g., BF16), scoping ``cast_forward_inputs=False``
        to ``text_backbone`` FSDP2 units so non-text towers such as BF16 VLM
        vision blocks continue casting inputs normally. Recommended VLM
-       precision recipe: ``strategy: fsdp2``, ``param_dtype: bf16``,
+       precision recipe: ``actor.model.precision: fp32`` (keeps sharded storage
+       weights in FP32 so HF VLMs such as Qwen3-VL/Qwen3.5 do not downcast
+       ``pixel_values`` via ``visual.dtype``), ``strategy: fsdp2``,
+       ``param_dtype: bf16``, ``reduce_dtype: fp32``,
        ``fp32_modules: ["model.visual"]``, ``fp32_modules_tf32: True``,
        ``fp32_residual: True``, ``actor.use_fp32_head: True``, and
        ``rollout.sync_fp32_modules: ["visual", "A_log"]``.

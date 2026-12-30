@@ -68,13 +68,12 @@ from rlinf.hybrid_engines.fsdp.utils import (
     create_device_mesh,
     get_lr_scheduler,
     gradient_reduction_group,
-    matches_fp32_module,
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.precision import normalize_fp32_modules
+from rlinf.utils.precision import matches_fp32_module, normalize_fp32_modules
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(

@@ -27,15 +27,18 @@ from rlinf.hybrid_engines.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.fp32_precision import (
+    get_fp32_residual_text_modules,
+    install_fp32_residual_stream,
+    uninstall_fp32_residual_stream,
+)
 from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
-    get_fp32_residual_text_modules,
     get_grad_norm,
-    install_fp32_residual_stream,
 )
 from rlinf.utils.precision import normalize_fp32_modules
 from rlinf.utils.utils import clear_memory
@@ -83,7 +86,11 @@ class FSDP2Strategy(FSDPStrategyBase):
         )
         residual_fp32_norms: set[nn.Module] = set()
         residual_text_modules: set[nn.Module] = set()
+        installed_residual_here = False
         if fp32_residual:
+            was_installed = bool(
+                getattr(model, "_rlinf_fp32_residual_installed", False)
+            )
             residual_compute_dtype = param_dtype
             if residual_compute_dtype is None:
                 amp_cfg = self.cfg.fsdp_config.get("amp_autocast", None)
@@ -101,21 +108,8 @@ class FSDP2Strategy(FSDPStrategyBase):
                 compute_dtype=residual_compute_dtype,
                 fp32_modules=fp32_modules,
             )
+            installed_residual_here = not was_installed
             residual_text_modules = get_fp32_residual_text_modules(model)
-        fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
-        if fp32_modules and fp32_modules_tf32 is not None:
-            allow_tf32 = bool(fp32_modules_tf32)
-            if self.logger is not None:
-                self.logger.info(
-                    f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
-                    "from fsdp_config.mixed_precision.fp32_modules_tf32."
-                )
-            if hasattr(torch.backends, "cuda") and hasattr(
-                torch.backends.cuda, "matmul"
-            ):
-                torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-            if hasattr(torch.backends, "cudnn"):
-                torch.backends.cudnn.allow_tf32 = allow_tf32
 
         mp_policy = MixedPrecisionPolicy(
             param_dtype=param_dtype,
@@ -140,19 +134,39 @@ class FSDP2Strategy(FSDPStrategyBase):
             else OffloadPolicy()
         )
 
-        fsdp2_model: FSDPModule = apply_fsdp2_to_model(
-            module=model,
-            config=self.cfg.fsdp_config,
-            device_mesh=device_mesh,
-            mp_policy=mp_policy,
-            offload_policy=offload_policy,
-            reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
-            fp32_modules=fp32_modules,
-            fp32_mp_policy=fp32_mp_policy,
-            residual_fp32_norms=residual_fp32_norms,
-            residual_text_modules=residual_text_modules,
-            fp32_residual=fp32_residual,
-        )
+        try:
+            fsdp2_model: FSDPModule = apply_fsdp2_to_model(
+                module=model,
+                config=self.cfg.fsdp_config,
+                device_mesh=device_mesh,
+                mp_policy=mp_policy,
+                offload_policy=offload_policy,
+                reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
+                fp32_modules=fp32_modules,
+                fp32_mp_policy=fp32_mp_policy,
+                residual_fp32_norms=residual_fp32_norms,
+                residual_text_modules=residual_text_modules,
+                fp32_residual=fp32_residual,
+            )
+        except BaseException:
+            if installed_residual_here:
+                uninstall_fp32_residual_stream(model)
+            raise
+
+        fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
+        if fp32_modules and fp32_modules_tf32 is not None:
+            allow_tf32 = bool(fp32_modules_tf32)
+            if self.logger is not None:
+                self.logger.info(
+                    f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
+                    "from fsdp_config.mixed_precision.fp32_modules_tf32."
+                )
+            if hasattr(torch.backends, "cuda") and hasattr(
+                torch.backends.cuda, "matmul"
+            ):
+                torch.backends.cuda.matmul.allow_tf32 = allow_tf32
+            if hasattr(torch.backends, "cudnn"):
+                torch.backends.cudnn.allow_tf32 = allow_tf32
 
         return fsdp2_model
 

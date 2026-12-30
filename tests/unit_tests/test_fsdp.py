@@ -10952,8 +10952,15 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
                 return h
 
         class _ToyVLM(nn.Module):
-            def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+            def __init__(
+                self,
+                vocab: int = 16,
+                hidden: int = 8,
+                *,
+                expect_fp32_residual: bool = True,
+            ) -> None:
                 super().__init__()
+                self._expect_fp32_residual = expect_fp32_residual
                 self.visual = _ToyVisionTower(hidden)
                 self.language_model = _ToyBackbone(vocab, hidden, nn.RMSNorm)
                 self.lm_head = nn.Linear(hidden, vocab, bias=False)
@@ -10967,8 +10974,10 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
             def forward(self, input_ids: torch.Tensor, pixel_values: torch.Tensor):
                 vis = self.visual(pixel_values)
                 h = self.language_model.embed_tokens(input_ids)
-                # Ensure text residual stream is promoted to FP32 while vision stays BF16.
-                assert h.dtype == torch.float32
+                expected_h_dtype = (
+                    torch.float32 if self._expect_fp32_residual else torch.bfloat16
+                )
+                assert h.dtype == expected_h_dtype
                 h = h + vis.to(dtype=h.dtype)
                 for layer in self.language_model.layers:
                     h = layer(h)
@@ -11118,6 +11127,323 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
         assert lp_norm.dtype == torch.float32 and ent_norm is not None
         lp_norm.sum().backward()
         assert m_norm.lm_head.weight.grad is not None
+
+        # Case 7 (F18): fp32_modules=("layers",) targeting an nn.ModuleList container
+        # under real 2-rank FSDP2 must expand to callable children (never wrapping
+        # ModuleList itself) for both fp32_residual=False and fp32_residual=True.
+        for use_res in (False, True):
+            torch.manual_seed(43)
+            m_ml = _ToyFSDP2LM(nn.RMSNorm, num_layers=2)
+            ml_cfg = OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "cpu_offload": False,
+                        "offload_pin_memory": False,
+                        "reshard_after_forward": True,
+                        "wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyBlock"]},
+                        "mixed_precision": {
+                            "param_dtype": "bf16",
+                            "reduce_dtype": "fp32",
+                            "fp32_residual": use_res,
+                            "fp32_modules": ["layers"],
+                        },
+                    }
+                }
+            )
+            ml_strategy = FSDP2Strategy(
+                cfg=ml_cfg, world_size=world_size, dp_group=None
+            )
+            ml_strategy.wrap_model(m_ml, device_mesh=mesh)
+            assert not isinstance(m_ml.model.layers, FSDPModule)
+            assert isinstance(m_ml.model.layers[0], FSDPModule)
+            assert isinstance(m_ml.model.layers[1], FSDPModule)
+            seen_layer_dtypes: list[torch.dtype] = []
+            inter_layer_outputs: list[torch.Tensor] = []
+            h0 = m_ml.model.layers[0].proj.register_forward_pre_hook(
+                lambda _m, args: seen_layer_dtypes.append(args[0].dtype)
+            )
+            h_out0 = m_ml.model.layers[0].register_forward_hook(
+                lambda _m, _args, out: inter_layer_outputs.append(out.detach().clone())
+            )
+            try:
+                with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                    out_ml = m_ml(input_ids)
+                out_ml.logits.sum().backward()
+            finally:
+                h0.remove()
+                h_out0.remove()
+            assert seen_layer_dtypes == [torch.float32]
+            # C3: consecutive FP32 ModuleList layers keep pure FP32 between
+            # layers[0] and layers[1] even when fp32_residual=False.
+            assert len(inter_layer_outputs) == 1
+            assert inter_layer_outputs[0].dtype == torch.float32
+            assert m_ml.model.layers[0].proj.weight.grad is not None
+            assert m_ml.model.layers[1].proj.weight.grad is not None
+            assert m_ml.lm_head.weight.grad is not None
+
+        # Case 8 (F19): Real 2-rank FSDP2 VLM with fp32_modules=("visual",) preserves
+        # exact FP32 pixel_values at visual.patch_embed (no root BF16 truncation), AND
+        # with fp32_modules=("layers.0",) keeps non-FP32 BF16 visual casting FP32 inputs.
+        pv_exact = torch.full((2, 4, 8), 1.0001234, dtype=torch.float32)
+        for use_res in (False, True):
+            torch.manual_seed(47)
+            m_vlm_fp32 = _ToyVLM(expect_fp32_residual=use_res)
+            vlm_fp32_cfg = OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "cpu_offload": False,
+                        "offload_pin_memory": False,
+                        "reshard_after_forward": True,
+                        "wrap_policy": {
+                            "transformer_layer_cls_to_wrap": [
+                                "_ToyVisionBlock",
+                                "_ToyBlock",
+                            ]
+                        },
+                        "mixed_precision": {
+                            "param_dtype": "bf16",
+                            "reduce_dtype": "fp32",
+                            "fp32_residual": use_res,
+                            "fp32_modules": ["visual"],
+                        },
+                    }
+                }
+            )
+            vlm_fp32_strategy = FSDP2Strategy(
+                cfg=vlm_fp32_cfg, world_size=world_size, dp_group=None
+            )
+            vlm_fp32_strategy.wrap_model(m_vlm_fp32, device_mesh=mesh)
+            captured_pv: list[torch.Tensor] = []
+            h_pv = m_vlm_fp32.visual.patch_embed.register_forward_pre_hook(
+                lambda _m, args: captured_pv.append(args[0].detach().clone())
+            )
+            try:
+                out_vlm_fp32 = m_vlm_fp32(input_ids=input_ids, pixel_values=pv_exact)
+                out_vlm_fp32.logits.sum().backward()
+            finally:
+                h_pv.remove()
+            assert len(captured_pv) == 1
+            assert captured_pv[0].dtype == torch.float32
+            assert torch.equal(captured_pv[0], pv_exact)
+            assert m_vlm_fp32.visual.patch_embed.weight.grad is not None
+            assert m_vlm_fp32.language_model.layers[0].proj.weight.grad is not None
+
+        torch.manual_seed(53)
+        m_vlm_bf16_vis = _ToyVLM(expect_fp32_residual=False)
+        vlm_bf16_vis_cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "wrap_policy": {
+                        "transformer_layer_cls_to_wrap": [
+                            "_ToyVisionBlock",
+                            "_ToyBlock",
+                        ]
+                    },
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "fp32_residual": False,
+                        "fp32_modules": ["layers.0"],
+                    },
+                }
+            }
+        )
+        FSDP2Strategy(
+            cfg=vlm_bf16_vis_cfg, world_size=world_size, dp_group=None
+        ).wrap_model(m_vlm_bf16_vis, device_mesh=mesh)
+        assert isinstance(m_vlm_bf16_vis.visual, FSDPModule)
+        out_vlm_bf16 = m_vlm_bf16_vis(input_ids=input_ids, pixel_values=pv_exact)
+        out_vlm_bf16.logits.sum().backward()
+        assert m_vlm_bf16_vis.visual.patch_embed.weight.grad is not None
+        assert m_vlm_bf16_vis.language_model.layers[0].proj.weight.grad is not None
+
+        # Case 9 (F20): fp32_residual=True + fp32_modules=("input_layernorm",) or
+        # fp32_modules=("rotary_emb",) (shared backbone-level rotary_emb) must keep
+        # compute_dtype downcast hooks when the enclosing/consuming BF16 layer is NOT
+        # in fp32_modules, avoiding mixed-dtype crashes in BF16 linear/attention ops.
+        class _SharedRotary(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.register_buffer(
+                    "inv_freq", torch.ones(hidden, dtype=torch.float32)
+                )
+
+            def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                cos = torch.ones_like(x) * self.inv_freq
+                sin = torch.zeros_like(x) * self.inv_freq
+                return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+        class _RotaryDecoderLayer(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.input_layernorm = nn.RMSNorm(hidden)
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+                self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+            def forward(
+                self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+            ) -> torch.Tensor:
+                normed = self.input_layernorm(x)
+                q = self.q_proj(normed)
+                # Mirrors apply_rotary_pos_emb: BF16 q * FP32 cos would promote to
+                # FP32 and crash BF16 o_proj unless rotary_emb downcasts to BF16.
+                q_rot = q * cos + q * sin
+                return x + self.o_proj(q_rot)
+
+        class _SharedRotaryBackbone(nn.Module):
+            def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, hidden)
+                self.rotary_emb = _SharedRotary(hidden)
+                self.layers = nn.ModuleList(
+                    [_RotaryDecoderLayer(hidden), _RotaryDecoderLayer(hidden)]
+                )
+                self.norm = nn.RMSNorm(hidden)
+
+            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                h = self.embed_tokens(input_ids)
+                cos, sin = self.rotary_emb(h)
+                for layer in self.layers:
+                    h = layer(h, cos, sin)
+                return self.norm(h)
+
+        class _SharedRotaryLM(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = _SharedRotaryBackbone()
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+            def get_input_embeddings(self):
+                return self.model.embed_tokens
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids: torch.Tensor):
+                return SimpleNamespace(logits=self.lm_head(self.model(input_ids)))
+
+        for target_mod in ("input_layernorm", "rotary_emb"):
+            torch.manual_seed(59)
+            m_f20 = _SharedRotaryLM()
+            f20_cfg = OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "cpu_offload": False,
+                        "offload_pin_memory": False,
+                        "reshard_after_forward": True,
+                        "wrap_policy": {
+                            "transformer_layer_cls_to_wrap": ["_RotaryDecoderLayer"]
+                        },
+                        "mixed_precision": {
+                            "param_dtype": "bf16",
+                            "reduce_dtype": "fp32",
+                            "fp32_residual": True,
+                            "fp32_modules": [target_mod],
+                        },
+                    }
+                }
+            )
+            FSDP2Strategy(cfg=f20_cfg, world_size=world_size, dp_group=None).wrap_model(
+                m_f20, device_mesh=mesh
+            )
+            out_f20 = m_f20(input_ids)
+            out_f20.logits.sum().backward()
+            assert m_f20.model.layers[0].input_layernorm.weight.grad is not None
+            assert m_f20.model.layers[0].o_proj.weight.grad is not None
+            assert m_f20.lm_head.weight.grad is not None
+
+        # Case 10 (C1 + M3): fp32_residual=True + sub-layer FP32 targets inside
+        # BF16 layers (Qwen3.5-style linear_attn.norm matched by fp32_modules=("norm",),
+        # and q_proj) AND aliased rotary_emb shared across BF16 layer 0 & FP32 layer 1.
+        class _GdnLikeAttn(nn.Module):
+            def __init__(self, hidden: int, rotary: nn.Module) -> None:
+                super().__init__()
+                self.rotary_emb = rotary
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+                self.norm = nn.RMSNorm(hidden)
+                self.out_proj = nn.Linear(hidden, hidden, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                q = self.q_proj(x)
+                cos, sin = self.rotary_emb(x)
+                q = q * cos + q * sin
+                return self.out_proj(self.norm(q))
+
+        class _GdnDecoderLayer(nn.Module):
+            def __init__(self, hidden: int, rotary: nn.Module) -> None:
+                super().__init__()
+                self.input_layernorm = nn.RMSNorm(hidden)
+                self.linear_attn = _GdnLikeAttn(hidden, rotary)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.linear_attn(self.input_layernorm(x))
+
+        class _GdnBackbone(nn.Module):
+            def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, hidden)
+                shared_rotary = _SharedRotary(hidden)
+                self.layers = nn.ModuleList(
+                    [
+                        _GdnDecoderLayer(hidden, shared_rotary),
+                        _GdnDecoderLayer(hidden, shared_rotary),
+                    ]
+                )
+                self.norm = nn.RMSNorm(hidden)
+
+            def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                return self.norm(h)
+
+        class _GdnLM(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.model = _GdnBackbone()
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+            def get_input_embeddings(self):
+                return self.model.embed_tokens
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids: torch.Tensor):
+                return SimpleNamespace(logits=self.lm_head(self.model(input_ids)))
+
+        for fp32_mods in (["norm"], ["q_proj"], ["layers.1"]):
+            torch.manual_seed(61)
+            m_gdn = _GdnLM()
+            gdn_cfg = OmegaConf.create(
+                {
+                    "fsdp_config": {
+                        "cpu_offload": False,
+                        "offload_pin_memory": False,
+                        "reshard_after_forward": True,
+                        "wrap_policy": {
+                            "transformer_layer_cls_to_wrap": ["_GdnDecoderLayer"]
+                        },
+                        "mixed_precision": {
+                            "param_dtype": "bf16",
+                            "reduce_dtype": "fp32",
+                            "fp32_residual": True,
+                            "fp32_modules": fp32_mods,
+                        },
+                    }
+                }
+            )
+            FSDP2Strategy(cfg=gdn_cfg, world_size=world_size, dp_group=None).wrap_model(
+                m_gdn, device_mesh=mesh
+            )
+            out_gdn = m_gdn(input_ids)
+            out_gdn.logits.sum().backward()
+            assert m_gdn.model.layers[0].linear_attn.out_proj.weight.grad is not None
+            assert m_gdn.model.layers[1].linear_attn.out_proj.weight.grad is not None
+            assert m_gdn.lm_head.weight.grad is not None
     finally:
         torch.distributed.destroy_process_group()
 
@@ -11877,3 +12203,263 @@ def test_f16_config_boundary_validation():
     for bad_val in (-0.1, True, False, float("nan"), float("inf"), "0.1"):
         with pytest.raises(ValueError, match="grpo_std_floor"):
             _validate_grpo_std_floor(OmegaConf.create({"grpo_std_floor": bad_val}))
+
+
+@pytest.mark.cpu_only
+def test_f21_precision_plan_is_atomic_on_validation_error_and_rejects_param_containers():
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy
+    from rlinf.hybrid_engines.fsdp.fp32_precision import build_fsdp2_precision_plan
+
+    class _Block(nn.Module):
+        def __init__(self, cfg) -> None:
+            super().__init__()
+            self.config = cfg
+            self.lin = nn.Linear(4, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x)
+
+    class _CompositeCfg:
+        def __init__(self, impl: str) -> None:
+            self.sub_cfg = SimpleNamespace(_attn_implementation=impl)
+            self._impl = impl
+
+        @property
+        def _attn_implementation(self) -> str:
+            return self._impl
+
+        @_attn_implementation.setter
+        def _attn_implementation(self, value: str) -> None:
+            self._impl = value
+            self.sub_cfg._attn_implementation = value
+
+    class _FrozenTower(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = nn.Linear(4, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    class _Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = _CompositeCfg("flash_attention_2")
+            self.visual = _Block(_CompositeCfg("flash_attention_2"))
+            self.frozen = _FrozenTower()
+            self.layers = nn.ModuleList([_Block(self.config), _Block(self.config)])
+            self.empty_list = nn.ModuleList()
+            self.plist = nn.ParameterList([nn.Parameter(torch.zeros(4))])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    mp_bf16 = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+    mp_fp32 = MixedPrecisionPolicy(
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+
+    # M2: Validation failure on a second unmatched fp32_modules target must not
+    # mutate visual.config (or shared composite sub_cfg) or patch visual.forward.
+    m = _Model()
+    with pytest.raises(ValueError, match="did not match any submodule"):
+        build_fsdp2_precision_plan(
+            m,
+            transformer_cls_names={"_Block"},
+            custom_module_classes=(),
+            no_split_name_set=set(),
+            wrap_embeddings=False,
+            mp_policy=mp_bf16,
+            fp32_modules=("layers.0", "nonexistent_tower"),
+            fp32_mp_policy=mp_fp32,
+        )
+    assert m.config._attn_implementation == "flash_attention_2"
+    assert m.config.sub_cfg._attn_implementation == "flash_attention_2"
+    assert not getattr(m.layers[0], "_rlinf_fp32_autocast_disabled", False)
+
+    # ParameterList/ParameterDict cannot be sharded standalone under FSDP2.
+    with pytest.raises(ValueError, match="ParameterList container without forward"):
+        build_fsdp2_precision_plan(
+            m,
+            transformer_cls_names={"_Block"},
+            custom_module_classes=(),
+            no_split_name_set=set(),
+            wrap_embeddings=False,
+            mp_policy=mp_bf16,
+            fp32_modules=("plist",),
+            fp32_mp_policy=mp_fp32,
+        )
+
+    # M4: Empty ModuleList/ModuleDict in fp32_modules fails fast instead of silently no-oping.
+    with pytest.raises(ValueError, match="empty ModuleList container"):
+        build_fsdp2_precision_plan(
+            m,
+            transformer_cls_names={"_Block"},
+            custom_module_classes=(),
+            no_split_name_set=set(),
+            wrap_embeddings=False,
+            mp_policy=mp_bf16,
+            fp32_modules=("empty_list",),
+            fp32_mp_policy=mp_fp32,
+        )
+
+    # C2 + C3 + M1 + M2: Valid ModuleList plan expands to callable children without
+    # including layers or plist, respects ignored_params, keeps pure FP32 between
+    # layers.0 -> layers.1, and deep-copies shared composite configs on apply.
+    plan = build_fsdp2_precision_plan(
+        m,
+        transformer_cls_names={"_Block"},
+        custom_module_classes=(),
+        no_split_name_set=set(),
+        wrap_embeddings=False,
+        mp_policy=mp_bf16,
+        fp32_modules=("layers",),
+        fp32_mp_policy=mp_fp32,
+        ignored_params=set(m.frozen.parameters()),
+    )
+    unit_by_name = {u.name: u for u in plan.shard_units}
+    unit_names = [u.name for u in plan.shard_units]
+    assert "layers" not in unit_names
+    assert "plist" not in unit_names
+    assert "frozen" not in unit_names
+    assert unit_names.count("layers.0") == 1
+    assert unit_names.count("layers.1") == 1
+    assert unit_by_name["layers.0"].mp_policy.output_dtype is None
+    assert unit_by_name["layers.1"].mp_policy.output_dtype == torch.bfloat16
+    assert plan.root_mp_policy is not None
+    assert plan.root_mp_policy.cast_forward_inputs is False
+
+    # Applying a plan for layers.0 alone deep-copies shared composite config without
+    # leaking SDPA into m.config.sub_cfg or layers.1.config.
+    from rlinf.hybrid_engines.fsdp.fp32_precision import apply_fsdp2_precision_plan
+
+    plan_l0 = build_fsdp2_precision_plan(
+        m,
+        transformer_cls_names={"_Block"},
+        custom_module_classes=(),
+        no_split_name_set=set(),
+        wrap_embeddings=False,
+        mp_policy=mp_bf16,
+        fp32_modules=("layers.0",),
+        fp32_mp_policy=mp_fp32,
+        ignored_params=set(m.frozen.parameters()),
+    )
+    assert m.config.sub_cfg._attn_implementation == "flash_attention_2"
+    apply_fsdp2_precision_plan(
+        plan_l0,
+        device_mesh=None,
+        offload_policy=None,
+        reshard_after_forward=True,
+        shard_fn=lambda mod, **_kw: mod,
+    )
+    assert m.layers[0].config._attn_implementation == "sdpa"
+    assert m.layers[0].config.sub_cfg._attn_implementation == "sdpa"
+    assert m.config._attn_implementation == "flash_attention_2"
+    assert m.config.sub_cfg._attn_implementation == "flash_attention_2"
+    assert m.layers[1].config._attn_implementation == "flash_attention_2"
+
+    # m1: mp_policy with param_dtype=None does not trigger root_drops_input_cast.
+    plan_none_dt = build_fsdp2_precision_plan(
+        _Model(),
+        transformer_cls_names={"_Block"},
+        custom_module_classes=(),
+        no_split_name_set=set(),
+        wrap_embeddings=False,
+        mp_policy=MixedPrecisionPolicy(
+            param_dtype=None, reduce_dtype=torch.float32, cast_forward_inputs=True
+        ),
+        fp32_modules=("layers.0",),
+        fp32_mp_policy=mp_fp32,
+    )
+    assert plan_none_dt.root_mp_policy.cast_forward_inputs is True
+    assert "frozen" not in [u.name for u in plan_none_dt.shard_units]
+
+    # m2: FSDP2Strategy.wrap_model rolls back residual hooks and leaves global
+    # allow_tf32 unchanged when fp32_modules validation raises.
+    from omegaconf import OmegaConf
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    class _MiniResidualBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(4)
+            self.proj = nn.Linear(4, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x + self.proj(self.input_layernorm(x))
+
+    class _MiniResidualModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = nn.Embedding(8, 4)
+            self.layers = nn.ModuleList([_MiniResidualBlock()])
+            self.norm = nn.RMSNorm(4)
+            self.lm_head = nn.Linear(4, 8, bias=False)
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    prev_tf32 = getattr(getattr(torch.backends, "cuda", None), "matmul", None)
+    orig_allow_tf32 = getattr(prev_tf32, "allow_tf32", None)
+    m_fail = _MiniResidualModel()
+    bad_cfg = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "cpu_offload": False,
+                "offload_pin_memory": False,
+                "reshard_after_forward": True,
+                "wrap_policy": {
+                    "transformer_layer_cls_to_wrap": ["_MiniResidualBlock"]
+                },
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "fp32_residual": True,
+                    "fp32_modules": ["does_not_exist"],
+                    "fp32_modules_tf32": (
+                        not orig_allow_tf32 if orig_allow_tf32 is not None else False
+                    ),
+                },
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="did not match any submodule"):
+        FSDP2Strategy(cfg=bad_cfg, world_size=1, dp_group=None).wrap_model(
+            m_fail, device_mesh=None
+        )
+    assert not getattr(m_fail, "_rlinf_fp32_residual_installed", False)
+    assert not getattr(
+        m_fail.layers[0].input_layernorm, "_rlinf_fp32_residual_norm_hooked", False
+    )
+    if orig_allow_tf32 is not None:
+        assert torch.backends.cuda.matmul.allow_tf32 == orig_allow_tf32
+
+    # Installing fp32_residual on a flat model (where text_backbone is root)
+    # must not register _rlinf_fp32_residual_text_backbone in _modules or state_dict.
+    from rlinf.hybrid_engines.fsdp.fp32_precision import (
+        get_fp32_residual_text_modules,
+        install_fp32_residual_stream,
+    )
+
+    m_flat = _MiniResidualModel()
+    install_fp32_residual_stream(m_flat, compute_dtype=torch.bfloat16)
+    assert "_rlinf_fp32_residual_text_backbone" not in m_flat._modules
+    assert all("_rlinf_fp32_residual" not in k for k in m_flat.state_dict().keys())
+    # named_modules(remove_duplicate=False) must terminate cleanly without RecursionError.
+    assert any(
+        sub is m_flat.layers[0]
+        for _, sub in m_flat.named_modules(remove_duplicate=False)
+    )
+    assert m_flat.layers[0] in get_fp32_residual_text_modules(m_flat)

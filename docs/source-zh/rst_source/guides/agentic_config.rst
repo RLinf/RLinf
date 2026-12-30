@@ -314,6 +314,7 @@ actor
     enable_dp_load_balance: False
     calculate_flops: False
     seed: 1234
+    use_fp32_head: False
 
     model:
       precision: fp16
@@ -409,8 +410,9 @@ actor
       offload_pin_memory: False
       reshard_after_forward: True
       activation_cpu_offload: False
-      activation_cpu_offload_min_bytes: 1048576
-      activation_cpu_offload_slab_max_bytes: 4294967296
+      activation_cpu_offload_pin_memory: True
+      activation_cpu_offload_gpu_limit_gb: 0.0
+      activation_cpu_offload_pinned_pool_gb: null
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -686,7 +688,13 @@ actor
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2：前向后重新分片参数以节省显存。
    * - ``actor.fsdp_config.activation_cpu_offload``
-     - 布尔值，默认 ``false``。在 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（适用于超长多模态序列）。可通过 ``activation_cpu_offload_min_bytes``\ （默认 1 MiB）和 ``activation_cpu_offload_slab_max_bytes``\ （默认 4 GiB）调整卸载阈值与 slab 上限。
+     - 布尔值，默认 ``false``。在 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（适用于超长多模态序列；内部默认最小卸载张量阈值为 1 MiB、单个 slab 上限为 4 GiB）。
+   * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
+     - 布尔值，默认 ``true``。启用 ``activation_cpu_offload`` 时使用可复用的固定内存（pinned）主机 slab 池。
+   * - ``actor.fsdp_config.activation_cpu_offload_gpu_limit_gb``
+     - 浮点数（单位 GiB），默认 ``0.0``。已分配显存超过该阈值后才触发激活卸载（``0.0`` 表示立即卸载）。
+   * - ``actor.fsdp_config.activation_cpu_offload_pinned_pool_gb``
+     - 可选浮点数（单位 GiB），默认 ``null``。限制激活卸载池占用的固定主机内存总上限。设为 ``null`` 时自动计算单 rank 有界默认值（最高占宿主机内存的 35% 按本机 rank 数均分，上限 128 GiB、下限 256 MiB；无法获取宿主机内存时回退为 16 GiB）。
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - 仅在最后一个微批后进行通信/更新。以显存换训练速度。
    * - ``actor.fsdp_config.forward_prefetch``
@@ -710,7 +718,7 @@ actor
    * - ``actor.fsdp_config.mixed_precision.fp32_modules_tf32``
      - 可选布尔值（默认 ``null``）。与 ``fp32_modules`` 配合显式设置时，会修改进程级 ``torch.backends.cuda.matmul.allow_tf32`` 与 ``torch.backends.cudnn.allow_tf32``\ （``true`` 保留 FP32 模块的 TF32 加速；``false`` 强制严格 IEEE FP32；``null`` 保持 PyTorch 默认不变）。
    * - ``actor.fsdp_config.mixed_precision.fp32_residual``
-     - 布尔值，默认 ``false``\ （要求 ``strategy: fsdp2``）。在保持线性层以 ``param_dtype``\ （如 BF16）计算的同时，将文本主干的残差流保持在 FP32；仅对 ``text_backbone`` 内的 FSDP2 单元设置 ``cast_forward_inputs=False``，非文本分支（如 BF16 VLM 视觉模块）继续正常转换输入。推荐 VLM 混合精度配置：``strategy: fsdp2``、``param_dtype: bf16``、``fp32_modules: ["model.visual"]``、``fp32_modules_tf32: True``、``fp32_residual: True``、``actor.use_fp32_head: True`` 与 ``rollout.sync_fp32_modules: ["visual", "A_log"]``。
+     - 布尔值，默认 ``false``\ （要求 ``strategy: fsdp2``）。在保持线性层以 ``param_dtype``\ （如 BF16）计算的同时，将文本主干的残差流保持在 FP32；仅对 ``text_backbone`` 内的 FSDP2 单元设置 ``cast_forward_inputs=False``，非文本分支（如 BF16 VLM 视觉模块）继续正常转换输入。推荐 VLM 混合精度配置：``actor.model.precision: fp32``\ （保持分片存储权重为 FP32，避免 HF VLM 通过 ``visual.dtype`` 提前将 ``pixel_values`` 截断为 BF16）、``strategy: fsdp2``、``param_dtype: bf16``、``reduce_dtype: fp32``、``fp32_modules: ["model.visual"]``、``fp32_modules_tf32: True``、``fp32_residual: True``、``actor.use_fp32_head: True`` 与 ``rollout.sync_fp32_modules: ["visual", "A_log"]``。
    * - ``actor.fsdp_config.amp_autocast.enabled``
      - 启用自动混合精度（AMP）训练。
    * - ``actor.fsdp_config.amp_autocast.precision``
