@@ -11450,3 +11450,170 @@ def test_wrap_fp32_disable_autocast_resolves_active_device_and_meta(monkeypatch)
     _wrap_fp32_disable_autocast(meta_lin)
     meta_out = meta_lin(torch.empty(2, 4, device="meta", dtype=torch.float32))
     assert meta_out.device.type == "meta" and meta_out.dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_skips_entropy_backward_and_aligns_empty_input_dtype(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
+        Fp32HeadLogProbs,
+        forward_chunked_fp32_head,
+    )
+
+    class _MixedDtypeHeadLM(nn.Module):
+        def __init__(self, *, head_dtype: torch.dtype) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(16, 8, dtype=torch.float32)
+            self.lm_head = nn.Linear(8, 16, bias=False, dtype=head_dtype)
+            self.config = SimpleNamespace()
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            position_ids: torch.Tensor | None = None,
+            use_cache: bool = False,
+        ):
+            del attention_mask, position_ids, use_cache
+            # Backbone emits FP32 hidden states even when lm_head is BF16.
+            return SimpleNamespace(logits=self.lm_head(self.embed(input_ids)))
+
+    torch.manual_seed(0)
+    model = _MixedDtypeHeadLM(head_dtype=torch.float32)
+    input_ids = torch.randint(0, 16, (2, 5))
+    b_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    p_idx = torch.tensor([1, 2, 1, 3], dtype=torch.long)
+    tgt = input_ids[b_idx, p_idx + 1]
+
+    seen_grad_entropy_is_none: list[bool] = []
+    orig_backward = Fp32HeadLogProbs.backward
+
+    def _spy_backward(ctx, grad_log_probs, grad_entropy):
+        seen_grad_entropy_is_none.append(grad_entropy is None)
+        return orig_backward(ctx, grad_log_probs, grad_entropy)
+
+    monkeypatch.setattr(Fp32HeadLogProbs, "backward", staticmethod(_spy_backward))
+
+    # 1. calculate_entropy=False -> grad_entropy is None.
+    model.zero_grad()
+    lp0, ent0, _ = forward_chunked_fp32_head(
+        model,
+        {"input_ids": input_ids},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=False,
+    )
+    assert ent0 is None
+    lp0.sum().backward()
+    assert seen_grad_entropy_is_none == [True]
+
+    # 2. calculate_entropy=True, entropy_requires_grad=False -> entropy value is
+    #    computed for logging, while grad_entropy remains None (no full-vocab entropy backward).
+    model.zero_grad()
+    lp1, ent1, _ = forward_chunked_fp32_head(
+        model,
+        {"input_ids": input_ids},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=True,
+        entropy_requires_grad=False,
+    )
+    assert ent1 is not None and not ent1.requires_grad
+    lp1.sum().backward()
+    assert seen_grad_entropy_is_none == [True, True]
+
+    # 3. calculate_entropy=True, entropy_requires_grad=True -> entropy gradients flow.
+    model.zero_grad()
+    lp2, ent2, _ = forward_chunked_fp32_head(
+        model,
+        {"input_ids": input_ids},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=True,
+        entropy_requires_grad=True,
+    )
+    assert ent2 is not None and ent2.requires_grad
+    assert torch.allclose(ent1, ent2.detach(), atol=1e-6, rtol=1e-6)
+    (lp2.sum() - 0.1 * ent2.sum()).backward()
+    assert seen_grad_entropy_is_none == [True, True, False]
+
+    # 4. FP32 backbone output + BF16 lm_head.weight with amp_context=nullcontext()
+    #    must not fail with mixed-dtype error on the 0-element dummy lm_head call.
+    bf16_model = _MixedDtypeHeadLM(head_dtype=torch.bfloat16)
+    lp_bf16, ent_bf16, _ = forward_chunked_fp32_head(
+        bf16_model,
+        {"input_ids": input_ids},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=True,
+        entropy_requires_grad=False,
+    )
+    assert lp_bf16.dtype == torch.float32
+    assert ent_bf16 is not None and ent_bf16.dtype == torch.float32
+    lp_bf16.sum().backward()
+    assert bf16_model.lm_head.weight.grad is not None
+    assert bf16_model.embed.weight.grad is not None
+
+
+@pytest.mark.cpu_only
+def test_fp32_modules_modulelist_disables_autocast_on_children(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+
+    class _Block(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(4, 4, dtype=torch.float32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            assert not torch.is_autocast_enabled("cpu")
+            return self.lin(x)
+
+    class _ContainerModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_Block(), _Block()])
+            self.head = nn.Linear(4, 4, dtype=torch.float32)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            for layer in self.layers:
+                x = layer(x)
+            return self.head(x)
+
+    monkeypatch.setattr(fsdp_utils, "fully_shard", lambda mod, **_kw: mod)
+    model = _ContainerModel()
+    fsdp_utils.apply_fsdp2_to_model(
+        model,
+        config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_Block"]}},
+        device_mesh=None,
+        mp_policy=None,
+        offload_policy=None,
+        reshard_after_forward=True,
+        fp32_modules=("layers",),
+        fp32_mp_policy=fsdp_utils.MixedPrecisionPolicy(
+            param_dtype=torch.float32,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=True,
+        ),
+    )
+    x = torch.randn(2, 4, dtype=torch.float32)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        out = model(x)
+    # layers ran in FP32 with autocast disabled; unpatched head ran under BF16 autocast.
+    assert out.dtype == torch.bfloat16

@@ -254,6 +254,7 @@ def forward_chunked_fp32_head(
     amp_context: Any,
     activation_offload_context: Any = None,
     calculate_entropy: bool = True,
+    entropy_requires_grad: bool = True,
     head_ids: Optional[torch.Tensor] = None,
     dummy_hidden_slice: Optional[tuple[slice, slice]] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
@@ -284,6 +285,10 @@ def forward_chunked_fp32_head(
         activation_offload_context: Optional activation CPU offload context
             manager (defaults to ``nullcontext()``).
         calculate_entropy: Whether to also compute per-token entropy in FP32.
+        entropy_requires_grad: Whether entropy gradients are needed for loss
+            backward. When ``False``, ``selected_entropy`` is detached before
+            packing so ``Fp32HeadLogProbs.backward`` receives
+            ``grad_entropy=None`` via ``set_materialize_grads(False)``.
         head_ids: Optional 2D long tensor ``[N, K]`` of top-K candidate ids for
             score centering.
         dummy_hidden_slice: Optional ``(batch_slice, seq_slice)`` locating a
@@ -327,6 +332,20 @@ def forward_chunked_fp32_head(
         captured_empty_meta.append((empty_in.shape, empty_in.dtype))
         return (empty_in, *args[1:])
 
+    def _align_empty_lm_head_input_dtype(_module, args):
+        # Runs after lm_head's FSDP2 _pre_forward (if sharded) so lm_head.weight
+        # is already unsharded to its live compute dtype. Align the 0-element
+        # dummy input dtype so F.linear never fails with a mixed-dtype error when
+        # amp_autocast is disabled and cast_forward_inputs=False.
+        if args and torch.is_tensor(args[0]):
+            target_dtype = lm_head.weight.dtype
+            if args[0].dtype != target_dtype:
+                aligned = args[0].to(dtype=target_dtype)
+                if captured_empty_meta:
+                    captured_empty_meta[-1] = (aligned.shape, aligned.dtype)
+                return (aligned, *args[1:])
+        return None
+
     def _chunked_head_hook(_module, _args, _output):
         nonlocal head_hook_ran
         head_hook_ran = True
@@ -343,7 +362,7 @@ def forward_chunked_fp32_head(
                 and input_ids.ndim == 2
                 and hidden.shape[0] == input_ids.shape[0] * input_ids.shape[1]
             ):
-                hidden = hidden.view(
+                hidden = hidden.reshape(
                     input_ids.shape[0], input_ids.shape[1], hidden.shape[-1]
                 )
             else:
@@ -417,7 +436,8 @@ def forward_chunked_fp32_head(
             parts: list[torch.Tensor] = [sel_lp.unsqueeze(-1)]
             if calculate_entropy:
                 assert sel_ent is not None
-                parts.append(sel_ent.unsqueeze(-1))
+                ent_col = sel_ent if entropy_requires_grad else sel_ent.detach()
+                parts.append(ent_col.unsqueeze(-1))
             if head_ids is not None:
                 parts.append(combined_lp[:, 1:])
             # torch.cat allocates a fresh non-view FP32 tensor so FSDP2
@@ -443,15 +463,20 @@ def forward_chunked_fp32_head(
 
     # Hook execution order:
     # 1. lm_head pre-hook (prepend=True): capture full hidden, narrow input to 0.
-    # 2. lm_head FSDP2 _pre_forward -> lm_head.forward(empty).
-    # 3. lm_head post-hook (prepend=True): compute packed FP32 head outputs while
+    # 2. lm_head FSDP2 _pre_forward (if sharded) unshards lm_head.weight.
+    # 3. lm_head pre-hook (prepend=False): align 0-element input dtype to live
+    #    lm_head.weight.dtype -> lm_head.forward(empty).
+    # 4. lm_head post-hook (prepend=True): compute packed FP32 head outputs while
     #    lm_head.weight is unsharded.
-    # 4. lm_head FSDP2 _post_forward (if sharded): wrap packed with post-backward hook.
-    # 5. lm_head post-hook (prepend=False): stash wrapped packed, return 0-element
+    # 5. lm_head FSDP2 _post_forward (if sharded): wrap packed with post-backward hook.
+    # 6. lm_head post-hook (prepend=False): stash wrapped packed, return 0-element
     #    logits tensor to HF model.forward().
-    # 6. root post-hook (prepend=True): hand stashed packed to root FSDP2 _post_forward.
+    # 7. root post-hook (prepend=True): hand stashed packed to root FSDP2 _post_forward.
     head_pre_hook = lm_head.register_forward_pre_hook(
         _capture_and_slice_lm_head_input, prepend=True
+    )
+    head_pre_cast_hook = lm_head.register_forward_pre_hook(
+        _align_empty_lm_head_input_dtype, prepend=False
     )
     head_hook = lm_head.register_forward_hook(_chunked_head_hook, prepend=True)
     head_post_hook = lm_head.register_forward_hook(
@@ -470,6 +495,7 @@ def forward_chunked_fp32_head(
             raw_out = model(**call_inputs)
     finally:
         head_pre_hook.remove()
+        head_pre_cast_hook.remove()
         head_hook.remove()
         head_post_hook.remove()
         root_post_hook.remove()
@@ -484,6 +510,8 @@ def forward_chunked_fp32_head(
     sel_ent: Optional[torch.Tensor] = None
     if calculate_entropy:
         sel_ent = packed[:, col]
+        if not entropy_requires_grad:
+            sel_ent = sel_ent.detach()
         col += 1
     sel_topk: Optional[torch.Tensor] = None
     if head_ids is not None:

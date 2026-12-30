@@ -849,7 +849,11 @@ def apply_fsdp2_to_model(
                         "actor.use_fp32_head=True for FP32 LM-head computation or "
                         "untie weights."
                     )
-            _wrap_fp32_disable_autocast(submodule)
+            if isinstance(submodule, (torch.nn.ModuleList, torch.nn.ModuleDict)):
+                for child in submodule.children():
+                    _wrap_fp32_disable_autocast(child)
+            else:
+                _wrap_fp32_disable_autocast(submodule)
         elif is_residual_fp32_norm:
             _wrap_fp32_disable_autocast(submodule)
         if (
@@ -865,6 +869,7 @@ def apply_fsdp2_to_model(
         ):
             use_fp32 = fp32_mp_policy is not None and is_in_fp32
             if use_fp32:
+                _wrap_fp32_disable_autocast(submodule)
                 module_tag = "fp32"
             elif is_residual_fp32_norm:
                 module_tag = "fp32_residual_norm"

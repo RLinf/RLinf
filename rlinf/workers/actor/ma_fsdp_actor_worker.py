@@ -512,6 +512,7 @@ class MAFSDPActor(FSDPActor):
         calculate_entropy: bool = False,
         *,
         collect_heads: bool = False,
+        entropy_requires_grad: bool = True,
     ) -> (
         TokenRows
         | tuple[TokenRows, TokenRows]
@@ -590,6 +591,7 @@ class MAFSDPActor(FSDPActor):
                 multi_modal_inputs=multi_modal_inputs,
                 dummy_len=dummy_len,
                 calculate_entropy=calculate_entropy,
+                entropy_requires_grad=entropy_requires_grad,
                 collect_heads=collect_heads,
                 device=device,
             )
@@ -682,6 +684,7 @@ class MAFSDPActor(FSDPActor):
         multi_modal_inputs: dict[str, torch.Tensor],
         dummy_len: int,
         calculate_entropy: bool,
+        entropy_requires_grad: bool = True,
         collect_heads: bool,
         device: torch.device | str,
     ) -> (
@@ -808,6 +811,7 @@ class MAFSDPActor(FSDPActor):
             amp_context=self.amp_context,
             activation_offload_context=self._activation_offload_context(),
             calculate_entropy=calculate_entropy,
+            entropy_requires_grad=entropy_requires_grad,
             head_ids=combined_head_ids,
             dummy_hidden_slice=dummy_hidden_slice,
         )
@@ -942,24 +946,43 @@ class MAFSDPActor(FSDPActor):
         )
         device = self.torch_platform.current_device()
         train_head_rows: Optional[list[torch.Tensor]] = None
+        entropy_rows: Optional[TokenRows] = None
         if self._score_centering:
-            logprobs, entropy, train_head_rows = self.forward_batch(
-                m_batch, True, collect_heads=True
+            if self.calculate_entropy:
+                logprobs, entropy_rows, train_head_rows = self.forward_batch(
+                    m_batch,
+                    True,
+                    collect_heads=True,
+                    entropy_requires_grad=self.calculate_entropy_loss,
+                )
+            else:
+                logprobs, train_head_rows = self.forward_batch(
+                    m_batch, False, collect_heads=True
+                )
+        elif self.calculate_entropy:
+            logprobs, entropy_rows = self.forward_batch(
+                m_batch,
+                True,
+                entropy_requires_grad=self.calculate_entropy_loss,
             )
         else:
-            logprobs, entropy = self.forward_batch(m_batch, True)
+            logprobs = self.forward_batch(m_batch, False)
         width = (
             max((len(row) for row in logprobs), default=0)
             if self._use_fp32_head
             else self.cfg.actor.model.encoder_seq_length
         )
+        batch_to_materialize: dict[str, TokenRows] = {"logprobs": logprobs}
+        if entropy_rows is not None:
+            batch_to_materialize["entropy"] = entropy_rows
         outputs = DynamicRolloutResult.materialize_actor_batch(
-            {"logprobs": logprobs, "entropy": entropy},
+            batch_to_materialize,
             width,
             0,
             device,
         )
-        logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        logprobs = outputs["logprobs"]
+        entropy = outputs.get("entropy")
         raw_topk_logprobs = m_batch.get("rollout_topk_logprobs")
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {

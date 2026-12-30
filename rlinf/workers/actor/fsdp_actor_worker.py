@@ -469,7 +469,11 @@ class FSDPActor(FSDPModelManager, Worker):
         )
 
     def forward_batch(
-        self, m_batch: dict[str, torch.Tensor], calculate_entropy: bool = False
+        self,
+        m_batch: dict[str, torch.Tensor],
+        calculate_entropy: bool = False,
+        *,
+        entropy_requires_grad: bool = True,
     ) -> torch.Tensor:
         input_ids = m_batch["input_ids"]
         attention_mask = m_batch["attention_mask"]
@@ -511,6 +515,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 position_ids=position_ids,
                 multi_modal_inputs=multi_modal_inputs,
                 calculate_entropy=calculate_entropy,
+                entropy_requires_grad=entropy_requires_grad,
                 is_packed=is_packed,
                 orig_batch_size=orig_batch_size,
                 device=device,
@@ -571,6 +576,7 @@ class FSDPActor(FSDPModelManager, Worker):
         position_ids: torch.Tensor,
         multi_modal_inputs: dict[str, torch.Tensor],
         calculate_entropy: bool,
+        entropy_requires_grad: bool = True,
         is_packed: bool,
         orig_batch_size: int,
         device: torch.device,
@@ -670,6 +676,7 @@ class FSDPActor(FSDPModelManager, Worker):
             amp_context=self.amp_context,
             activation_offload_context=self._activation_offload_context(),
             calculate_entropy=calculate_entropy,
+            entropy_requires_grad=entropy_requires_grad,
         )
         logprobs = sel_lp.new_zeros(
             (orig_batch_size, out_resp_len), dtype=torch.float32
@@ -912,7 +919,15 @@ class FSDPActor(FSDPModelManager, Worker):
             )
 
         # batch for forward
-        logprobs, entropy = self.forward_batch(m_batch, True)
+        if self.calculate_entropy:
+            logprobs, entropy = self.forward_batch(
+                m_batch,
+                True,
+                entropy_requires_grad=self.calculate_entropy_loss,
+            )
+        else:
+            logprobs = self.forward_batch(m_batch, False)
+            entropy = None
 
         # batch for backward
         # Prefer recomputed_logprobs (from actor inference), fallback to rollout_logprobs
