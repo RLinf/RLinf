@@ -240,6 +240,27 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     with pytest.raises(json.JSONDecodeError):
         _FaissBackend._load_corpus(bad_corpus)
 
+    # 4. Explicit qdrant_prefer_grpc=False is not overwritten by an injected qdrant sandbox.
+    from rlinf.envs import LocalSandbox
+    from rlinf.envs.agent.retrieval import service as svc_mod
+
+    captured_qdrant: dict[str, object] = {}
+
+    class _CaptureQdrantBackend:
+        def __init__(self, **kwargs):
+            captured_qdrant.update(kwargs)
+
+    monkeypatch.setattr(svc_mod, "_QdrantBackend", _CaptureQdrantBackend)
+    sb = LocalSandbox()
+    sb.endpoints = {"http": "127.0.0.1:16333", "grpc": "127.0.0.1:16334"}
+    RetrievalService.from_cfg(
+        {"retriever_model": "e5", "qdrant_prefer_grpc": False},
+        sandboxes={"qdrant": sb},
+    )
+    assert captured_qdrant["qdrant_url"] == "http://127.0.0.1:16333"
+    assert captured_qdrant["grpc_port"] == 16334
+    assert captured_qdrant["prefer_grpc"] is False
+
 
 def test_index_and_env_server_retrieval(model_path, device, tmp_path):
     """Opt in with QDRANT_TEST_URL; each run owns a separate collection."""

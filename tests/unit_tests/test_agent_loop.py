@@ -1010,6 +1010,7 @@ class TestAgentLoopEnvServerIntegration:
         from rlinf.scheduler.connection.http import RPCError
 
         class _CodeTaskEnv(AgentEnv):
+            max_clients = 1
             required_sandboxes = ("code",)
 
             async def setup(self, sample: dict) -> str:

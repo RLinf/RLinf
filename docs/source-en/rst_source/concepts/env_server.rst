@@ -17,7 +17,7 @@ Once connected, the client caches read-only metadata (parallel count, device, an
 Clients, Hosted Instances, and Parallel Envs
 --------------------------------------------
 
-Every active client handle exclusively occupies one hosted instance on the server. A client can claim any idle instance or bind instance ``i`` directly by index. Inside that hosted instance, the environment runs either a single episode or a batch of parallel scenes, and the server's total parallel environment count is always the sum across its hosted instances.
+Every active client handle occupies one hosted instance on the server (exclusively by default for stateful environments, or concurrently for shared tool services). A client can claim any available instance or bind instance ``i`` directly by index. Inside that hosted instance, the environment runs either a single episode or a batch of parallel scenes, and the server's total parallel environment count is always the sum across its hosted instances.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_client_server.svg
    :align: center
@@ -96,7 +96,7 @@ All workspace and container sandboxes reject file paths outside the session work
 Instance Ownership and Lifecycle
 --------------------------------
 
-Exclusive instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Allocation is explicit and separate from execution: a client reserves an instance before its first reset and keeps ownership across failed or interrupted resets until it releases or closes the client.
+Explicit instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Stateful single-instance and batched environments grant exclusive ownership to one client per hosted instance (``max_clients = 1``), whereas shared agent tool services default to concurrent multi-client sharing (``max_clients = None``) while tracking each client's active calls independently. Allocation is explicit and separate from execution: a client reserves an instance before its first reset and keeps ownership across failed or interrupted resets until it releases or closes the client.
 
 Active clients release their occupied instance immediately on close. By default, no inactivity timeout is enforced so long training updates never lose instances; if a shared or resident server sets an idle timeout, clients automatically send lightweight background heartbeats and crashed clients are reclaimed after the timeout elapses. Before returning an instance to the idle pool, the server cancels async calls, signals cooperative stop when supported (or terminates active sandbox commands), and waits for the in-flight call to exit. Physical robot environments run in-process and close directly on release, idle timeout, group cancellation, or explicit close so hardware always parks between clients.
 

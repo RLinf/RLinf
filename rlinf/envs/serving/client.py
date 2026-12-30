@@ -1277,7 +1277,10 @@ class EnvClient(Generic[EnvT]):
         rotated = urls[start:] + urls[:start]
         free_envs = rr_owner._shard_free_envs
         if free_envs:
-            rotated.sort(key=lambda u: -free_envs.get(u, 1))
+            if self._is_shared:
+                rotated.sort(key=lambda u: free_envs.get(u, 1) <= 0)
+            else:
+                rotated.sort(key=lambda u: -free_envs.get(u, 1))
         return rotated
 
     def _require_target_url(self) -> str:

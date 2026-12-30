@@ -16855,7 +16855,7 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                         for s in multi_sessions:
                             await s.close()
 
-                        # Sequential open/close sessions stay balanced across shards instead of pinning to shard 0.
+                        # Sequential open/close sessions stay balanced across shards (both equal and uneven num_envs).
                         c1_seq = srv1._pool.envs[0].env.calls
                         c2_seq = srv2._pool.envs[0].env.calls
                         for idx in range(6):
@@ -16869,6 +16869,29 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                                 )
                         assert srv1._pool.envs[0].env.calls - c1_seq == 3
                         assert srv2._pool.envs[0].env.calls - c2_seq == 3
+
+                    async with EnvServer(_ConcurrentSharedEnv, num_envs=2) as srv2_wide:
+                        async with EnvServer.from_endpoints(
+                            [srv1.url, srv2_wide.url]
+                        ) as head_uneven:
+                            async with head_uneven.client() as multi_uneven:
+                                c1_u = srv1._pool.envs[0].env.calls
+                                c2_u = sum(e.env.calls for e in srv2_wide._pool.envs)
+                                for idx in range(6):
+                                    async with multi_uneven.new_session() as sess:
+                                        assert (
+                                            await sess.call_tool(
+                                                "slow_echo",
+                                                {"value": f"u{idx}", "delay_s": 0.0},
+                                            )
+                                            == f"echo:u{idx}"
+                                        )
+                                assert srv1._pool.envs[0].env.calls - c1_u == 3
+                                assert (
+                                    sum(e.env.calls for e in srv2_wide._pool.envs)
+                                    - c2_u
+                                    == 3
+                                )
 
         # 6b. Shared _post_op fails over cleanly to a healthy shard when its pinned shard goes down.
         srv_a = EnvServer(_ConcurrentSharedEnv, num_envs=1)

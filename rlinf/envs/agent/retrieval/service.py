@@ -1074,14 +1074,16 @@ class RetrievalService:
         if backend_name == "qdrant":
             qdrant_url: str | None = cfg_get(cfg, "qdrant_url", None)
             grpc_port: int | None = cfg_get(cfg, "qdrant_grpc_port", None)
-            prefer_grpc = bool(cfg_get(cfg, "qdrant_prefer_grpc", True))
+            raw_prefer_grpc = cfg_get(cfg, "qdrant_prefer_grpc", None)
+            prefer_grpc = True if raw_prefer_grpc is None else bool(raw_prefer_grpc)
             if "qdrant" in sbs and qdrant_url is None:
                 qdrant_url, sb_grpc_port, sb_prefer_grpc = cls._parse_qdrant_sandbox(
                     sbs["qdrant"]
                 )
                 if grpc_port is None:
                     grpc_port = sb_grpc_port
-                prefer_grpc = sb_prefer_grpc
+                if raw_prefer_grpc is None:
+                    prefer_grpc = sb_prefer_grpc
             qdrant_bin, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
             raw_search_param = cfg_get(cfg, "qdrant_search_param", None)
             raw_quant_param = cfg_get(cfg, "qdrant_search_quant_param", None)
