@@ -21,10 +21,12 @@ import importlib
 import os
 import re
 import sys
+import threading
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import gymnasium as gym
 import numpy as np
@@ -34,11 +36,6 @@ from omegaconf import DictConfig, OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
-from rlinf.envs.sim.libero.egl_lock import (
-    _egl_lock_device,
-    _guard_egl_contexts,
-    _reset_with_egl_lock,
-)
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -103,11 +100,8 @@ class _LiberoWorkerEnv:
         env_fn: Callable[[], gym.Env],
         *,
         is_libero_mem: bool = False,
-        egl_lock_uuid: str | None = None,
     ) -> None:
-        self._egl_lock_uuid = egl_lock_uuid
-        with _guard_egl_contexts(self._egl_lock_uuid):
-            self.env = env_fn()
+        self.env = env_fn()
         self.is_libero_mem = is_libero_mem
         # Reset settling steps must not advance LIBERO-Mem subgoals.
         self._track_subgoals = False
@@ -162,10 +156,7 @@ class _LiberoWorkerEnv:
                 self._last_seed is None or self._last_seed != self._last_hard_seed
             )
             rob.hard_reset = need_hard_reset
-        if self._egl_lock_uuid is None:
-            res = self.env.reset(**kwargs)
-        else:
-            res = _reset_with_egl_lock(self.env, self._egl_lock_uuid, **kwargs)
+        res = self.env.reset(**kwargs)
         if need_hard_reset:
             self._last_hard_seed = self._last_seed
             self._saved_camera_sensors.clear()
@@ -181,18 +172,27 @@ class _LiberoWorkerEnv:
     def get_sim_state(self) -> Any:
         return self.env.get_sim_state()
 
-    def reconfigure(self, params: dict[str, Any]) -> None:
+    @staticmethod
+    def _create_simulator(params: dict[str, Any]) -> gym.Env:
         OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
-        self.env.close()
         init_params = dict(params)
         seed = init_params.pop("seed")
-        with _guard_egl_contexts(self._egl_lock_uuid):
-            self.env = OffScreenRenderEnv(**init_params)
-        self.env.seed(seed)
+        env = OffScreenRenderEnv(**init_params)
+        env.seed(seed)
+        return env
+
+    def _close_simulator(self) -> None:
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+            self._saved_camera_sensors.clear()
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        self._close_simulator()
+        self.env = self._create_simulator(params)
         self._track_subgoals = False
-        self._last_seed = seed
+        self._last_seed = params["seed"]
         self._last_hard_seed = None
-        self._saved_camera_sensors.clear()
 
     def reset_memory_progress(self) -> None:
         core = self.env.env
@@ -261,7 +261,87 @@ class _LiberoWorkerEnv:
         )
 
     def close(self) -> None:
-        self.env.close()
+        self._close_simulator()
+
+
+class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
+    """Run a LIBERO simulator in the caller process with isolated context and RNG."""
+
+    # Multiple batches (train, eval, pipeline stages) can share one process.
+    _rng_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool = False) -> None:
+        self._rng_state: dict[str, Any] | tuple[Any, ...] | None = None
+        with self._activate(render=False):
+            super().__init__(
+                functools.partial(self._create_simulator, params),
+                is_libero_mem=is_libero_mem,
+            )
+
+    @staticmethod
+    def _release_egl_context() -> None:
+        egl_mod = sys.modules.get("robosuite.renderers.context.egl_context")
+        if egl_mod is not None and egl_mod.EGL_DISPLAY is not None:
+            egl_mod.EGL.eglMakeCurrent(
+                egl_mod.EGL_DISPLAY,
+                egl_mod.EGL.EGL_NO_SURFACE,
+                egl_mod.EGL.EGL_NO_SURFACE,
+                egl_mod.EGL.EGL_NO_CONTEXT,
+            )
+
+    @contextmanager
+    def _activate(self, *, render: bool = True) -> Iterator[None]:
+        # LIBERO/robosuite seeds and draws from NumPy's global generator, and
+        # binds each simulator's offscreen context on creation or hard reset.
+        with self._rng_lock:
+            parent_state = np.random.get_state()
+            if self._rng_state is not None:
+                np.random.set_state(self._rng_state)
+            try:
+                if render and self.env is not None:
+                    sim = self._unwrap_robosuite(self.env).sim
+                    sim._render_context_offscreen.gl_ctx.make_current()
+                yield
+            finally:
+                # Unbind the EGL context before releasing the lock so another
+                # thread (e.g. concurrent stage resets) does not hit EGL_BAD_ACCESS.
+                self._release_egl_context()
+                self._rng_state = np.random.get_state()
+                np.random.set_state(parent_state)
+
+    def seed(self, seed: int) -> Any:
+        with self._activate(render=False):
+            return super().seed(seed)
+
+    def reset(self, **kwargs: Any) -> Any:
+        with self._activate():
+            return super().reset(**kwargs)
+
+    def set_init_state(self, state: Any) -> Any:
+        with self._activate():
+            return super().set_init_state(state)
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
+        with self._activate():
+            return super().step(action)
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        with self._activate():
+            super().reconfigure(params)
+
+    def render_camera(
+        self,
+        camera_name: str = "agentview",
+        height: int = 1024,
+        width: int = 1024,
+        depth: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        with self._activate():
+            return super().render_camera(camera_name, height, width, depth)
+
+    def close(self) -> None:
+        with self._activate():
+            super().close()
 
 
 def _read_bddl_language_and_goal(
@@ -421,34 +501,36 @@ class LiberoEnv(gym.Env):
             logger.info("Evaluation Mode: Standard LIBERO")
 
     def _init_env(self) -> None:
-        env_fns = self.get_env_fns()
-        process = ProcessConfig.from_cfg(self.cfg) or ProcessConfig()
-        lock_device = _egl_lock_device(process.env_vars)
-        uuid = None
-        if lock_device is not None:
-            device, uuid = lock_device
-            # A reused forkserver can still have the previous EGL device.
-            process = ProcessConfig.resolve(
-                process,
-                env_vars={"MUJOCO_EGL_DEVICE_ID": device},
-                rpc_timeout_s=process.rpc_timeout_s or 120,
+        use_subproc = self.cfg.get("use_subproc_vector_env", True)
+        if not isinstance(use_subproc, bool):
+            raise TypeError(
+                f"Expected use_subproc_vector_env to be a bool, got {use_subproc!r}."
             )
+        process = ProcessConfig.from_cfg(self.cfg)
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
-            self.num_envs,
+            self.num_envs if use_subproc else 1,
             seed_offset=self.seed_offset,
             total_num_processes=self.total_num_processes,
             worker_info=self.worker_info,
         )
-        self.env = BatchVectorEnv(
-            [
+        if use_subproc:
+            workers: list[Callable[[], _LiberoWorkerEnv]] = [
                 functools.partial(
-                    _LiberoWorkerEnv,
-                    fn,
-                    is_libero_mem=self.is_libero_mem,
-                    egl_lock_uuid=uuid,
+                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
                 )
-                for fn in env_fns
-            ],
+                for fn in self.get_env_fns()
+            ]
+        else:
+            # _init_libero already selected the package in the current process.
+            workers = [
+                functools.partial(
+                    _InProcessLiberoWorkerEnv, params, is_libero_mem=self.is_libero_mem
+                )
+                for params in self.get_env_fn_params()
+            ]
+        self.env = BatchVectorEnv(
+            workers,
+            in_process=not use_subproc,
             process=process,
             worker_offset=worker_offset,
             total_local_workers=total_local_workers,

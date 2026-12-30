@@ -15,14 +15,14 @@
 """LIBERO observations, episode history, grouped resets, and ART features."""
 
 import importlib
+import multiprocessing
+import os
 import sys
 from collections import deque
-from contextlib import ExitStack, closing
-from functools import partial
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from typing import Any
 from unittest.mock import Mock
-from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -225,310 +225,6 @@ def test_libero_import_limits_fallbacks(monkeypatch, variant, packages):
     assert attempted == [f"{package}.envs" for package in packages]
 
 
-@pytest.mark.parametrize(
-    ("switch", "backend"), [(None, "egl"), ("0", "egl"), ("1", "osmesa"), ("1", "glx")]
-)
-def test_libero_skips_egl_lookup(monkeypatch, switch, backend):
-    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
-
-    monkeypatch.setenv("MUJOCO_GL", backend)
-    monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    if switch is None:
-        monkeypatch.delenv("RLINF_LIBERO_EGL_LOCK", raising=False)
-    else:
-        monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", switch)
-    assert _egl_lock_device({}) is None
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
-def test_libero_skips_egl_when_pool_selects_osmesa(monkeypatch):
-    from dataclasses import replace
-
-    from rlinf.envs import HostCapabilities
-    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
-
-    host = replace(
-        HostCapabilities.probe(), has_hardware_graphics=False, has_osmesa=True
-    )
-    monkeypatch.setattr(HostCapabilities, "probe", lambda: host)
-    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
-    monkeypatch.setenv("MUJOCO_GL", "egl")
-    monkeypatch.setenv("PYOPENGL_PLATFORM", "egl")
-    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "0,1")
-    assert _egl_lock_device({}) is None
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_egl_reservations_are_per_gpu_and_release_on_error():
-    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
-
-    first, second = uuid4().hex, uuid4().hex
-    with pytest.raises(ValueError, match="renderer"), _reserve_gpu(first):
-        with _reserve_gpu(second, timeout=0), pytest.raises(TimeoutError, match=first):
-            with _reserve_gpu(first, timeout=0):
-                pytest.fail("acquired the same GPU twice")
-        raise ValueError("renderer failed")
-    with _reserve_gpu(first, timeout=0):
-        pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-@pytest.mark.parametrize("resume_at", [0.1, 0.2])
-def test_libero_egl_rejects_lock_released_after_deadline(monkeypatch, resume_at):
-    from rlinf.envs.sim.libero import egl_lock
-
-    gpu = uuid4().hex
-    now = 0.0
-    with ExitStack() as owner:
-        owner.enter_context(egl_lock._reserve_gpu(gpu))
-
-        def wake_late(_delay):
-            nonlocal now
-            now = resume_at
-            owner.close()
-
-        clock = SimpleNamespace(monotonic=lambda: now, sleep=wake_late)
-        monkeypatch.setattr(egl_lock, "time", clock)
-        with (
-            pytest.raises(TimeoutError, match=gpu),
-            egl_lock._reserve_gpu(gpu, timeout=0.1),
-        ):
-            pytest.fail("acquired a free socket after the deadline")
-
-
-@pytest.fixture
-def egl_simulator(monkeypatch, tmp_path):
-    """Supply only the two simulator packages and the NVIDIA driver."""
-    pytest.importorskip("gymnasium")
-    from rlinf.envs.sim.libero.libero_env import LiberoEnv
-    from rlinf.scheduler.hardware.accelerators import nvidia_gpu
-
-    gpus = [uuid4(), uuid4()]
-    devices = {str(index): gpu.hex for index, gpu in enumerate(gpus)}
-    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
-    monkeypatch.setenv("MUJOCO_GL", "egl")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,4")
-    monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", "1")
-    monkeypatch.setattr(
-        nvidia_gpu, "_query_egl_index_by_cuda_ordinal", lambda: {0: 0, 1: 1}
-    )
-    monkeypatch.setattr(
-        nvidia_gpu.NvidiaGPUManager.get_torch_platform(),
-        "get_device_properties",
-        lambda ordinal: SimpleNamespace(uuid=gpus[ordinal]),
-    )
-
-    # Workers import both packages from disk, including on reconfiguration.
-    for package in ["robosuite", "robosuite/utils", "libero", "libero/libero"]:
-        (tmp_path / package).mkdir()
-        (tmp_path / package / "__init__.py").touch()
-    (tmp_path / "libero/libero/__init__.py").write_text(
-        "from pathlib import Path\ndef get_libero_path(name):\n    return str(Path(__file__).parent)\n"
-    )
-    (tmp_path / "robosuite/utils/binding_utils.py").write_text(
-        f"""
-import os
-import time
-from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
-
-def GLContext(stall=False, fail=False):
-    if stall:
-        time.sleep(60)
-    if fail:
-        raise ValueError("bad EGL configuration")
-    try:
-        device = os.environ["MUJOCO_EGL_DEVICE_ID"]
-        with _reserve_gpu({devices!r}[device], timeout=0):
-            return False
-    except TimeoutError:
-        return True
-"""
-    )
-    (tmp_path / "libero/libero/envs.py").write_text(
-        """
-import os
-from robosuite.utils import binding_utils
-
-class Simulator:
-    def reset(self, hard, fail, stall):
-        if self.retry:
-            self.retry = False
-            raise ValueError("randomization failed")
-        return binding_utils.GLContext(fail=fail, stall=stall) if hard else False
-
-class OffScreenRenderEnv:
-    def __init__(self, **kwargs):
-        self.env = Simulator()
-        self.initial = binding_utils.GLContext()
-
-    def reset(self, hard=True, fail=False, stall=False, retry=False):
-        self.env.retry = retry
-        while True:
-            try:
-                result = self.env.reset(hard, fail, stall)
-            except Exception:
-                # ControlEnv.reset in LIBERO 0.1.3 retries even renderer errors.
-                fail = False
-                continue
-            return [self.initial, result]
-
-    def step(self, action):
-        assert "reset" not in vars(self.env)
-        return [False], 0, False, {}
-
-    def get_sim_state(self):
-        return os.environ["MUJOCO_EGL_DEVICE_ID"], self.initial
-
-    def seed(self, seed):
-        return [seed]
-
-    def close(self):
-        pass
-"""
-    )
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setenv("LIBERO_TYPE", "standard")
-
-    module_names = ("libero", "libero.libero", "libero.libero.envs")
-    for name in module_names:
-        monkeypatch.delitem(sys.modules, name, raising=False)
-
-    def create(**process):
-        # Exercise EGL even on CI hosts where the pool defaults to OSMesa.
-        process.setdefault("env_vars", {}).setdefault("MUJOCO_GL", "egl")
-        env = LiberoEnv.__new__(LiberoEnv)
-        env.cfg = OmegaConf.create(
-            {"task_suite_name": "libero_goal", "init_params": {}, "process": process}
-        )
-        env.num_envs = 1
-        env.seed_offset = 0
-        env.total_num_processes = 1
-        env.worker_info = None
-        env.seed = 42
-        env.is_libero_mem = False
-        env.task_ids = [0]
-        env.task_suite = Mock()
-        env.task_suite.get_task.return_value = SimpleNamespace(
-            problem_folder="goal", bddl_file="test.bddl", language="open the drawer"
-        )
-        env._init_env()
-        return env.env
-
-    yield create, devices["1"]
-    for name in module_names:
-        sys.modules.pop(name, None)
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_forkserver_renders_on_reserved_gpu(egl_simulator, monkeypatch):
-    create, _ = egl_simulator
-    # The forkserver keeps its original environment across both pools.
-    for device in ("0", "1"):
-        monkeypatch.setenv("MUJOCO_EGL_DEVICE_ID", device)
-        with closing(create(start_method="forkserver")) as vector:
-            assert vector.get_sim_state() == [(device, True)]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_reserves_worker_egl_override(egl_simulator):
-    create, _ = egl_simulator
-    with closing(create(env_vars={"MUJOCO_EGL_DEVICE_ID": "0"})) as vector:
-        assert vector.get_sim_state() == [("0", True)]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_locks_each_context_creation(egl_simulator):
-    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
-
-    create, gpu = egl_simulator
-    with closing(create()) as vector:
-        assert vector.process_config.rpc_timeout_s == 120
-        np.testing.assert_array_equal(vector.on([0]).reset(retry=True), [[True, True]])
-        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
-        vector.reconfigure({"seed": 42})
-        np.testing.assert_array_equal(vector.on([0]).reset(), [[True, True]])
-        with _reserve_gpu(gpu, timeout=0):
-            np.testing.assert_array_equal(
-                vector.on([0]).reset(hard=False), [[True, False]]
-            )
-            vector.on([0]).step(np.zeros(7))
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_reports_egl_failure_even_if_reset_retries(egl_simulator):
-    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
-
-    create, gpu = egl_simulator
-    with closing(create()) as vector:
-        with pytest.raises(RuntimeError, match=f"GPU={gpu}.*bad EGL configuration"):
-            vector.on([0]).reset(fail=True)
-    with _reserve_gpu(gpu, timeout=0):
-        pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_reset_reports_persistent_egl_contention(egl_simulator, monkeypatch):
-    from rlinf.envs.sim.libero import egl_lock
-
-    create, gpu = egl_simulator
-    reserve = egl_lock._reserve_gpu
-    # Fork inherits the short lock deadline. The parent holds the real socket
-    # throughout reset, so a retry loop would hit the pool timeout instead.
-    monkeypatch.setattr(egl_lock, "_reserve_gpu", partial(reserve, timeout=0.05))
-    with closing(create(start_method="fork", rpc_timeout_s=3)) as vector:
-        with (
-            reserve(gpu),
-            pytest.raises(RuntimeError, match=f"Could not reserve GPU {gpu}"),
-        ):
-            vector.on([0]).reset()
-    with reserve(gpu, timeout=0):
-        pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract sockets")
-def test_libero_uses_pool_timeout_for_stalled_egl(egl_simulator):
-    from rlinf.envs.sim.libero.egl_lock import _reserve_gpu
-
-    create, gpu = egl_simulator
-    # Avoid interpreter startup in the short deadline used for this test.
-    with closing(create(start_method="fork", rpc_timeout_s=3)) as vector:
-        assert vector.process_config.rpc_timeout_s == 3
-        with pytest.raises(TimeoutError, match="timed out"):
-            vector.on([0]).reset(stall=True)
-    with _reserve_gpu(gpu, timeout=0):
-        pass
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
-def test_libero_honors_worker_osmesa_override(egl_simulator):
-    create, _ = egl_simulator
-    with closing(
-        create(env_vars={"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"})
-    ) as vector:
-        assert vector.process_config.rpc_timeout_s is None
-        assert vector.on([0]).reset() == [[False, False]]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux rendering")
-def test_libero_rejects_worker_cuda_visibility_override(egl_simulator):
-    create, _ = egl_simulator
-    with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
-        create(env_vars={"CUDA_VISIBLE_DEVICES": "1"})
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux EGL rendering")
-def test_libero_rejects_ambiguous_egl_device_before_spawn(monkeypatch):
-    from rlinf.envs.sim.libero.egl_lock import _egl_lock_device
-
-    monkeypatch.setenv("RLINF_LIBERO_EGL_LOCK", "1")
-    monkeypatch.delenv("MUJOCO_GL", raising=False)
-    monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    with pytest.raises(ValueError, match="MUJOCO_EGL_DEVICE_ID"):
-        _egl_lock_device({"MUJOCO_GL": "egl"})
-
-
 @pytest.fixture(scope="module")
 def libero_reset_env(tmp_path_factory):
     pytest.importorskip("gymnasium")
@@ -549,48 +245,144 @@ def libero_reset_env(tmp_path_factory):
         "class Benchmark:\n"
         "    def get_task(self, task_id):\n"
         "        return SimpleNamespace(problem_folder='spatial',\n"
-        "            bddl_file='task.bddl', language='move the object')\n"
+        "            bddl_file=f'task{task_id}.bddl', language='move the object')\n"
         "    def get_task_init_states(self, task_id):\n"
         "        return np.arange(6).reshape(3, 2)\n"
     )
+    robosuite_ctx = root / "robosuite" / "renderers" / "context"
+    robosuite_ctx.mkdir(parents=True)
+    for pkg_dir in (
+        root / "robosuite",
+        root / "robosuite" / "renderers",
+        robosuite_ctx,
+    ):
+        (pkg_dir / "__init__.py").write_text("")
+    (robosuite_ctx / "egl_context.py").write_text(
+        """
+import threading
+
+EGL_DISPLAY = object()
+_bound_by_thread = {}
+_owner_by_ctx = {}
+
+
+class EGL:
+    EGL_NO_SURFACE = None
+    EGL_NO_CONTEXT = None
+
+    @staticmethod
+    def eglMakeCurrent(display, draw, read, ctx):
+        assert display is EGL_DISPLAY
+        tid = threading.get_ident()
+        prev = _bound_by_thread.pop(tid, None)
+        if prev is not None and _owner_by_ctx.get(prev) == tid:
+            del _owner_by_ctx[prev]
+        if ctx is not None:
+            owner = _owner_by_ctx.get(ctx)
+            if owner is not None and owner != tid:
+                raise RuntimeError("EGL_BAD_ACCESS: context current on another thread")
+            _bound_by_thread[tid] = ctx
+            _owner_by_ctx[ctx] = tid
+        return True
+
+
+def current_context():
+    return _bound_by_thread.get(threading.get_ident())
+"""
+    )
     (package / "envs.py").write_text(
         """
+import os
+from types import SimpleNamespace
+
 import gymnasium as gym
 import numpy as np
+from robosuite.renderers.context import egl_context
+
+class Context:
+    def make_current(self):
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            self,
+        )
+
 
 class OffScreenRenderEnv(gym.Env):
     observation_space = gym.spaces.Box(-np.inf, np.inf, shape=(2,))
     action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
 
-    def __init__(self, **kwargs):
+    def __init__(self, close_log=None, bddl_file_name="", **kwargs):
+        if bddl_file_name.endswith("task1.bddl"):
+            raise ValueError("invalid simulator")
+        self.close_log = close_log
         self.fixture_pos = np.zeros(3)
         self.dynamic_state = np.zeros(2)
+        self.new_context()
+
+    def new_context(self):
+        self.context = Context()
+        self.context.make_current()
+        self.sim = SimpleNamespace(
+            _render_context_offscreen=SimpleNamespace(gl_ctx=self.context),
+            render=self.render,
+        )
 
     def seed(self, seed):
         self.reset_seed = seed
-        self.rng = np.random.default_rng(seed)
+        np.random.seed(seed)
         return [seed]
 
     def reset(self):
-        self.fixture_pos = self.rng.uniform(size=3)
+        assert egl_context.current_context() is self.context
+        self.new_context()
+        self.fixture_pos = np.random.uniform(size=3)
         self.dynamic_state = np.zeros(2)
-        return self.dynamic_state.copy()
+        return self.fixture_pos[0]
 
     def set_init_state(self, state):
+        assert egl_context.current_context() is self.context
         # Like LIBERO, restoring dynamic state leaves fixture poses alone.
         self.dynamic_state = np.array(state, copy=True)
         return self.dynamic_state.copy()
 
     def get_sim_state(self):
         return {
+            "pid": os.getpid(),
             "reset_seed": self.reset_seed,
             "fixture_pos": self.fixture_pos.copy(),
             "dynamic_state": self.dynamic_state.copy(),
         }
+
+    def step(self, action):
+        assert egl_context.current_context() is self.context
+        if action is None:
+            np.random.random()
+            raise ValueError("missing action")
+        return np.random.random(), 0.0, False, {}
+
+    def render(self, **kwargs):
+        assert egl_context.current_context() is self.context
+        return self.dynamic_state.copy()
+
+    def close(self):
+        assert egl_context.current_context() is self.context
+        egl_context.EGL.eglMakeCurrent(
+            egl_context.EGL_DISPLAY,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_SURFACE,
+            egl_context.EGL.EGL_NO_CONTEXT,
+        )
+        del self.sim
+        if self.close_log is not None:
+            with open(self.close_log, "a") as log:
+                print(self.reset_seed, file=log)
 """
     )
     module_names = (
         "libero",
+        "robosuite",
         "rlinf.envs.sim.libero.libero_env",
         "rlinf.envs.sim.libero.utils",
     )
@@ -629,6 +421,136 @@ class OffScreenRenderEnv(gym.Env):
                     for prefix in module_names
                 ):
                     del sys.modules[name]
+
+
+def _in_process_libero_env(template, **params):
+    env = copy(template)
+    env.num_envs = 2
+    env.is_eval = False
+    env.cfg = OmegaConf.create(
+        OmegaConf.to_container(template.cfg), flags={"allow_objects": True}
+    )
+    env.cfg.use_subproc_vector_env = False
+    env.cfg.init_params = params
+    env.task_ids = template.task_ids[:2].copy()
+    env.trial_ids = template.trial_ids[:2].copy()
+    return env
+
+
+def test_libero_in_process_switches_context_and_rng(libero_reset_env, tmp_path):
+    from rlinf.envs.process import per_env
+
+    log = str(tmp_path / "closed")
+    env = _in_process_libero_env(libero_reset_env, close_log=log)
+    parent = np.random.get_state()
+    first, second = np.random.RandomState(11), np.random.RandomState(12)
+    third = np.random.RandomState(13)
+    try:
+        env._init_env()
+        assert env.env.in_process
+        with env.env as batch:
+            assert {s["pid"] for s in batch.get_sim_state()} == {os.getpid()}
+            batch.seed(per_env([11, 12]))
+            assert batch.on([1, 0]).reset() == [
+                second.uniform(size=3)[0],
+                first.uniform(size=3)[0],
+            ]
+            batch.on([1, 0]).set_init_state(per_env([[1], [0]]))
+            assert [x.item() for x in batch.on([1, 0]).render_camera()] == [1, 0]
+            assert batch[1].step(0)[0] == second.random()
+            assert batch[0].step(0)[0] == first.random()
+            batch[1].reconfigure({"seed": 13, "close_log": log})
+            assert batch[1].reset() == third.uniform(size=3)[0]
+            with pytest.raises(ValueError, match="missing action"):
+                batch[1].step(None)
+            third.random()
+            assert batch[0].step(0)[0] == first.random()
+            assert batch[1].step(0)[0] == third.random()
+        assert (tmp_path / "closed").read_text().splitlines() == ["12", "11", "13"]
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        np.random.set_state(parent)
+
+
+def test_libero_in_process_batches_share_current_process(libero_reset_env):
+    pids = {s["pid"] for s in libero_reset_env.env.get_sim_state()}
+    assert len(pids) == libero_reset_env.num_envs
+    assert os.getpid() not in pids
+
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    train, evaluation, stage = [
+        _in_process_libero_env(libero_reset_env) for _ in range(3)
+    ]
+    evaluation.is_eval = True
+    batches = [train, evaluation, stage]
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(lambda env: env._init_env(), batches))
+    try:
+        assert {s["pid"] for env in batches for s in env.env.get_sim_state()} == {
+            os.getpid()
+        }
+        assert {proc.pid for proc in multiprocessing.active_children()} == before
+        # Concurrent resets on different threads mirror EnvWorker.bootstrap_step().
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(lambda env: env.env.reset(), batches))
+        train.close()
+        train.close()
+        stage.close()
+        evaluation.env.on([1, 0]).reset()
+        assert evaluation.env[0].get_sim_state()["pid"] == os.getpid()
+    finally:
+        for env in batches:
+            env.close()
+
+
+def test_libero_in_process_rolls_back_failed_batch(libero_reset_env, tmp_path):
+    log = tmp_path / "closed"
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
+    env.task_ids[1] = 1
+    before = {proc.pid for proc in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="invalid simulator"):
+        env._init_env()
+    assert log.read_text().splitlines() == [str(env.seed)]
+    assert {proc.pid for proc in multiprocessing.active_children()} == before
+
+
+def test_libero_in_process_config_validation(libero_reset_env):
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.use_subproc_vector_env = "false"
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+        env._init_env()
+
+
+def test_libero_in_process_failed_reconfigure(libero_reset_env, tmp_path):
+    log = tmp_path / "closed"
+    env = _in_process_libero_env(libero_reset_env, close_log=str(log))
+    env._init_env()
+    with env.env as batch:
+        batch[0].seed(11)
+        batch[1].seed(12)
+        with pytest.raises(ValueError, match="invalid simulator"):
+            batch[0].reconfigure({"seed": 13, "bddl_file_name": "task1.bddl"})
+        batch[0].close()
+        assert batch[1].get_sim_state()["reset_seed"] == 12
+    assert log.read_text().splitlines() == ["11", "12"]
+
+
+def test_libero_in_process_art_grouped_reset(libero_reset_env):
+    parent = np.random.get_state()
+    env = _in_process_libero_env(libero_reset_env)
+    env.cfg.art_grouped_reset = True
+    env._init_env()
+    try:
+        env._reconfigure([0, 0], [0, 1])
+        left, right = env.env.get_sim_state()
+        np.testing.assert_array_equal(left["fixture_pos"], right["fixture_pos"])
+        np.testing.assert_array_equal(
+            left["fixture_pos"], np.random.RandomState(84).uniform(size=3)
+        )
+        np.testing.assert_equal(np.random.get_state(), parent)
+    finally:
+        env.close()
+        np.random.set_state(parent)
 
 
 def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):

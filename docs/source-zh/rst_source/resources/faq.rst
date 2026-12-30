@@ -266,19 +266,6 @@ RLinf 会为每个 worker 指定渲染设备：向驱动查询该 worker 所分�
 
 仅在需要覆盖该选择时才手动设置 ``MUJOCO_EGL_DEVICE_ID``，显式设置的值始终优先。若将其设为 CUDA 序号，在两套命名空间不一致时会渲染到错误的 GPU 上。
 
-LIBERO 启动或重置时卡住
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-在 Linux 上，如果共用一块 NVIDIA GPU 的多个 LIBERO 进程在创建 EGL 上下文时卡住，可在启动任务前设置 ``RLINF_LIBERO_EGL_LOCK=1``\ 。这个开关默认关闭。启用后，同一网络命名空间内的进程会轮流在同一块 GPU 上创建上下文，硬重置或切换任务时也一样。环境步进仍可并行执行。
-
-如果 RLinf 无法确定 GPU 的 UUID，请检查 ``MUJOCO_EGL_DEVICE_ID`` 是否只指定了一个 CUDA 可见的 EGL 设备。
-
-每次获取锁最多等待 60 秒。重置时，如果等锁超时或创建 EGL 上下文失败，子进程会向父进程报告 GPU 的 UUID 和具体错误。环境随机化失败时，LIBERO 仍会重试。
-
-启用锁后，进程池启动和每次调用的超时时间默认为 120 秒，包含等锁时间。可以在环境配置中通过 ``process.rpc_timeout_s`` 调整进程池的超时时间。如果进程池先超时，重启前请查看子进程的调用栈。子进程退出时，内核会自动释放锁。
-
-OSMesa 和 GLX 不使用这把锁。在昇腾服务器上，同时设置 ``MUJOCO_GL=osmesa`` 和 ``PYOPENGL_PLATFORM=osmesa``\ ，用 CPU 渲染。
-
 MUJOCO_EGL_DEVICE_ID 超出范围
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -314,6 +301,25 @@ MUJOCO_EGL_DEVICE_ID 超出范围
    * 重新安装带图形能力的 NVIDIA 驱动。在 Ubuntu 上运行 ``apt install libnvidia-gl-<driver-version>``，详见 NVIDIA 的 `Ubuntu 驱动安装文档 <https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/ubuntu.html#compute-only-headless-and-desktop-only-no-compute-installation>`__。
 
    * 改用 **osmesa** 渲染：在运行脚本中将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 设为 ``"osmesa"``。使用 CPU 渲染的 osmesa 速度通常比 EGL 慢约 10 倍。
+
+LIBERO 相机画面全黑
+~~~~~~~~~~~~~~~~~~~~
+
+**现象：** LIBERO 使用 EGL 渲染时，相机画面全黑或接近全黑，但仿真状态和奖励正常。
+
+**原因：** LIBERO 默认为每个环境启动一个子进程。在某些 GPU 和驱动组合下，多个进程同时在同一张 GPU 上用 EGL 渲染时，可能会出现黑帧。
+
+**修复：** 每张 GPU 只分配一个环境 worker，并在 YAML 配置中设置 ``use_subproc_vector_env: false``，让环境在 worker 进程内运行。训练期间还要评估时，两处都要设置。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+该模式在单个 worker 进程内依次推进各个环境，吞吐量可能下降。如果同一进程里的其他代码需要并发生成随机数，请使用 ``np.random.default_rng()`` 或将环境放到独立进程沙箱中运行。如需保留独立仿真子进程，可更换 GPU 驱动版本，或按上文说明改用 OSMesa 在 CPU 上渲染。
 
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~

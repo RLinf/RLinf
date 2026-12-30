@@ -266,19 +266,6 @@ RLinf assigns each worker its own rendering device: it asks the driver for the E
 
 Set ``MUJOCO_EGL_DEVICE_ID`` yourself only to override that choice; an explicit value is always respected. Setting it to a CUDA ordinal renders on the wrong GPU whenever the two namespaces disagree.
 
-LIBERO Hangs During Startup or Reset
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-On Linux, if LIBERO workers sharing an NVIDIA GPU hang during EGL setup, set ``RLINF_LIBERO_EGL_LOCK=1`` before launching the job. The lock is off by default. Workers in the same network namespace then take turns creating contexts on each GPU, including during hard resets and task changes. Environment steps still run in parallel.
-
-If RLinf cannot identify the GPU by UUID, check that ``MUJOCO_EGL_DEVICE_ID`` selects a single EGL device visible to CUDA.
-
-Each attempt to acquire the lock can take up to 60 seconds. During a reset, if the lock wait times out or EGL context creation fails, the worker reports the GPU UUID and the error to the parent process. LIBERO still retries randomization failures.
-
-With locking enabled, the process pool allows 120 seconds for startup and each call by default, including time spent waiting for the lock. Set ``process.rpc_timeout_s`` in the environment config to change the pool timeout. If this deadline expires first, check the worker tracebacks before restarting. The kernel releases the lock when the worker exits.
-
-OSMesa and GLX skip the lock. On Huawei Ascend, set both ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` to render on the CPU.
-
 EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -314,6 +301,25 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
    * Reinstall the NVIDIA driver with graphics capabilities enabled. On Ubuntu, run ``apt install libnvidia-gl-<driver-version>``; see NVIDIA's `Ubuntu driver installation guide <https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/ubuntu.html#compute-only-headless-and-desktop-only-no-compute-installation>`__ for details.
 
    * Use **osmesa** for rendering by setting ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` in your running script. CPU rendering with osmesa is roughly 10× slower than EGL.
+
+Black Frames in LIBERO
+~~~~~~~~~~~~~~~~~~~~~~
+
+**Symptom:** LIBERO camera images are black or nearly black under EGL, but simulation states and rewards look normal.
+
+**Cause:** LIBERO starts one subprocess per environment by default. On some GPU and driver combinations, EGL can return black frames when multiple processes render on the same GPU.
+
+**Fix:** Assign one environment worker per GPU and run LIBERO environments inside the worker process by setting ``use_subproc_vector_env: false`` for training or evaluation as needed. If you evaluate during training, set both.
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+Each worker steps its environments in sequence inside one process, which can reduce throughput. If your own code shares that process and draws random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox. To keep separate simulator subprocesses, switch the GPU driver version or follow the OSMesa instructions above to render on the CPU.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
