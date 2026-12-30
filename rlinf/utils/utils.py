@@ -846,11 +846,15 @@ def _reduce_sum(values: torch.Tensor, axis=None):
 
 
 def masked_mean(values: torch.Tensor, mask: torch.Tensor, axis=None):
-    """Average valid entries and return differentiable zero for each empty slice."""
+    """Average selected values and return differentiable zero for empty slices.
+
+    Each nonzero entry in the supplied mask counts once, even when it broadcasts.
+    """
     if mask is None:
         return _reduce_mean(values, axis)
-    masked = torch.where(mask.bool(), values, 0)
-    count = _reduce_sum(mask, axis).clamp_min(1)
+    mask_bool = mask.bool()
+    masked = torch.where(mask_bool, values, 0)
+    count = _reduce_sum(mask_bool, axis).clamp_min(1)
     return _reduce_sum(masked, axis) / count
 
 

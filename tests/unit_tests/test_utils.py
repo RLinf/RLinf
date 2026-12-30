@@ -5612,6 +5612,20 @@ def test_masked_mean_keeps_valid_nonfinite_values_and_mask_counts():
     assert masked_mean(invalid, torch.tensor([True, False])).isnan()
 
 
+@pytest.mark.parametrize("mask_dtype", [torch.float16, torch.bfloat16])
+def test_masked_mean_counts_large_masks_exactly(mask_dtype):
+    values = torch.ones(100_000, dtype=torch.float32)
+    mask = torch.ones_like(values, dtype=mask_dtype)
+    torch.testing.assert_close(masked_mean(values, mask), torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("mask, expected", [([2, 0], 10.0), ([0.5, 0.5], 15.0)])
+def test_masked_mean_counts_each_nonzero_entry_once(mask, expected):
+    values = torch.tensor([[10.0, 20.0]], dtype=torch.float16)
+    result = masked_mean(values, torch.tensor([mask]), axis=-1)
+    torch.testing.assert_close(result, values.new_tensor([expected]))
+
+
 def test_sequence_masked_primitives_and_hub_parity():
     from rlinf.utils.utils import (
         seq_mean_token_mean,
