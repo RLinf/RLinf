@@ -129,6 +129,8 @@ Simulators, robot SDKs, and model-specific packages are imported inside the func
 ## Tests
 
 - `tests/unit_tests/` holds one file per component. New cases go into the component's existing file. Only a new component justifies a new file, never a model, env, fix, symptom, or single function.
-- Prefer a few tests that exercise real objects through the public contract. Mock only what lies outside RLinf: vendor SDKs, hardware, and remote services. Robots are the usual case, through the fakes in `tests/robot_mocks/`.
-- Flag tests that are mostly mock setup, tests that only prove a mock was called, and tests that no named change would make fail.
+- Prefer tests that exercise real objects, real process groups, and real Ray workers through the public contract (`testing_workers.py` provides `local_worker_env` and `build_local_*` for local `Worker`/`Runner` construction). Mock only what lies outside RLinf: vendor SDKs, hardware, remote services, or faults real objects cannot trigger reliably. Robots use the fakes in `tests/robot_mocks/`.
+- Never bypass `__init__` or decorators (`object.__new__`, `Cls.__new__`, `inspect.unwrap`), patch RLinf private `_` attributes/methods, or inject fake modules into `sys.modules`. When a unit test needs a real third-party package, install lightweight deps in `.github/workflows/unit-tests.yml` or run heavy-stack tests (Megatron, SGLang, VLAs) inside the matching e2e workflow job instead of faking the dependency.
+- Do not duplicate E2E-covered integration flows with mocked unit tests. For stateful, concurrent, or protocol/lifecycle components, extend the component's Hypothesis `RuleBasedStateMachine`/property model or table-driven contract tests instead of stacking ad-hoc point-fix tests, >120-line mega-tests, or `time.sleep` sync.
+- Flag tests that are mostly mock setup, tests whose assertions only verify mock calls (`assert_called*`), and tests that no named change would make fail.
 - A new model or env comes with an e2e config, an install path, and a CI path filter entry ([install](../install/SKILL.md)), and docs ([docs](../docs/SKILL.md)).

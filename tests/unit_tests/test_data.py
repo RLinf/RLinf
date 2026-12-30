@@ -5485,23 +5485,33 @@ def test_decoupled_gather_returns_a_partial_batch_at_the_deadline(probe_pool):
 def test_env_uses_mode_qualified_decoupled_response_tag(probe_pool):
     async def _scenario(env):
         env.train_batch_size = 32
-        env.recv_from = Mock(
-            return_value=SimpleNamespace(
-                async_wait=AsyncMock(return_value=torch.zeros(8, 4))
-            )
-        )
-        await env._recv_actions(None, stage_id=0)
-        env.recv_from.assert_called_once_with(
-            group_name="RolloutGroup",
-            channel=None,
-            tag="train_policy",
-            route_key=None,
-            batch_size=32,
-            merge_fn=env._merge_action_batches,
-            infer_batch_size_fn=env._infer_action_batch_size,
-            async_op=True,
-            decoupled_mode=True,
-        )
+        expected_actions = torch.zeros(8, 4)
+        received_calls: list[dict] = []
+
+        class _PendingRecv:
+            async def async_wait(self):
+                return expected_actions
+
+        def _record_recv_from(**kwargs):
+            received_calls.append(kwargs)
+            return _PendingRecv()
+
+        env.recv_from = _record_recv_from
+        actions = await env._recv_actions(None, stage_id=0)
+        assert torch.equal(actions, expected_actions)
+        assert received_calls == [
+            {
+                "group_name": "RolloutGroup",
+                "channel": None,
+                "tag": "train_policy",
+                "route_key": None,
+                "batch_size": 32,
+                "merge_fn": env._merge_action_batches,
+                "infer_batch_size_fn": env._infer_action_batch_size,
+                "async_op": True,
+                "decoupled_mode": True,
+            }
+        ]
 
     _run_env_scenario(
         probe_pool,

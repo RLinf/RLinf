@@ -515,6 +515,109 @@ def _scan_brittle_hacks(
     return findings
 
 
+def _scan_test_signals(
+    repo_root: Path,
+    diff_start: str,
+    head: str,
+    py_files: list[str],
+    added_files: set[str],
+) -> dict[str, object]:
+    """Audit changed test files for mock density, fake modules, and hygiene hits."""
+    skills_code_dir = str(Path(__file__).resolve().parents[1] / "code")
+    if skills_code_dir not in sys.path:
+        sys.path.insert(0, skills_code_dir)
+    import check as code_check  # type: ignore[import-not-found]
+
+    new_unit_test_files: list[str] = []
+    per_file: list[dict[str, object]] = []
+    hygiene_hits: list[dict[str, object]] = []
+
+    for path in sorted(py_files):
+        if (
+            not path.startswith("tests/")
+            or path.startswith("tests/robot_mocks/")
+            or not path.endswith(".py")
+        ):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        diff = _git(
+            repo_root, "diff", "-U0", f"{diff_start}..{head}", "--", path, check=False
+        )
+        added_lines: set[int] = set()
+        for hunk in HUNK_HEADER_RE.finditer(diff):
+            start, count = int(hunk[1]), int(hunk[2] or 1)
+            added_lines.update(range(start, start + count))
+        if not added_lines:
+            continue
+
+        is_new = path in added_files
+        is_unit_test = path.startswith("tests/unit_tests/")
+        is_helper_module = is_unit_test and not Path(path).name.startswith("test_")
+        if is_new and is_unit_test and Path(path).name.startswith("test_"):
+            new_unit_test_files.append(path)
+
+        base_new_counts = base_sys_fakes = base_rlinf_patches = None
+        if not is_new:
+            base_src = _git(repo_root, "show", f"{diff_start}:{path}", check=False)
+            if base_src.strip():
+                try:
+                    base_tree = ast.parse(base_src)
+                    base_new_counts = code_check._count_dunder_new_targets(base_tree)
+                    base_sys_fakes = code_check._count_sys_modules_fakes(base_tree)
+                    base_rlinf_patches = code_check._count_rlinf_public_patches(
+                        base_tree
+                    )
+                except SyntaxError:
+                    pass
+
+        for sev, rule, lineno, msg in code_check.scan_test_hygiene(
+            source,
+            tree,
+            added_lines,
+            is_unit_test=is_unit_test,
+            is_helper_module=is_helper_module,
+            base_new_counts=base_new_counts,
+            base_sys_modules_fakes=base_sys_fakes,
+            base_rlinf_public_patches=base_rlinf_patches,
+        ):
+            hygiene_hits.append(
+                {
+                    "path": path,
+                    "line": lineno,
+                    "severity": sev,
+                    "rule": rule,
+                    "message": msg,
+                }
+            )
+
+        summary = code_check.summarize_test_mock_signals(tree, added_lines)
+        has_signal = (
+            is_new
+            or int(summary["mock_objects"]) > 0  # type: ignore[arg-type]
+            or int(summary["patches"]) > 0  # type: ignore[arg-type]
+            or int(summary["sys_modules_fakes"]) > 0  # type: ignore[arg-type]
+            or int(summary["dunder_new"]) > 0  # type: ignore[arg-type]
+            or int(summary["mock_asserts"]) > 0  # type: ignore[arg-type]
+            or bool(summary["importorskip"])
+        )
+        if has_signal:
+            per_file.append({"path": path, "is_new": is_new, **summary})
+
+    if not new_unit_test_files and not per_file and not hygiene_hits:
+        return {}
+    return {
+        "new_unit_test_files": new_unit_test_files,
+        "per_file": per_file,
+        "hygiene_hits": hygiene_hits,
+    }
+
+
 def _scan_tooling_signals(
     repo_root: Path, merge_base: str, head: str, changed_files: set[str]
 ) -> dict[str, object]:
@@ -900,10 +1003,25 @@ def build_brief(
     )
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
+    added_files = {
+        line.strip()
+        for line in _git(
+            repo_root,
+            "diff",
+            "--diff-filter=A",
+            "--name-only",
+            f"{diff_start}..{head}",
+            check=False,
+        ).splitlines()
+        if line.strip()
+    }
     design_signals = _scan_design_structure(repo_root, head, changed_py)
     churn_hotspots = _scan_churn_hotspots(repo_root, merge_base, head, pr_files)
     added_attr_probes = _scan_added_attr_probes(repo_root, diff_start, head, changed_py)
     brittle_hacks = _scan_brittle_hacks(repo_root, diff_start, head, changed_py)
+    test_signals = _scan_test_signals(
+        repo_root, diff_start, head, changed_py, added_files
+    )
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
     cli_bypass_signals = _scan_cli_bypass_signals(
@@ -931,6 +1049,7 @@ def build_brief(
         "churn_hotspots": churn_hotspots,
         "added_attr_probes": added_attr_probes,
         "brittle_hacks": brittle_hacks,
+        "test_signals": test_signals,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
         "cli_bypass_signals": cli_bypass_signals,
@@ -1012,6 +1131,38 @@ def _render_text(brief: dict[str, object]) -> str:
             )
         if len(brittle_hacks) > 25:
             lines.append(f"  - ... (+{len(brittle_hacks) - 25} more)")
+
+    test_signals: dict[str, object] = brief.get("test_signals", {})  # type: ignore[assignment]
+    if test_signals:
+        lines.append("")
+        hits: list[dict[str, object]] = test_signals.get("hygiene_hits", [])  # type: ignore[assignment]
+        per_file: list[dict[str, object]] = test_signals.get("per_file", [])  # type: ignore[assignment]
+        new_files: list[str] = test_signals.get("new_unit_test_files", [])  # type: ignore[assignment]
+        lines.append(
+            f"Test hygiene & mock signals ({len(per_file)} file(s), {len(hits)} hygiene hit(s) — prefer real objects and CI deps over mocks):"
+        )
+        if new_files:
+            lines.append(
+                f"  - new unit-test files (verify each is a new component): {', '.join(new_files)}"
+            )
+        for item in per_file:
+            skips = item.get("importorskip", [])
+            skip_note = f", importorskip={skips}" if skips else ""
+            new_tag = " [NEW]" if item.get("is_new") else ""
+            lines.append(
+                f"  - {item['path']}{new_tag}: mocks={item['mock_objects']}, "
+                f"patches={item['patches']} (rlinf={item['rlinf_patches']}), "
+                f"sys_modules_fakes={item['sys_modules_fakes']}, "
+                f"__new__/unwrap={item['dunder_new']}, "
+                f"mock_asserts={item['mock_asserts']}/real_asserts={item['real_asserts']}"
+                f"{skip_note}"
+            )
+        for item in hits[:25]:
+            lines.append(
+                f"  - {item['path']}:{item['line']} [{item['severity']} {item['rule']}] {item['message']}"
+            )
+        if len(hits) > 25:
+            lines.append(f"  - ... (+{len(hits) - 25} more)")
 
     tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
     if tooling_signals:

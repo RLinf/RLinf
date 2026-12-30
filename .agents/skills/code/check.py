@@ -498,6 +498,232 @@ ADHOC_DUMP_TEST_RE = re.compile(
     r"^test_(?:(?:clean_)?review|round\d+|pr\d+|phase\d+.*regress(?:ion)?s?|.*_audit_regress(?:ion)?s?)(?:_|$)"
 )
 MAX_TEST_FUNCTION_LINES = 120
+MAX_MOCK_OBJECTS_PER_TEST = 5
+BAD_TEST_FILE_RE = re.compile(
+    r"tests/unit_tests/test_(?:fix|bug|regression|issue|pr|patch|review|round)\w*\.py\Z"
+)
+MOCK_CTOR_NAMES = frozenset({"MagicMock", "Mock", "AsyncMock", "create_autospec"})
+MOCK_ASSERT_METHODS = frozenset(
+    {
+        "assert_called",
+        "assert_called_once",
+        "assert_called_with",
+        "assert_called_once_with",
+        "assert_any_call",
+        "assert_has_calls",
+        "assert_not_called",
+    }
+)
+
+
+def _is_sys_modules_expr(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "sys"
+        and node.attr == "modules"
+    )
+
+
+def _is_none_constant(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
+def _is_sys_modules_fake_call(node: ast.AST) -> bool:
+    """Return whether ``node`` injects a non-None fake module via ``setitem(sys.modules, k, v)``."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "setitem"
+        and len(node.args) >= 3
+        and _is_sys_modules_expr(node.args[0])
+        and not _is_none_constant(node.args[2])
+    )
+
+
+def _is_sys_modules_fake_assign(node: ast.AST) -> bool:
+    """Return whether ``node`` assigns ``sys.modules[...] = <non-None>``."""
+    if not isinstance(node, ast.Assign) or _is_none_constant(node.value):
+        return False
+    return any(
+        isinstance(target, ast.Subscript) and _is_sys_modules_expr(target.value)
+        for target in node.targets
+    )
+
+
+def _is_rlinf_public_patch_call(node: ast.AST) -> bool:
+    """Return whether ``node`` is ``patch("rlinf.<public>", ...)``."""
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    is_patch = (isinstance(fn, ast.Name) and fn.id == "patch") or (
+        isinstance(fn, ast.Attribute) and fn.attr == "patch"
+    )
+    if not (
+        is_patch
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and isinstance(node.args[0].value, str)
+        and node.args[0].value.startswith("rlinf.")
+    ):
+        return False
+    leaf = node.args[0].value.rsplit(".", 1)[-1]
+    return not (leaf.startswith("_") and not leaf.startswith("__"))
+
+
+def _count_sys_modules_fakes(tree: ast.AST) -> int:
+    return sum(
+        1
+        for node in ast.walk(tree)
+        if _is_sys_modules_fake_call(node) or _is_sys_modules_fake_assign(node)
+    )
+
+
+def _count_rlinf_public_patches(tree: ast.AST) -> int:
+    return sum(1 for node in ast.walk(tree) if _is_rlinf_public_patch_call(node))
+
+
+def _is_mock_ctor_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    return (isinstance(fn, ast.Name) and fn.id in MOCK_CTOR_NAMES) or (
+        isinstance(fn, ast.Attribute) and fn.attr in MOCK_CTOR_NAMES
+    )
+
+
+def _count_test_fn_mock_and_asserts(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[int, int, int]:
+    """Return ``(mock_ctors, mock_asserts, real_asserts)`` inside one test function."""
+    mock_ctors = 0
+    mock_asserts = 0
+    real_asserts = 0
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assert):
+            real_asserts += 1
+        elif isinstance(sub, ast.Call):
+            if _is_mock_ctor_call(sub):
+                mock_ctors += 1
+            fn = sub.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr in MOCK_ASSERT_METHODS:
+                    mock_asserts += 1
+                elif (
+                    fn.attr in ("raises", "warns", "fail")
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "pytest"
+                ) or (
+                    fn.attr.startswith(("assert", "_assert"))
+                    and fn.attr not in MOCK_ASSERT_METHODS
+                ):
+                    real_asserts += 1
+            elif isinstance(fn, ast.Name) and fn.id.startswith(("assert", "_assert")):
+                real_asserts += 1
+    return mock_ctors, mock_asserts, real_asserts
+
+
+def summarize_test_mock_signals(
+    tree: ast.AST,
+    lines: set[int] | None,
+) -> dict[str, object]:
+    """Compute objective mock/patch/importorskip counts on changed lines of a test file."""
+    mock_objects = 0
+    patches = 0
+    rlinf_patches = 0
+    sys_modules_fakes = 0
+    dunder_new = 0
+    mock_asserts = 0
+    real_asserts = 0
+    importorskip_mods: list[str] = []
+
+    def _in_scope(node: ast.AST) -> bool:
+        lineno = getattr(node, "lineno", 0)
+        return bool(lineno) and (lines is None or lineno in lines)
+
+    for node in ast.walk(tree):
+        if not _in_scope(node):
+            continue
+        if isinstance(node, ast.Assert):
+            real_asserts += 1
+        elif _is_sys_modules_fake_assign(node):
+            sys_modules_fakes += 1
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if _is_mock_ctor_call(node):
+                mock_objects += 1
+            if _is_sys_modules_fake_call(node):
+                sys_modules_fakes += 1
+            if (isinstance(fn, ast.Attribute) and fn.attr == "__new__") or (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "inspect"
+                and fn.attr == "unwrap"
+            ):
+                dunder_new += 1
+            if isinstance(fn, ast.Attribute) and fn.attr in MOCK_ASSERT_METHODS:
+                mock_asserts += 1
+            elif (
+                isinstance(fn, ast.Attribute)
+                and (
+                    (
+                        fn.attr in ("raises", "warns", "fail")
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id == "pytest"
+                    )
+                    or fn.attr.startswith(("assert", "_assert"))
+                )
+            ) or (isinstance(fn, ast.Name) and fn.id.startswith(("assert", "_assert"))):
+                real_asserts += 1
+            is_monkeypatch_setattr = (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "monkeypatch"
+                and fn.attr == "setattr"
+            )
+            is_patch_object = (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "object"
+                and (
+                    (isinstance(fn.value, ast.Name) and fn.value.id == "patch")
+                    or (
+                        isinstance(fn.value, ast.Attribute) and fn.value.attr == "patch"
+                    )
+                )
+            )
+            is_patch_call = (isinstance(fn, ast.Name) and fn.id == "patch") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "patch"
+            )
+            if is_monkeypatch_setattr or is_patch_object or is_patch_call:
+                patches += 1
+                if (
+                    node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value.startswith("rlinf.")
+                ):
+                    rlinf_patches += 1
+            if (
+                isinstance(fn, ast.Attribute)
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id == "pytest"
+                and fn.attr == "importorskip"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                importorskip_mods.append(node.args[0].value)
+
+    return {
+        "mock_objects": mock_objects,
+        "patches": patches,
+        "rlinf_patches": rlinf_patches,
+        "sys_modules_fakes": sys_modules_fakes,
+        "dunder_new": dunder_new,
+        "mock_asserts": mock_asserts,
+        "real_asserts": real_asserts,
+        "importorskip": sorted(set(importorskip_mods)),
+    }
 
 
 def _is_stateful_model_test(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -560,13 +786,24 @@ def scan_test_hygiene(
     lines: set[int] | None,
     *,
     is_unit_test: bool,
+    is_helper_module: bool = False,
     base_new_counts: dict[str, int] | None = None,
+    base_sys_modules_fakes: int | None = None,
+    base_rlinf_public_patches: int | None = None,
 ) -> list[tuple[str, str, int, str]]:
     """Return ``(severity, rule, lineno, message)`` hits for brittle test patterns."""
     hits: list[tuple[str, str, int, str]] = []
     seen: set[tuple[str, int]] = set()
     head_new_counts = (
         _count_dunder_new_targets(tree) if base_new_counts is not None else None
+    )
+    allow_sys_modules_fakes = (
+        base_sys_modules_fakes is not None
+        and _count_sys_modules_fakes(tree) <= base_sys_modules_fakes
+    )
+    allow_rlinf_public_patches = (
+        base_rlinf_public_patches is not None
+        and _count_rlinf_public_patches(tree) <= base_rlinf_public_patches
     )
 
     def _add(sev: str, rule: str, node: ast.AST, msg: str) -> None:
@@ -593,7 +830,7 @@ def scan_test_hygiene(
         ):
             in_dunder_new = True
 
-        # 1. Review-round / PR grab-bag test names and mega-test functions.
+        # 1. Review-round / PR grab-bag test names, mega-tests, and mock-dominated tests.
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
             node.name.startswith("test_")
         ):
@@ -614,11 +851,64 @@ def scan_test_hygiene(
                     f"test `{node.name}` is {span} lines (>{MAX_TEST_FUNCTION_LINES}); "
                     "split into focused contract tests or replace with a Hypothesis model",
                 )
+            if is_unit_test and not is_helper_module:
+                mock_ctors, mock_asserts, real_asserts = (
+                    _count_test_fn_mock_and_asserts(node)
+                )
+                if mock_asserts >= 1 and real_asserts == 0:
+                    _add(
+                        "major",
+                        "code/test-mock-only-assertions",
+                        node,
+                        f"test `{node.name}` only asserts mock calls ({mock_asserts} "
+                        "`assert_called*` and 0 real assertions); verify observable state "
+                        "or behavior on real objects instead",
+                    )
+                elif mock_ctors >= MAX_MOCK_OBJECTS_PER_TEST:
+                    _add(
+                        "minor",
+                        "code/test-mock-heavy",
+                        node,
+                        f"test `{node.name}` constructs {mock_ctors} Mock/MagicMock "
+                        f"objects (>={MAX_MOCK_OBJECTS_PER_TEST}); construct real objects "
+                        "or use `testing_workers.py` builders instead",
+                    )
+
+        # 2. Injecting fake modules into sys.modules (setting None to test missing deps is allowed).
+        if (
+            is_unit_test
+            and not is_helper_module
+            and not allow_sys_modules_fakes
+            and _is_sys_modules_fake_assign(node)
+        ):
+            _add(
+                "major",
+                "code/test-sys-modules-fake",
+                node,
+                f"fake module injected via `{_snippet(node)}`; install the real "
+                "dependency in CI (`unit-tests.yml` or the matching e2e job) instead of "
+                "faking modules in `sys.modules`",
+            )
 
         if isinstance(node, ast.Call):
             fn = node.func
 
-            # 2. object.__new__(...) / Cls.__new__(...) and inspect.unwrap(...) bypassing real initialization.
+            if (
+                is_unit_test
+                and not is_helper_module
+                and not allow_sys_modules_fakes
+                and _is_sys_modules_fake_call(node)
+            ):
+                _add(
+                    "major",
+                    "code/test-sys-modules-fake",
+                    node,
+                    f"fake module injected via `{_snippet(node)}`; install the real "
+                    "dependency in CI (`unit-tests.yml` or the matching e2e job) instead "
+                    "of faking modules in `sys.modules`",
+                )
+
+            # 3. object.__new__(...) / Cls.__new__(...) and inspect.unwrap(...) bypassing real initialization.
             if (
                 not in_dunder_new
                 and isinstance(fn, ast.Attribute)
@@ -653,13 +943,42 @@ def scan_test_hygiene(
                     "pure core class instead of unwrapping worker decorators",
                 )
 
-            # 3. Patching RLinf private methods/attributes via monkeypatch or mock.patch.
+            # 4. Patching private methods/attributes via monkeypatch, mock.patch, or setattr.
             if (
                 isinstance(fn, ast.Attribute)
                 and isinstance(fn.value, ast.Name)
                 and fn.value.id == "monkeypatch"
                 and fn.attr == "setattr"
-                and len(node.args) >= 2
+                and (
+                    (
+                        len(node.args) >= 2
+                        and isinstance(node.args[1], ast.Constant)
+                        and isinstance(node.args[1].value, str)
+                        and _is_private_name(node.args[1].value)
+                    )
+                    or (
+                        len(node.args) >= 2
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
+                        and "." in node.args[0].value
+                        and _is_private_name(node.args[0].value.rsplit(".", 1)[-1])
+                    )
+                )
+            ):
+                _add(
+                    "major",
+                    "code/test-private-patch",
+                    node,
+                    f"patching private member `{_snippet(node)}`; test through the public "
+                    "contract and fake only external boundaries",
+                )
+            if (
+                isinstance(fn, ast.Name)
+                and fn.id == "setattr"
+                and len(node.args) >= 3
+                and not (
+                    isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+                )
                 and isinstance(node.args[1], ast.Constant)
                 and isinstance(node.args[1].value, str)
                 and _is_private_name(node.args[1].value)
@@ -710,8 +1029,21 @@ def scan_test_hygiene(
                     f"patching private RLinf symbol `{_snippet(node)}`; test through the "
                     "public contract and fake only external boundaries",
                 )
+            if (
+                is_unit_test
+                and not is_helper_module
+                and not allow_rlinf_public_patches
+                and _is_rlinf_public_patch_call(node)
+            ):
+                _add(
+                    "minor",
+                    "code/test-internal-patch",
+                    node,
+                    f"patching internal RLinf symbol `{_snippet(node)}`; prefer real "
+                    "objects and fake only external boundaries",
+                )
 
-            # 4. time.sleep(...) in unit tests (prefer Events, Barriers, or virtual time).
+            # 5. time.sleep(...) in unit tests (prefer Events, Barriers, or virtual time).
             if (
                 is_unit_test
                 and isinstance(fn, ast.Attribute)
@@ -734,14 +1066,20 @@ def scan_test_hygiene(
     return hits
 
 
-def _base_dunder_new_counts(base: str, path: str) -> dict[str, int] | None:
-    """Count ``.__new__`` calls in ``path`` at the merge base of ``base``."""
+def _base_test_ratchet_counts(
+    base: str, path: str
+) -> tuple[dict[str, int] | None, int | None, int | None]:
+    """Return merge-base counts of ``.__new__``, fake ``sys.modules``, and ``patch('rlinf...')``."""
     try:
         base_src = route.git("show", f"{route.merge_base(base)}:{path}")
         base_tree = ast.parse(base_src, filename=path)
     except (subprocess.CalledProcessError, SyntaxError):
-        return None
-    return _count_dunder_new_targets(base_tree)
+        return None, None, None
+    return (
+        _count_dunder_new_targets(base_tree),
+        _count_sys_modules_fakes(base_tree),
+        _count_rlinf_public_patches(base_tree),
+    )
 
 
 def check_test_hygiene(selection: route.Selection) -> list[route.Finding]:
@@ -762,28 +1100,45 @@ def check_test_hygiene(selection: route.Selection) -> list[route.Finding]:
             continue
         lines = selection.lines(change)
         is_unit_test = change.path.startswith("tests/unit_tests/")
-        base_new_counts = (
-            None
-            if (selection.all_lines or change.status == "A")
-            else _base_dunder_new_counts(selection.base, change.path)
+        is_helper_module = is_unit_test and not Path(change.path).name.startswith(
+            "test_"
         )
+        if selection.all_lines or change.status == "A":
+            base_new_counts = base_sys_fakes = base_rlinf_patches = None
+        else:
+            base_new_counts, base_sys_fakes, base_rlinf_patches = (
+                _base_test_ratchet_counts(selection.base, change.path)
+            )
         for sev, rule, lineno, msg in scan_test_hygiene(
             source,
             tree,
             lines,
             is_unit_test=is_unit_test,
+            is_helper_module=is_helper_module,
             base_new_counts=base_new_counts,
+            base_sys_modules_fakes=base_sys_fakes,
+            base_rlinf_public_patches=base_rlinf_patches,
         ):
             findings.append(route.Finding(sev, change.path, lineno, rule, msg))
     return findings
 
 
 def main() -> int:
-    args = route.check_parser(__doc__.splitlines()[0]).parse_args()
+    parser = route.check_parser(__doc__.splitlines()[0])
+    parser.add_argument(
+        "--no-pre-commit",
+        action="store_true",
+        help="skip pre-commit (used when CI runs pre-commit in a separate job)",
+    )
+    args = parser.parse_args()
     selection = route.select("code", args)
     changes = list(selection.changes)
     present = [c for c in changes if c.status != "D"]
-    findings = check_pre_commit([c.path for c in present]) if present else []
+    findings = (
+        check_pre_commit([c.path for c in present])
+        if (present and not args.no_pre_commit)
+        else []
+    )
     if any(c.path.startswith("rlinf/") for c in changes):
         findings += check_init()
     for change in present:
@@ -792,14 +1147,18 @@ def main() -> int:
         if change.status == "A" and re.fullmatch(
             r"tests/unit_tests/test_\w+\.py", change.path
         ):
+            is_bad_name = bool(BAD_TEST_FILE_RE.match(change.path))
             findings.append(
                 route.Finding(
-                    "minor",
+                    "major" if is_bad_name else "minor",
                     change.path,
                     None,
                     "code/test-layout",
-                    "new test file; tests/unit_tests holds one file per component, so add "
-                    "these cases to the component's file unless this is a new component",
+                    "new test file named after a fix/bug/PR; add these cases to the "
+                    "owning component's file in tests/unit_tests/"
+                    if is_bad_name
+                    else "new test file; tests/unit_tests holds one file per component, "
+                    "so add these cases to the component's file unless this is a new component",
                 )
             )
     findings += check_defensive_attr_probes(selection)
