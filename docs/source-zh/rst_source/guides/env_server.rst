@@ -62,19 +62,77 @@
        total_num_envs: 8
        sandbox: dev_container
 
-在单机多卡上分布运行多个模拟器实例时，可在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
+配置多沙箱 Agent 任务时，在 ``sandboxes`` 下开启网络并映射端口，用 ``env.train.sandbox`` 绑定多个角色，并按需通过 ``cluster.component_placement.env`` 将环境服务调度到专用 CPU 节点组：
 
-像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --config my_config.yaml --split eval`` 启动并通过 Python 客户端连接。
+.. code-block:: yaml
 
-对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
+   cluster:
+     component_placement: {env: {node_group: sandbox_cpu, placement: all}}
+   sandboxes:
+     webapp:
+       type: container
+       image: "my-org/webapp:latest"
+       network: true
+       ports: {http: 8000}
+     postgres:
+       type: container
+       image: "postgres:16-alpine"
+       network: true
+       keep_entrypoint: true
+       ports: {pg: 5432}
+   env:
+     train:
+       env_type: fullstack_task
+       total_num_envs: 16
+       sandbox: {app: webapp, db: postgres}
 
-解释器启动期生效的环境变量（如 ``PYTHONUTF8`` 或 ``LD_LIBRARY_PATH``）需写在 manifest 的 ``env_vars`` 字段中，以便在启动独立解释器前注入；``process.env_vars`` 与 ``process.cwd`` 在子进程启动后、环境构造前生效。
+映射端口默认绑定到宿主机回环地址；若容器之间需要通过映射端口互访，请将 ``publish_host`` 设为容器可路由的地址。
 
-如需挂载自定义服务端 wrapper（位于 ``process`` 沙箱外侧，卸载重启子进程时可保留状态），可在环境块下通过 ``wrappers`` 列表声明目标类与参数，或在 Python 中传给 ``EnvClient.launch``。
+.. dropdown:: 服务容器与容器内虚拟机选项（就绪探针、设备透传与后台预热）
 
-具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。除非在配置中开启，通过 ``rlinf env serve`` 启动的常驻服务不会额外附加 wrapper；实际挂载的 wrapper 会打印在启动日志并暴露在 ``client.wrappers`` 中。
+   配置守护进程服务或容器内虚拟机（如 OSWorld Docker-in-KVM）时，保留镜像默认入口，配置 ``tcp``、``http`` 或 ``exec`` 就绪探针，按需透传宿主机设备与挂载卷，并开启后台预热以免阻塞服务启动：
 
-如需接入已启动的常驻环境服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``）设为对应 HTTP 地址。跨节点带宽受限时，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``。
+   .. code-block:: yaml
+
+      sandboxes:
+        osworld_vm:
+          type: container
+          image: "happysixd/osworld-docker:latest"
+          network: true
+          keep_entrypoint: true
+          ports: {api: 5000, vnc: 8006}
+          devices: ["/dev/kvm"]
+          volumes:
+            - "/data/Ubuntu.qcow2:/System.qcow2:ro"
+          tmpfs: ["/storage:rw,size=8g"]
+          cap_add: ["NET_ADMIN"]
+          shm_size: "2g"
+          readiness_probe:
+            type: http
+            port: api
+            path: /screenshot
+          start_timeout_s: 60
+      env:
+        train:
+          env_type: osworld
+          total_num_envs: 16
+          warm_size: 8
+          warm_background: true
+          warm_concurrency: 8
+          sandbox: osworld_vm
+
+   在未委托 cgroup v2 控制器的 Docker-in-Docker 或 rootless 集群上，可将容器沙箱的 ``enforce_resource_limits`` 设为 ``false`` 以跳过 ``--cpus``、``--memory`` 与 ``--pids-limit`` 参数。
+
+.. dropdown:: 进阶 YAML 选项（多卡隔离、进程调优、wrapper 与压缩）
+
+   - **单机多卡子进程**：在 ``process`` 沙箱（或环境块下的 ``process`` 配置）中设置 ``isolate_device: true``，让每个子进程只看到分配给自己的 GPU 与 EGL 设备。
+   - **自带进程池的 CPU 模拟器**：LIBERO、CALVIN、RoboCasa 等已自带工作进程池，无需再套一层 ``process`` 沙箱；直接在该环境块下配置 ``process`` 选项即可调整线程上限、绑核或 RPC 超时。
+   - **启动期与子进程环境变量**：解释器启动前生效的变量（如 ``PYTHONUTF8``）写在 manifest 的 ``env_vars`` 中；子进程内生效的变量写在 ``process.env_vars`` 与 ``process.cwd`` 中。
+   - **服务端 wrapper**：在环境块下通过 ``wrappers`` 列表挂载有状态 wrapper（位于 ``process`` 沙箱外侧，卸载重启可保留状态；具身配置里的录像、数据采集与延迟采样块会自动转换，启用的 wrapper 会显示在启动日志与 ``client.wrappers`` 中）。
+   - **跨集群带宽与受限端口**：低带宽链路可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``；跨集群仅开放单个 HTTP 端口时，客户端会自动降级为同端口的二进制 WebSocket 流。
+   - **异构多环境共训**：在 ``env.train.envs.<name>`` 下列出多个命名环境（可自由混用托管服务与外部地址），按需通过 ``cluster.component_placement.env_<name>`` 为各环境独立配置放置策略（未设置时回退到 ``env``）；单独启动其中某个环境服务时传入 ``rlinf env serve --config my_config.yaml --env-name <name>``。
+
+批量模拟器配置（如 ``maniskill``）可直接用 ``rlinf train`` 启动；单实例 Agent 配置（如 ``shell``）可用 ``rlinf env serve --config my_config.yaml --split eval`` 启动，再通过 ``env.train.endpoint`` 或 Python 客户端连接。
 
 运行常驻环境服务
 ----------------
@@ -159,12 +217,12 @@
 
    同时开启训练与评测时，切勿共用顶层 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练和评测客户端争抢同一批托管实例。
 
-训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程异常崩溃或被 SIGKILL 强杀后自动回收，请在服务端通过 ``rlinf env serve --idle-timeout <秒数>``、``EnvServer(..., idle_timeout_s=...)`` 或服务端 YAML 配置中的 ``env.<split>.idle_timeout_s`` 设置空闲超时时间。
+训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在客户端崩溃或强杀后自动回收，请通过 ``rlinf env serve --idle-timeout <秒数>``、``EnvServer(..., idle_timeout_s=...)`` 或服务端 YAML 中的 ``env.<split>.idle_timeout_s`` 设置空闲超时。
 
 延伸阅读
 --------
 
 - :doc:`../concepts/env_server`：客户端与托管实例模型、并行模式及统一沙箱边界。
 - :doc:`../concepts/http_transport`：传输协商机制与跨节点性能基准。
-- :doc:`../extending/new_env`：开发自定义 Python 任务、注入沙箱任务、多进程 CPU 模拟器、批量 GPU 模拟器或接入 OpenEnv。
+- :doc:`../extending/new_env`：开发 Agent 环境（工具、沙箱、MCP）或批量模拟器。
 - :doc:`../extending/new_sandbox`：实现自定义沙箱隔离后端。

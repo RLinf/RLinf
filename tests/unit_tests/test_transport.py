@@ -3277,6 +3277,45 @@ def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
             finally:
                 await cli.close()
 
+            # Simulate a firewalled DROP (TimeoutError) on the secondary store_port:
+            # auto-negotiation must fall back to single-port ws-stream, while explicit
+            # transport="connection" still surfaces TimeoutError.
+            orig_create_conn = socket.create_connection
+
+            def _drop_store_port(address, *args, **kwargs):
+                if (
+                    isinstance(address, tuple)
+                    and len(address) >= 2
+                    and address[1] == closed_port
+                ):
+                    raise TimeoutError(f"firewalled drop on {address}")
+                return orig_create_conn(address, *args, **kwargs)
+
+            monkeypatch.setattr(socket, "create_connection", _drop_store_port)
+            drop_cli = HTTPClient(srv.url, transport="auto", timeout_s=15.0)
+            try:
+                out = await drop_cli.post("/echo", {"firewalled": True})
+                assert out == {"firewalled": True}
+                assert drop_cli.transport == "ws-stream"
+            finally:
+                await drop_cli.close()
+
+            # Even with timeout_s <= 1.0, secondary-port probe leaves budget for ws-stream fallback.
+            short_drop_cli = HTTPClient(srv.url, transport="auto", timeout_s=1.0)
+            try:
+                out = await short_drop_cli.post("/echo", {"short_timeout": True})
+                assert out == {"short_timeout": True}
+                assert short_drop_cli.transport == "ws-stream"
+            finally:
+                await short_drop_cli.close()
+
+            explicit_cli = HTTPClient(srv.url, transport="connection", timeout_s=15.0)
+            try:
+                with pytest.raises(TimeoutError):
+                    await explicit_cli.post("/echo", {"explicit": True})
+            finally:
+                await explicit_cli.close()
+
     asyncio.run(_check_fast_fallback())
 
 

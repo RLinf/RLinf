@@ -189,23 +189,183 @@ class SandboxRegistry:
         sandboxes: Mapping[str, Sandbox],
         *,
         path: str = "env",
-    ) -> Sandbox | None:
-        """Resolve an ``env.<split>.sandbox`` reference against parsed ``sandboxes:``."""
+    ) -> Sandbox | dict[str, Sandbox] | None:
+        """Resolve an ``env.<split>.sandbox`` string or ``{role: name}`` map against ``sandboxes:``."""
         if sandbox_ref is None:
             return None
-        if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
-            raise ValueError(
-                f"Expected {path}.sandbox to be a sandbox name defined under top-level "
-                f"'sandboxes:', got {sandbox_ref!r}."
+        try:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(sandbox_ref):
+                sandbox_ref = OmegaConf.to_container(sandbox_ref, resolve=True)
+        except ImportError:
+            pass
+        if isinstance(sandbox_ref, str):
+            ref = sandbox_ref.strip()
+            if not ref:
+                raise ValueError(
+                    f"Expected {path}.sandbox to be a sandbox name defined under "
+                    f"top-level 'sandboxes:', got {sandbox_ref!r}."
+                )
+            if ref not in sandboxes:
+                known = sorted(sandboxes)
+                raise ValueError(
+                    f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
+                    f"top-level 'sandboxes:' (defined: {known})."
+                )
+            return sandboxes[ref].clone()
+        if isinstance(sandbox_ref, Mapping):
+            if not sandbox_ref:
+                raise ValueError(
+                    f"Expected non-empty {{role: sandbox_name}} mapping for {path}.sandbox, got {{}}."
+                )
+            resolved: dict[str, Sandbox] = {}
+            for role, ref in sandbox_ref.items():
+                if not isinstance(role, str) or not role.strip():
+                    raise ValueError(
+                        f"Expected non-empty role name in {path}.sandbox, got {role!r}."
+                    )
+                role_name = role.strip()
+                EnvManifest.validate_safe_name(
+                    role_name, field_name=f"{path}.sandbox role"
+                )
+                if not isinstance(ref, str) or not ref.strip():
+                    raise ValueError(
+                        f"Expected sandbox name string for {path}.sandbox.{role_name}, "
+                        f"got {ref!r}."
+                    )
+                ref_name = ref.strip()
+                if role_name in resolved:
+                    raise ValueError(
+                        f"Duplicate sandbox role {role_name!r} in {path}.sandbox."
+                    )
+                if ref_name not in sandboxes:
+                    known = sorted(sandboxes)
+                    raise ValueError(
+                        f"{path}.sandbox.{role_name} references unknown sandbox {ref_name!r}; "
+                        f"declare it under top-level 'sandboxes:' (defined: {known})."
+                    )
+                resolved[role_name] = sandboxes[ref_name].clone()
+            return resolved
+        raise ValueError(
+            f"Expected sandbox name or {{role: sandbox_name}} mapping for {path}.sandbox, "
+            f"got {sandbox_ref!r}."
+        )
+
+    @staticmethod
+    def _validate_blueprint(sb: Any, *, label: str) -> Sandbox:
+        if not isinstance(sb, Sandbox):
+            raise TypeError(
+                f"Expected Sandbox instance for {label}, "
+                f"got {type(sb).__name__} ({sb!r})."
             )
-        ref = sandbox_ref.strip()
-        if ref not in sandboxes:
-            known = sorted(sandboxes)
+        if sb.is_started:
             raise ValueError(
-                f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
-                f"top-level 'sandboxes:' (defined: {known})."
+                f"Expected an unstarted Sandbox blueprint for {label}, "
+                f"got started {type(sb).__name__} ({sb.instance_id!r})."
             )
-        return sandboxes[ref].clone()
+        return sb.clone()
+
+    @classmethod
+    def resolve_blueprints(
+        cls,
+        manifest: EnvManifest,
+        *,
+        override: Sandbox | Mapping[str, Sandbox] | None = None,
+    ) -> dict[str, Sandbox]:
+        """Validate and return ``{role: Sandbox}`` blueprints without host probing."""
+        if override is not None:
+            if isinstance(override, Mapping):
+                if not override:
+                    raise ValueError(
+                        f"Expected non-empty {{role: Sandbox}} mapping for sandbox, got {override!r}."
+                    )
+                resolved: dict[str, Sandbox] = {}
+                for role, sb in override.items():
+                    if not isinstance(role, str) or not role.strip():
+                        raise ValueError(
+                            f"Expected non-empty sandbox role name, got {role!r}."
+                        )
+                    role_name = role.strip()
+                    EnvManifest.validate_safe_name(role_name, field_name="sandbox role")
+                    resolved[role_name] = cls._validate_blueprint(
+                        sb, label=f"sandbox role {role_name!r}"
+                    )
+                return resolved
+            bp = cls._validate_blueprint(override, label="sandbox override")
+            return {"default": bp}
+
+        if isinstance(manifest.sandbox, dict):
+            resolved = {}
+            for role_name, sb_type in manifest.sandbox.items():
+                try:
+                    sandbox_cls = cls.get(sb_type)
+                except KeyError as exc:
+                    raise RuntimeError(
+                        f"Sandbox {sb_type!r} for environment {manifest.name!r} "
+                        f"role {role_name!r} is unavailable: {exc}"
+                    ) from exc
+                resolved[role_name] = sandbox_cls()
+            return resolved
+        if isinstance(manifest.sandbox, str):
+            try:
+                sandbox_cls = cls.get(manifest.sandbox)
+            except KeyError as exc:
+                raise RuntimeError(
+                    f"Sandbox {manifest.sandbox!r} for environment {manifest.name!r} "
+                    f"is unavailable: {exc}"
+                ) from exc
+            return {"default": sandbox_cls()}
+        return {}
+
+    @classmethod
+    def resolve_with_caps(
+        cls,
+        manifest: EnvManifest,
+        *,
+        override: Sandbox | Mapping[str, Sandbox] | None = None,
+    ) -> tuple[dict[str, Sandbox], dict[str, SandboxCapabilities]]:
+        """Validate and probe all configured sandboxes, returning ``(blueprints, caps)``."""
+        blueprints = cls.resolve_blueprints(manifest, override=override)
+        caps_by_cls: dict[type[Sandbox], SandboxCapabilities] = {}
+        caps_map: dict[str, SandboxCapabilities] = {}
+        for role_name, bp in blueprints.items():
+            sb_cls = type(bp)
+            caps = caps_by_cls.get(sb_cls)
+            if caps is None:
+                caps = sb_cls.probe()
+                caps_by_cls[sb_cls] = caps
+            if not caps.available:
+                reason = caps.reason or "unavailable"
+                raise RuntimeError(
+                    f"Sandbox {bp.sandbox_name!r} for environment {manifest.name!r} "
+                    f"(role={role_name!r}) is unavailable: {reason}"
+                )
+            caps_map[role_name] = caps
+        return blueprints, caps_map
+
+    @classmethod
+    def serialize_blueprints(
+        cls,
+        blueprints: Mapping[str, Sandbox],
+    ) -> dict[str, dict[str, Any]] | None:
+        """Serialize resolved ``{role: Sandbox}`` blueprints into a JSON-safe mapping."""
+        if not blueprints:
+            return None
+        return {role: sb.to_config() for role, sb in blueprints.items()}
+
+    @classmethod
+    def deserialize_blueprints(
+        cls,
+        data: Mapping[str, Any] | None,
+    ) -> dict[str, Sandbox] | None:
+        """Reconstruct ``{role: Sandbox}`` blueprints from a serialized launch spec."""
+        if not isinstance(data, Mapping) or not data:
+            return None
+        return {
+            str(role): cls.from_config(cfg, path=f"sandboxes.{role}")
+            for role, cfg in data.items()
+        }
 
     @classmethod
     def list_sandboxes(cls) -> list[str]:
@@ -221,75 +381,3 @@ class SandboxRegistry:
         with cls._LOCK:
             sandboxes = sorted(cls._SANDBOXES.items())
         return {name: sb_cls.probe() for name, sb_cls in sandboxes}
-
-    @classmethod
-    def resolve_blueprint(
-        cls,
-        manifest: EnvManifest,
-        *,
-        override: Sandbox | None = None,
-    ) -> Sandbox | None:
-        """Validate and return an unstarted :class:`Sandbox` blueprint without host probing.
-
-        Raises:
-            TypeError: If ``override`` is not a :class:`Sandbox` instance.
-            ValueError: If ``override`` has already been started.
-            RuntimeError: If the declared sandbox name is unregistered.
-        """
-        if override is not None:
-            if not isinstance(override, Sandbox):
-                raise TypeError(
-                    f"Expected Sandbox instance for sandbox override, "
-                    f"got {type(override).__name__} ({override!r})."
-                )
-            if override.is_started:
-                raise ValueError(
-                    f"Expected an unstarted Sandbox blueprint, got started "
-                    f"{type(override).__name__} ({override.instance_id!r})."
-                )
-            return override.clone()
-        if manifest.sandbox is not None:
-            try:
-                sandbox_cls = cls.get(manifest.sandbox)
-            except KeyError as exc:
-                raise RuntimeError(
-                    f"Sandbox {manifest.sandbox!r} for environment {manifest.name!r} "
-                    f"is unavailable: {exc}"
-                ) from exc
-            return sandbox_cls()
-        return None
-
-    @classmethod
-    def resolve_with_caps(
-        cls,
-        manifest: EnvManifest,
-        *,
-        override: Sandbox | None = None,
-    ) -> tuple[Sandbox | None, SandboxCapabilities | None]:
-        """Validate and return ``(blueprint, capabilities)`` with a single ``probe()`` call.
-
-        Raises:
-            RuntimeError: If the resolved sandbox is unavailable on this host.
-        """
-        blueprint = cls.resolve_blueprint(manifest, override=override)
-        if blueprint is None:
-            return None, None
-        caps = type(blueprint).probe()
-        if not caps.available:
-            reason = caps.reason or "unavailable"
-            raise RuntimeError(
-                f"Sandbox {blueprint.sandbox_name!r} for environment {manifest.name!r} "
-                f"is unavailable: {reason}"
-            )
-        return blueprint, caps
-
-    @classmethod
-    def resolve(
-        cls,
-        manifest: EnvManifest,
-        *,
-        override: Sandbox | None = None,
-    ) -> Sandbox | None:
-        """Validate and return an unstarted :class:`Sandbox` blueprint, or ``None`` if unsandboxed."""
-        blueprint, _ = cls.resolve_with_caps(manifest, override=override)
-        return blueprint
