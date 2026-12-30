@@ -1,49 +1,43 @@
 # RUA-R1 训练快速开始
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [论文结果](../../../README.zh-CN.md#论文结果) · [四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)
+[English](README.md) · [论文结果](../../../README.zh-CN.md#论文结果) · [四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测)
 
-按 [Stage 1 配置](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) 在 5 个仿真器上从 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 开始训练 **65 步**。完成后可以评测模型，或[续训到第 200 步](#stage-2)。
+用 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 在 5 个仿真器中训练 **65 步**，得到 Stage 1 checkpoint。之后可以评测模型，也可以[续训到第 200 步](#stage-2)。
 
-只想试用模型，可以直接用 [Stage 1（第 65 步）](https://huggingface.co/RLinf/RUA-R1-Stage1) 或 [Stage 2（第 200 步）](https://huggingface.co/RLinf/RUA-R1) 的权重[在 LIBERO 上试跑 2 个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)。
+只想试用模型，可以用[已发布的权重](https://huggingface.co/RLinf/RUA-R1)在 [LIBERO 上试跑两个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始)，无需准备训练数据。
 
-两个阶段都用 **16 台训练机（128 张 H100）** 和 **8 台仿真机（64 张 H100）**。只有训练机加入 Ray 集群。所有节点都要把共享目录挂载到相同路径。开始前先确认 [SAM 3 权限和 Isaac Sim 资源](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets)。仅 Stage 2 需要另备 [RoboTwin 训练种子表](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2)。
+| 开始前 | 需要准备什么 |
+| --- | --- |
+| 训练 | 16 台训练机（128 张 H100），只有这些节点加入 Ray 集群 |
+| 仿真 | 8 台仿真机（64 张 H100），提前[申请 SAM 3 权限并下载 Isaac Sim 资源](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#准备资源) |
+| 共享存储 | 所有节点使用同一绝对路径。默认目录为 `$HOME/rua-r1`，自定义目录时请在每个终端设置 `RPENT_ROOT` |
+| 仅 Stage 2 | 另备 [RoboTwin 的 2,000 条训练种子](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#stage-2) |
 
 ## 1. 准备训练环境
 
-使用 Linux、Bash、Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和带 nvcc 的 CUDA 13。按 [RLinf 安装指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/installation.html) 在每台训练机装好系统依赖，以下命令在共享目录执行一次。
+每台训练机都需要 Linux、Bash、Git、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和带 nvcc 的 CUDA 13。按 [RLinf 安装指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/start/installation.html) 安装系统依赖。以下命令只在共享目录执行一次。
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
-mkdir -p "$RPENT_ROOT"/{repos,envs,models,assets,data,runs,installer}
+mkdir -p "$RPENT_ROOT/repos"
 git clone -b reproduce/rua-r1 https://github.com/RLinf/RLinf.git "$RPENT_ROOT/repos/RLinf"
 git clone -b reproduce/rua-r1 https://github.com/RLinf/RPent.git "$RPENT_ROOT/repos/RPent"
-```
-
-从 [RLinf 固定版本](https://github.com/RLinf/RLinf/tree/db099b08b85ae928f0be6f2a811c2feed03f4888/requirements) 提取支持 SGLang 0.5.22 的安装脚本，训练代码仍用论文分支。安装系统包需要 root 或免密 sudo，已装好时可加 `--no-root`。
-
-```bash
 cd "$RPENT_ROOT/repos/RLinf"
-git archive db099b08b85ae928f0be6f2a811c2feed03f4888 requirements pyproject.toml \
-  | tar -x -C "$RPENT_ROOT/installer"
-cd "$RPENT_ROOT/installer"
-unset MEGATRON_PATH
-UV_TORCH_BACKEND=cu130 bash requirements/install.sh agentic \
-  --engine sglang --sglang 0.5.22 --python 3.12 --no-install-rlinf \
-  --venv "$RPENT_ROOT/envs/rl27"
-source "$RPENT_ROOT/envs/rl27/bin/activate"
-hf download Qwen/Qwen3.8-27B --local-dir "$RPENT_ROOT/models/Qwen3.8-27B"
+bash examples/agent/rpent/install_rua_r1.sh
 ```
 
-## 2. 准备 5 个环境的训练数据
+[安装脚本](install_rua_r1.sh) 会安装 SGLang 0.5.22 并下载基座模型。安装系统包需要 root 或免密 sudo。已装好系统包时，可在最后一条命令末尾加上 `--no-root`。
 
-按 [RPent 安装说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes) 完成公共步骤和两个 Stage 1 小节，再[生成 RoboPaint 参考图](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#robopaint-training-images)。回到训练终端运行[数据脚本](prepare_rua_r1.sh)。
+## 2. 准备训练数据
+
+在仿真机上按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#安装仿真器) 安装 5 个仿真器、SAM 3 并生成绘画参考图。回到训练终端，运行[数据脚本](prepare_rua_r1.sh)。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-脚本将 JSONL 文件和数据清单写入 `$RPENT_ROOT/data`，并按表 8 校验各仿真器的场景数。
+检查 `$RPENT_ROOT/data` 下的 5 份训练数据。脚本按论文表 8 校验场景数。
 
 | Stage 1 仿真器 | 任务数 | 场景数 |
 | --- | ---: | ---: |
@@ -56,7 +50,11 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage1
 
 ## 3. 启动仿真服务和 Ray
 
-[启动 Stage 1 仿真服务和路由](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools)。在每台训练机另开终端执行以下命令。先启动头节点（编号 0），其余 15 台训练机分别使用编号 1–15，每个编号只用一次。多网卡机器先按 [RLinf 多机指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/multi_node.html) 设置 `RLINF_COMM_NET_DEVICES`。
+[启动 Stage 1 仿真服务并检查容量](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#启动仿真服务)。
+
+### 启动 Ray
+
+在每台训练机另开终端，先启动头节点（0 号），再启动其余节点。每台机器输入相同的头节点 IP，编号从 0 到 15，不能重复。多网卡机器先按[多机指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/multi_node.html) 设置 `RLINF_COMM_NET_DEVICES`。
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -75,63 +73,49 @@ fi
 
 ## 4. 训练与评测
 
-在 0 号节点确认以下三项后，再启动 Stage 1。
-
-| 检查项 | 预期结果 |
-| --- | --- |
-| 第 2 步的数据脚本 | 5 份训练数据共 7,650 个场景 |
-| [仿真服务检查](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-routers-and-check-capacity) | 输出 5 行，每个环境一行，无报错 |
-| `ray status` | 16 台训练机、128 张 GPU |
+在 0 号节点运行 `ray status`，确认有 16 台训练机、128 张 GPU。数据脚本生成 7,650 个场景、仿真服务检查输出 5 行结果后，就可以启动 [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml)。
 
 ```bash
+cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/run_train.sh \
   --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf 每 13 步保存一次 checkpoint。请为 Stage 2 保留完整的 `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` 目录，确认其中有 `data/data.pt` 和 `actor/hf_checkpoint/`。
+RLinf 每 13 步保存一次 checkpoint。第 65 步完成后，保留整个 `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/`，确认其中有 `actor/` 和 `data/data.pt`。
 
-[评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#choose-a-checkpoint)可用 `actor/hf_checkpoint/` 或 Hugging Face 上的 BF16 权重。单独下载的权重不含续训所需的优化器状态。
-
-[四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)取 LIBERO、LIBERO-PRO、RoboLab-120 和 RoboTwin 2.0 成功率的算术平均值。论文的九项均分见[表 2](../../../README.zh-CN.md#论文结果)。
-
-**中断后恢复训练**时，保留原配置和实验名，在训练命令末尾加上 `runner.resume_dir=auto`。它会读取最近一个同时包含 `actor/` 和 `data/data.pt` 的完整 checkpoint。找不到时会从基座模型开始。
+- **评测**　在独占的评测节点上[设置工作目录并选择本地权重](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)。评测可直接用 `actor/hf_checkpoint/` 或 Hugging Face 权重。单独下载的权重不含续训所需的优化器状态。
+- **中断后恢复 Stage 1**　保持配置和实验名不变，在训练命令末尾加上 `runner.resume_dir=auto`。RLinf 会读取最新的完整 checkpoint。如果找不到，训练会从基座模型开始。
 
 ## Stage 2
 
-从 **Stage 1 第 65 步的 checkpoint** 续训 135 步（第 66–200 步）。表 8 列出了 7 个仿真器每步的采样组数范围。
+续训需要 **Stage 1 第 65 步的完整 checkpoint**（含优化器状态）和 **RoboTwin 的 2,000 条训练种子**。仅下载模型权重无法续训。
 
-[第二阶段](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 保留第一阶段的 5 份数据，新增 LIBERO-10（Long）、RoboPaint S2、RoboTwin 2.0 和 RoboDojo，共 **332 项任务、13,890 个场景**。按 [RPent 说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2) 准备两个新增仿真器和 RoboTwin 的 2,000 条训练种子表，再在头节点运行以下命令。
+[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 新增 RoboTwin 2.0 和 RoboDojo 两个仿真器，并补充 LIBERO-10（Long）和 RoboPaint S2 数据，共 332 项任务、13,890 个场景。
+
+先按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#stage-2) 安装新增仿真器并准备 RoboTwin 训练种子表。保留 Stage 1 的数据，在 0 号训练节点执行以下命令。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage2
 ```
 
-将 [RPent 环境池和路由](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools) 都切换为 `stage=2`，确认 7 个环境就绪。下面的命令从第 65 步恢复模型、优化器和步数，重新加载训练数据。首次启动时提示缺少数据加载器状态是正常现象。
+### 从第 65 步续训
+
+[切换到 Stage 2 仿真服务](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#启动仿真服务)，确认 7 个环境就绪。沿用原 Ray 集群，切回 0 号训练节点上启动 Ray 的终端，运行[续训脚本](run_stage2.sh)。
 
 ```bash
-(
-  set -e
-  s1="$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65"
-  test -s "$s1/data/data.pt"
-  test -d "$s1/actor"
-  handoff="$(mktemp -d "$RPENT_ROOT/runs/handoff.XXXXXX")/global_step_65"
-  mkdir "$handoff"
-  ln -s "$s1/actor" "$handoff/actor"
-
-  bash examples/agent/rpent/run_train.sh \
-    --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
-    runner.experiment_name=rua-stage2 "runner.resume_dir=$handoff"
-)
+cd "$RPENT_ROOT/repos/RLinf"
+bash examples/agent/rpent/run_stage2.sh start
 ```
 
-第 66 步开始更新，第 70 步首次保存 Stage 2 的 checkpoint。保存完成前如有中断，重新执行上面的命令块。此后续训时，用 `runner.resume_dir=auto` 替换 `"runner.resume_dir=$handoff"`。
+从第 66 步开始再训练 135 步。模型和优化器从第 65 步恢复，训练数据按新任务组合重新加载。首次切换时提示找不到原数据加载器状态是正常现象。
 
-训练到第 200 步后，按 [RPent 评测说明](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) 评测 `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`。
+- 第 70 步首次保存 Stage 2 checkpoint。在此之前中断，重新执行上面的命令。已有完整的 Stage 2 checkpoint 时，执行 `bash examples/agent/rpent/run_stage2.sh resume`。
+- 第 200 步完成后，在[评测节点](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)选择 `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`，运行[四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测)。
 
 ## 仿真器数量消融实验
 
-[1-Sim 和 2-Sim](config/ablations/) 都从基座模型训练 65 步。2-Sim 需另备 `data/robodojo/two_tasks_train.jsonl`，含 `general_pickup` 和 `align_blocks` 的 318 个场景。Stage 2 的布局范围只适用于七环境实验。
+[1-Sim 和 2-Sim](config/ablations/) 都从基座模型训练 65 步。2-Sim 需另备 `data/robodojo/two_tasks_train.jsonl`，共 318 个场景，来自 `general_pickup` 和 `align_blocks`。
 
-复现 [5-Sim 对照组](../../../README.zh-CN.md#仿真器数量消融实验)时，将 Stage 1 训练命令中的实验名改为 `runner.experiment_name=rua-5sim`，再加上 `runner.max_steps=130`。表 4 的 5-Sim 评测第 65、104 和 130 步，7-Sim 评测 Stage 2 第 200 步。只统计 Spatial、Object 和 Goal 三个套件的结果，LIBERO 共 150 条，LIBERO-PRO 共 590 条。
+复现[表 4](../../../README.zh-CN.md#仿真器数量消融实验) 的 5-Sim 对照组时，将 Stage 1 命令中的实验名改为 `runner.experiment_name=rua-5sim`，再加上 `runner.max_steps=130`。评测 5-Sim 的第 65、104 和 130 步，以及 7-Sim 的第 200 步。只统计 Spatial、Object 和 Goal 三个套件，LIBERO 共 150 个回合，LIBERO-PRO 共 590 个回合。

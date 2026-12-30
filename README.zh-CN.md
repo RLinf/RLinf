@@ -6,7 +6,7 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-我们以 Qwen3.8-27B 为基座，在 7 个仿真器中用在线强化学习训练 **RUA-R1**，未使用机器人示范数据或监督微调。
+用 RLinf 复现 RUA-R1 的两阶段训练，从 Qwen3.8-27B 开始，先用 5 个仿真器训练，再扩展到 7 个。
 
 [快速开始](#快速开始) &emsp; [论文](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.zh-CN.md) &emsp; [English](README.md)
 
@@ -16,26 +16,28 @@
 
 ## 论文结果
 
-RUA-R1 在九项仿真基准上的平均分为 **57.3**，比同样使用 RUA-Harness 的 Qwen3.8-27B 高 **37.6 分**。
+我们在 7 个仿真器的 13,890 个场景中用在线强化学习训练 RUA-R1，无需机器人示范数据或监督微调。跨仿真器训练提高了样本效率，也让模型更能适应新场景和新机器人。
 
-- **样本效率**　LIBERO 在线成功率达到 85% 时，5-Sim 的样本效率是 1-Sim 的 **2.3&nbsp;倍**。
-- **跨域泛化**　与 1-Sim 相比，Stage 2 在 LIBERO 和 LIBERO-PRO 三个共有套件上的成功率差距缩小约 **68%**。
-- **真机迁移**　4 个真机平台上的零样本成功率为 **82%**。在另 3 项任务上，端到端速度是云端 GPT-6 Astra 的 **3.0–5.6&nbsp;倍**。
+- **样本效率**　在 LIBERO 上达到 85% 的在线成功率，单独训练需要 5.73 万个有效回合，联合 5 个仿真器训练只需 2.47 万个 LIBERO 回合，样本效率是前者的 **2.3&nbsp;倍**。
+- **跨域泛化**　在三个共有套件上，LIBERO 与 LIBERO-PRO 的成功率差距从 8.2 个百分点（只用 LIBERO 训练）降至 2.7 个百分点（Stage 2），缩小约 **68%**。
+- **真机迁移**　模型无需真机微调，在 4 个平台的 50 次测试中成功 41 次（**82%**）。在另外 3 项任务上，执行速度是云端 GPT-6 Astra 的 **3.0–5.6&nbsp;倍**。
 
 ### 模型权重
 
-| [模型](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | 训练配置 | 九项均分 | LIBERO-PRO | RoboUniverse |
-| --- | --- | ---: | ---: | ---: |
-| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | 基座模型 | 19.7 | 15.0% | 10.5% |
-| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [5-Sim · 第&nbsp;65&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 52.2 | 73.2% | 24.0% |
-| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [7-Sim · 第&nbsp;200&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **57.3** | **83.8%** | **26.5%** |
+使用相同的感知和控制接口，RUA-R1 在九项仿真基准上的平均分为 **57.3**，比基座模型高 **37.6 分**。
 
-[表 2](https://rua-r1.github.io/#results) 取八项成功率（%）与 ArkPaint 图像相似度（0–100）的均值。LIBERO-PRO 测试新扰动，RoboUniverse 测试跨仿真器迁移。
+| [模型](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | 训练阶段 | LIBERO | LIBERO-PRO | RoboUniverse | 九项均分 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | 基座模型 | 13.0% | 15.0% | 10.5% | 19.7 |
+| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · 第&nbsp;65&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
+| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · 第&nbsp;200&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
+
+[表 2](https://rua-r1.github.io/#results) 将八项成功率（%）和 ArkPaint 图像相似度（0–100）等权平均。LIBERO 评测域内表现，LIBERO-PRO 和 RoboUniverse 分别评测模型应对新扰动和新仿真器的能力。
 
 <details>
 <summary><a name="仿真器数量消融实验"></a>仿真器数量消融实验（表 4）</summary>
 
-表 4 只比较 Spatial、Object 和 Goal 三个套件，包含 150 个 LIBERO 回合和 590 个 LIBERO-PRO 回合。上表的 LIBERO-PRO 成绩还包含 LIBERO-10。差距按 LIBERO-PRO 成功率减去 LIBERO 成功率计算。
+表 4 只比较 Spatial、Object 和 Goal 三个套件，包含 150 个 LIBERO 回合和 590 个 LIBERO-PRO 回合。上表的 LIBERO 和 LIBERO-PRO 成绩还包含 LIBERO-10。差距按 LIBERO-PRO 成功率减去 LIBERO 成功率计算。
 
 | 训练配置 | 步数 | LIBERO 训练回合数 | LIBERO（ID） | LIBERO-PRO（OOD） | 差距（百分点） |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -59,8 +61,8 @@ RUA-R1 在九项仿真基准上的平均分为 **57.3**，比同样使用 RUA-Ha
 | --- | --- |
 | 训练 Stage 1 | [5 个仿真器 · 第 1–65 步](examples/agent/rpent/README.zh-CN.md) |
 | 续训 Stage 2 | [7 个仿真器 · 第 66–200 步](examples/agent/rpent/README.zh-CN.md#stage-2) |
-| 试用 RUA-R1 | [在 LIBERO 上运行 2 个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) |
-| 评测模型 | [4 项基准 · 1,469 个有效回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) |
+| 试用 RUA-R1 | [在 LIBERO 上运行 2 个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始) |
+| 评测模型 | [4 项基准 · 1,469 个有效回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测) |
 
 [RLinf 文档](https://rlinf.readthedocs.io/zh-cn/latest/) · [RPent 文档](https://rpent.readthedocs.io/zh-cn/latest/) · [微信](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
 

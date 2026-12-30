@@ -6,7 +6,7 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-We trained **RUA-R1** from Qwen3.8-27B with online RL in seven simulators, without demonstrations or supervised fine-tuning.
+Train RUA-R1 with RLinf, starting from Qwen3.8-27B in five simulators and continuing in seven.
 
 [Quick Start](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
 
@@ -16,26 +16,28 @@ We trained **RUA-R1** from Qwen3.8-27B with online RL in seven simulators, witho
 
 ## Paper Results
 
-RUA-R1 averages **57.3** across nine simulation benchmarks, **37.6 points** above Qwen3.8-27B with the same RUA-Harness.
+RUA-R1 learned to manipulate objects through online RL across 13,890 scenarios in seven simulators, without robot demonstrations or supervised fine-tuning. Training across simulators improved sample efficiency and helped the policy transfer to new settings and robots.
 
-- **Sample efficiency** · At 85% online success, 5-Sim achieved **2.3×** the LIBERO sample efficiency of 1-Sim.
-- **Generalization** · Across three shared suites, the success rate gap between LIBERO and LIBERO-PRO was about **68%** smaller for Stage 2 than for 1-Sim.
-- **Real robots** · RUA-R1 achieved **82%** zero-shot success across four platforms. On three other tasks, its end-to-end speed was **3.0–5.6×** that of cloud-hosted GPT-6 Astra.
+- **Sample efficiency** · Training across five simulators cut the effective LIBERO episodes needed to reach 85% online success from 57.3k with LIBERO alone to 24.7k, a **2.3×** gain.
+- **Generalization** · Across three shared suites, the success rate gap between LIBERO and LIBERO-PRO fell from 8.2 percentage points with LIBERO alone to 2.7 in Stage 2, a reduction of about **68%**.
+- **Real robots** · RUA-R1 succeeded in 41 of 50 zero-shot trials (**82%**) across four platforms. On three other tasks, it ran **3.0–5.6×** as fast as cloud-hosted GPT-6 Astra.
 
 ### Model Checkpoints
 
-| [Model](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Training | 9-benchmark avg. | LIBERO-PRO | RoboUniverse |
-| --- | --- | ---: | ---: | ---: |
-| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Base | 19.7 | 15.0% | 10.5% |
-| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [5-Sim · step&nbsp;65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 52.2 | 73.2% | 24.0% |
-| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [7-Sim · step&nbsp;200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **57.3** | **83.8%** | **26.5%** |
+RUA-R1 averaged **57.3** across nine simulation benchmarks, **37.6 points** above the base model with the same perception and control interface.
 
-[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and ArkPaint image similarity (0–100). LIBERO-PRO tests unseen perturbations. RoboUniverse tests transfer to an unseen simulator.
+| [Model](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Training | LIBERO | LIBERO-PRO | RoboUniverse | 9-bench avg. |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Base | 13.0% | 15.0% | 10.5% | 19.7 |
+| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · step&nbsp;65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
+| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · step&nbsp;200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
+
+[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint image similarity score (0–100). LIBERO measures in-domain performance, LIBERO-PRO tests unseen perturbations and RoboUniverse tests transfer to an unseen simulator.
 
 <details>
 <summary><a name="simulator-scaling"></a>Simulator scaling (Table 4)</summary>
 
-Table 4 compares Spatial, Object and Goal only (150 LIBERO and 590 LIBERO-PRO episodes). The full LIBERO-PRO scores above also include LIBERO-10. The gap is LIBERO-PRO minus LIBERO in percentage points.
+Table 4 compares Spatial, Object and Goal only (150 LIBERO and 590 LIBERO-PRO episodes). The full LIBERO and LIBERO-PRO scores above also include LIBERO-10. The gap is LIBERO-PRO minus LIBERO in percentage points.
 
 | Training | Step | LIBERO training episodes | LIBERO (ID) | LIBERO-PRO (OOD) | Gap (pp) |
 | --- | ---: | ---: | ---: | ---: | ---: |

@@ -1076,6 +1076,44 @@ def test_robotwin_training_pool_preserves_fallback_seeds(tmp_path):
     assert second["seed"] == 3 and "fallback_seeds" not in second
 
 
+def test_rua_stage2_starts_with_actor_only_and_resumes_complete_runs(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    monkeypatch.setenv("RPENT_ROOT", str(tmp_path))
+    folder = Path("examples/agent/rpent")
+    script = Path(__file__).resolve().parents[3] / folder / "run_stage2.sh"
+    cli = tmp_path / "repos/RLinf" / folder
+    cli.mkdir(parents=True)
+    (cli / "run_train.sh").write_text("""printf '%s\\n' "$@"\n""")
+
+    def launch(action):
+        return subprocess.run(
+            ["bash", str(script), action], text=True, capture_output=True, check=False
+        )
+
+    s1 = tmp_path / "runs/rua-stage1/checkpoints/global_step_65"
+    (s1 / "actor").mkdir(parents=True)
+    assert launch("start").returncode != 0
+    (s1 / "data").mkdir()
+    (s1 / "data/data.pt").write_bytes(b"complete")
+    first = launch("start")
+    assert first.returncode == 0, first.stderr
+    handoff = Path(first.stdout.split("runner.resume_dir=")[1].strip())
+    assert handoff.name == "global_step_65"
+    assert (handoff / "actor").samefile(s1 / "actor")
+    assert not (handoff / "data").exists()
+    assert (s1 / "data/data.pt").is_file()
+
+    s2 = tmp_path / "runs/rua-stage2/checkpoints/global_step_70"
+    (s2 / "actor").mkdir(parents=True)
+    assert launch("resume").returncode != 0
+    (s2 / "data").mkdir()
+    (s2 / "data/data.pt").write_bytes(b"complete")
+    assert "runner.resume_dir=auto" in launch("resume").stdout
+
+
 def test_libero_long_preserves_stage1_pool(tmp_path, monkeypatch):
     script = (
         Path(__file__).resolve().parents[3] / "examples/agent/rpent/prepare_tasks.py"
