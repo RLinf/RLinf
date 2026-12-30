@@ -957,6 +957,14 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 "fsdp_config.mixed_precision.fp32_modules_tf32 must be a boolean "
                 f"or None, got {fp32_modules_tf32!r}."
             )
+        use_fp32_head = cfg.get("use_fp32_head", False)
+        if not isinstance(use_fp32_head, bool):
+            raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
+        if use_fp32_head and cfg.fsdp_config.strategy != "fsdp2":
+            raise ValueError(
+                "use_fp32_head=True requires fsdp_config.strategy='fsdp2', "
+                f"got {cfg.fsdp_config.strategy!r}."
+            )
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
             low_precision = any(

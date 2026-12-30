@@ -393,40 +393,31 @@ class Scheduler(_Scheduler):
 
         batch_weight = []
         if rollout_sync_mode_collocated:
+            raw_weights = []
             for name, handle in state_dict.items():
                 func, args = handle
                 list_args = list(args)
                 # NOTE: the key is to change device id to the current device id
                 # in case two processes have different CUDA_VISIBLE_DEVICES
                 list_args[6] = Worker.torch_platform.current_device()
-                new_weight = func(*list_args)
-                mapped_name = rename(name)
-                if (
-                    fp32_modules
-                    and (
-                        matches_fp32_module(mapped_name, fp32_modules)
-                        or matches_fp32_module(name, fp32_modules)
-                    )
-                    and new_weight.is_floating_point()
-                    and new_weight.dtype != torch.float32
-                ):
-                    new_weight = new_weight.to(dtype=torch.float32)
-                batch_weight.append((mapped_name, new_weight))
+                raw_weights.append((name, func(*list_args)))
         else:
             # disaggregate mode, recv tensor directly
-            for name, tensor in state_dict.items():
-                mapped_name = rename(name)
-                if (
-                    fp32_modules
-                    and (
-                        matches_fp32_module(mapped_name, fp32_modules)
-                        or matches_fp32_module(name, fp32_modules)
-                    )
-                    and tensor.is_floating_point()
-                    and tensor.dtype != torch.float32
-                ):
-                    tensor = tensor.to(dtype=torch.float32)
-                batch_weight.append((mapped_name, tensor))
+            raw_weights = list(state_dict.items())
+
+        for name, tensor in raw_weights:
+            mapped_name = rename(name)
+            if (
+                fp32_modules
+                and (
+                    matches_fp32_module(mapped_name, fp32_modules)
+                    or matches_fp32_module(name, fp32_modules)
+                )
+                and tensor.is_floating_point()
+                and tensor.dtype != torch.float32
+            ):
+                tensor = tensor.to(dtype=torch.float32)
+            batch_weight.append((mapped_name, tensor))
 
         model.load_weights(batch_weight)
         if self._sync_draft_model is not None:

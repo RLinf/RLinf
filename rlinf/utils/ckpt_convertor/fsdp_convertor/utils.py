@@ -61,16 +61,18 @@ def torch_dtype_to_hf_str(dtype: torch.dtype) -> str:
     return mapping[dtype]
 
 
-def get_model_save_helper(model_type: str):
-    model_type = SupportedModel(model_type)
+def get_model_save_helper(model_type: str | None):
+    if not model_type or str(model_type) not in SupportedModel.models:
+        return None
+    resolved_model_type = SupportedModel(str(model_type))
 
     _MODEL_SAVE_HELPER_REGISTRY = {
         SupportedModel.OPENVLA_OFT: openvla_oft_save_helper,
         SupportedModel.DREAMZERO: dreamzero_save_helper,
     }
 
-    if model_type in _MODEL_SAVE_HELPER_REGISTRY:
-        return _MODEL_SAVE_HELPER_REGISTRY[model_type]
+    if resolved_model_type in _MODEL_SAVE_HELPER_REGISTRY:
+        return _MODEL_SAVE_HELPER_REGISTRY[resolved_model_type]
     else:
         return None
 

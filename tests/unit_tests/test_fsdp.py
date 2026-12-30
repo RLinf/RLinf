@@ -10806,7 +10806,9 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
         for norm_cls in (nn.LayerNorm, nn.RMSNorm):
             torch.manual_seed(19)
             m_res = _ToyFSDP2LM(norm_cls)
-            install_fp32_residual_stream(m_res, compute_dtype=torch.bfloat16)
+            res_norms = install_fp32_residual_stream(
+                m_res, compute_dtype=torch.bfloat16
+            )
             mp_res = MixedPrecisionPolicy(
                 param_dtype=torch.bfloat16,
                 reduce_dtype=torch.float32,
@@ -10821,6 +10823,7 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
                 mp_policy=mp_res,
                 offload_policy=OffloadPolicy(),
                 reshard_after_forward=True,
+                residual_fp32_norms=res_norms,
             )
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -10849,11 +10852,9 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
         # Case 3 (F9): fp32_residual=True combined with text-backbone fp32_modules
         # skips compute_dtype downcast hooks on norms/rotary inside matched subtrees
         # so FP32 layers and BF16 layers coexist cleanly under FSDP2.
-        from rlinf.hybrid_engines.fsdp.utils import _FP32_RESIDUAL_FP32_PARAM_NORMS
-
         torch.manual_seed(29)
         m_mix = _ToyFSDP2LM(nn.RMSNorm, num_layers=2)
-        install_fp32_residual_stream(
+        mix_norms = install_fp32_residual_stream(
             m_mix,
             compute_dtype=torch.bfloat16,
             fp32_modules=("layers.0",),
@@ -10873,12 +10874,8 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
             "_rlinf_fp32_residual_norm_hooked",
             False,
         )
-        assert m_mix.model.layers[
-            0
-        ].input_layernorm not in _FP32_RESIDUAL_FP32_PARAM_NORMS.get(m_mix, set())
-        assert m_mix.model.layers[
-            1
-        ].input_layernorm in _FP32_RESIDUAL_FP32_PARAM_NORMS.get(m_mix, set())
+        assert m_mix.model.layers[0].input_layernorm not in mix_norms
+        assert m_mix.model.layers[1].input_layernorm in mix_norms
         mp_res = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16,
             reduce_dtype=torch.float32,
@@ -10893,6 +10890,7 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
             reshard_after_forward=True,
             fp32_modules=("layers.0",),
             fp32_mp_policy=mp_fp32,
+            residual_fp32_norms=mix_norms,
         )
         lp_mix, ent_mix, _ = forward_chunked_fp32_head(
             m_mix,
@@ -11136,3 +11134,281 @@ def test_send_hf_weights_and_bucketing_match_pre_rename_vlm_fp32_keys():
         fp32_modules=fp32_modules,
     )
     assert len(buckets) >= 2
+
+
+@pytest.mark.cpu_only
+def test_fp32_modules_sdpa_isolation_and_tied_weight_guard(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+    from rlinf.hybrid_engines.fsdp.utils import apply_fsdp2_to_model
+
+    class _ToyAttn(nn.Module):
+        def __init__(self, cfg) -> None:
+            super().__init__()
+            self.config = cfg
+            self.q = nn.Linear(8, 8, bias=False)
+
+    class _ToyLayer(nn.Module):
+        def __init__(self, cfg) -> None:
+            super().__init__()
+            self.self_attn = _ToyAttn(cfg)
+
+    class _ToyVLM(nn.Module):
+        def __init__(self, *, tie_weights: bool = False) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                _attn_implementation="flash_attention_2",
+                tie_word_embeddings=tie_weights,
+            )
+            self.visual = nn.Module()
+            self.visual.config = SimpleNamespace(
+                _attn_implementation="flash_attention_2"
+            )
+            self.visual.proj = nn.Linear(8, 8, bias=False)
+            self.embed_tokens = nn.Embedding(16, 8)
+            self.layers = nn.ModuleList(
+                [_ToyLayer(self.config), _ToyLayer(self.config)]
+            )
+            self.lm_head = nn.Linear(8, 16, bias=False)
+            if tie_weights:
+                self.lm_head.weight = self.embed_tokens.weight
+
+    sharded: list[tuple[nn.Module, object]] = []
+    monkeypatch.setattr(
+        fsdp_utils,
+        "fully_shard",
+        lambda mod, **kwargs: (sharded.append((mod, kwargs.get("mp_policy"))), mod)[1],
+    )
+    mp_bf16 = SimpleNamespace(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    mp_fp32 = SimpleNamespace(param_dtype=torch.float32, reduce_dtype=torch.float32)
+
+    # Targeting whole decoder layer ("layers.0") must set child self_attn to SDPA
+    # on a shallow copy without mutating shared model.config or layers.1.self_attn.
+    m_layer = _ToyVLM(tie_weights=False)
+    apply_fsdp2_to_model(
+        module=m_layer,
+        config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyLayer"]}},
+        device_mesh=None,
+        mp_policy=mp_bf16,
+        offload_policy=None,
+        reshard_after_forward=True,
+        fp32_modules=("layers.0",),
+        fp32_mp_policy=mp_fp32,
+    )
+    assert m_layer.layers[0].self_attn.config._attn_implementation == "sdpa"
+    assert m_layer.layers[0].self_attn.config is not m_layer.config
+    assert m_layer.config._attn_implementation == "flash_attention_2"
+    assert (
+        m_layer.layers[1].self_attn.config._attn_implementation == "flash_attention_2"
+    )
+
+    # Targeting attention leaf directly ("layers.0.self_attn") must also isolate copy.
+    m_attn = _ToyVLM(tie_weights=False)
+    apply_fsdp2_to_model(
+        module=m_attn,
+        config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyLayer"]}},
+        device_mesh=None,
+        mp_policy=mp_bf16,
+        offload_policy=None,
+        reshard_after_forward=True,
+        fp32_modules=("layers.0.self_attn",),
+        fp32_mp_policy=mp_fp32,
+    )
+    assert m_attn.layers[0].self_attn.config._attn_implementation == "sdpa"
+    assert m_attn.config._attn_implementation == "flash_attention_2"
+    assert m_attn.layers[1].self_attn.config._attn_implementation == "flash_attention_2"
+
+    # Dedicated visual.config is not shared with non-FP32 modules -> updated cleanly.
+    m_vis = _ToyVLM(tie_weights=False)
+    apply_fsdp2_to_model(
+        module=m_vis,
+        config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyLayer"]}},
+        device_mesh=None,
+        mp_policy=mp_bf16,
+        offload_policy=None,
+        reshard_after_forward=True,
+        fp32_modules=("visual",),
+        fp32_mp_policy=mp_fp32,
+    )
+    assert m_vis.visual.config._attn_implementation == "sdpa"
+    assert m_vis.config._attn_implementation == "flash_attention_2"
+
+    # Tied embeddings + fp32_modules=("lm_head",) must fail fast instead of splitting
+    # a shared parameter across child/root FSDP2 units.
+    m_tied = _ToyVLM(tie_weights=True)
+    with pytest.raises(ValueError, match="tied parameters"):
+        apply_fsdp2_to_model(
+            module=m_tied,
+            config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyLayer"]}},
+            device_mesh=None,
+            mp_policy=mp_bf16,
+            offload_policy=None,
+            reshard_after_forward=True,
+            fp32_modules=("lm_head",),
+            fp32_mp_policy=mp_fp32,
+        )
+
+
+@pytest.mark.cpu_only
+def test_fsdp2_strategy_fp32_residual_infers_compute_dtype_when_param_dtype_none(
+    monkeypatch,
+):
+    from omegaconf import OmegaConf
+
+    from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_mod
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+    seen_dtypes: list[torch.dtype] = []
+    seen_norms: list[object] = []
+
+    def _fake_install(model, *, compute_dtype, fp32_modules=None):
+        del model, fp32_modules
+        seen_dtypes.append(compute_dtype)
+        return set()
+
+    def _fake_apply(**kwargs):
+        seen_norms.append(kwargs.get("residual_fp32_norms"))
+        return kwargs["module"]
+
+    monkeypatch.setattr(fsdp2_mod, "install_fp32_residual_stream", _fake_install)
+    monkeypatch.setattr(fsdp2_mod, "apply_fsdp2_to_model", _fake_apply)
+
+    for model_dtype, amp_cfg, expected_dtype in [
+        (torch.float16, {"enabled": False, "precision": "bf16"}, torch.float16),
+        (torch.float32, {"enabled": False, "precision": "bf16"}, torch.float32),
+        (torch.float32, {"enabled": True, "precision": "fp16"}, torch.float16),
+    ]:
+        cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "amp_autocast": amp_cfg,
+                    "mixed_precision": {
+                        "param_dtype": None,
+                        "reduce_dtype": "fp32",
+                        "fp32_residual": True,
+                    },
+                }
+            }
+        )
+        strategy = FSDP2Strategy(cfg=cfg, world_size=1, dp_group=None)
+        model = nn.Linear(4, 4, dtype=model_dtype)
+        strategy.wrap_model(model, device_mesh=None)
+        assert seen_dtypes[-1] == expected_dtype
+        assert seen_norms[-1] == set()
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_4hook_peft_non_dot_model_and_config_validation():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
+        forward_chunked_fp32_head,
+        validate_fp32_head_model,
+    )
+
+    # Non-.model backbone (.transformer) + post-head logits.float().view(...) works
+    # without needing a .model attribute and without leaking packed outputs to HF post-ops.
+    class _TransformerLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace()
+            self.transformer = nn.Embedding(17, 8)
+            self.lm_head = nn.Linear(8, 17, bias=False)
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(self, input_ids, **_kwargs):
+            h = self.transformer(input_ids)
+            logits = self.lm_head(h)
+            # Exercise post-lm_head ops that would corrupt packed tensors if not intercepted.
+            logits = logits.float().view(input_ids.shape[0], -1, 17)
+            return SimpleNamespace(logits=logits)
+
+    # PeftModel-like wrapper where `.model` is the outer adapter whose forward calls
+    # lm_head before returning.
+    class _PeftLikeWrapper(nn.Module):
+        def __init__(self, inner: nn.Module) -> None:
+            super().__init__()
+            self.config = inner.config
+            self.model = inner
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.model.get_output_embeddings()
+
+        def forward(self, **kwargs):
+            return self.model(**kwargs)
+
+    torch.manual_seed(11)
+    base_lm = _TransformerLM()
+    peft_lm = _PeftLikeWrapper(base_lm)
+    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]], dtype=torch.long)
+    b_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    p_idx = torch.tensor([0, 2, 1, 2], dtype=torch.long)
+    tgt = torch.tensor([2, 4, 7, 8], dtype=torch.long)
+
+    ref_logits = base_lm(input_ids=input_ids).logits[b_idx, p_idx] / 1.5
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_lp = ref_log_p.gather(-1, tgt.unsqueeze(-1)).squeeze(-1)
+    ref_ent = -(ref_log_p.exp() * ref_log_p).sum(-1)
+
+    for candidate in (base_lm, peft_lm):
+        candidate.zero_grad()
+        lp, ent, _ = forward_chunked_fp32_head(
+            candidate,
+            {"input_ids": input_ids},
+            batch_indices=b_idx,
+            predict_positions=p_idx,
+            target_ids=tgt,
+            temperature=1.5,
+            amp_context=nullcontext(),
+            calculate_entropy=True,
+        )
+        assert torch.allclose(lp, ref_lp, atol=1e-5, rtol=1e-5)
+        assert ent is not None and torch.allclose(ent, ref_ent, atol=1e-5, rtol=1e-5)
+        (lp.sum() + ent.sum()).backward()
+        assert base_lm.lm_head.weight.grad is not None
+        assert base_lm.transformer.weight.grad is not None
+
+    # Rejects Gemma softcapping, Cohere logit_scale, and LoRA-wrapped lm_head.
+    softcap_lm = _TransformerLM()
+    softcap_lm.config = SimpleNamespace(final_logit_softcapping=30.0)
+    with pytest.raises(ValueError, match="final_logit_softcapping"):
+        validate_fp32_head_model(softcap_lm)
+
+    scale_lm = _TransformerLM()
+    scale_lm.config = SimpleNamespace(text_config=SimpleNamespace(logit_scale=0.5))
+    with pytest.raises(ValueError, match="logit_scale"):
+        validate_fp32_head_model(scale_lm)
+
+    lora_head_lm = _TransformerLM()
+    lora_head_lm.lm_head.base_layer = nn.Linear(8, 17, bias=False)
+    with pytest.raises(ValueError, match="LoRA"):
+        validate_fp32_head_model(lora_head_lm)
+
+    # validate_fsdp_cfg validates use_fp32_head type and FSDP2 strategy.
+    def _actor_cfg(strategy: str, use_fp32_head: object):
+        return OmegaConf.create(
+            {
+                "use_fp32_head": use_fp32_head,
+                "fsdp_config": {
+                    "strategy": strategy,
+                    "mixed_precision": {"param_dtype": "bf16"},
+                },
+            }
+        )
+
+    with pytest.raises(ValueError, match="use_fp32_head must be a boolean"):
+        validate_fsdp_cfg(_actor_cfg("fsdp2", "false"))
+    with pytest.raises(ValueError, match="use_fp32_head=True requires"):
+        validate_fsdp_cfg(_actor_cfg("fsdp", True))
+    validated = validate_fsdp_cfg(_actor_cfg("fsdp2", True))
+    assert validated.use_fp32_head is True

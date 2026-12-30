@@ -82,10 +82,23 @@ class FSDP2Strategy(FSDPStrategyBase):
             mixed_precision_config.get("fp32_modules", None),
             field_name="fsdp_config.mixed_precision.fp32_modules",
         )
+        residual_fp32_norms: set[nn.Module] = set()
         if fp32_residual:
-            install_fp32_residual_stream(
+            residual_compute_dtype = param_dtype
+            if residual_compute_dtype is None:
+                amp_cfg = self.cfg.fsdp_config.get("amp_autocast", None)
+                if amp_cfg is not None and bool(amp_cfg.get("enabled", False)):
+                    residual_compute_dtype = torch_dtype_from_precision(
+                        amp_cfg.get("precision", None)
+                    )
+            if residual_compute_dtype is None:
+                residual_compute_dtype = next(
+                    (p.dtype for p in model.parameters() if p.is_floating_point()),
+                    torch.float32,
+                )
+            residual_fp32_norms = install_fp32_residual_stream(
                 model,
-                compute_dtype=param_dtype or torch.bfloat16,
+                compute_dtype=residual_compute_dtype,
                 fp32_modules=fp32_modules,
             )
         fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
@@ -135,6 +148,7 @@ class FSDP2Strategy(FSDPStrategyBase):
             reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
             fp32_modules=fp32_modules,
             fp32_mp_policy=fp32_mp_policy,
+            residual_fp32_norms=residual_fp32_norms,
         )
 
         return fsdp2_model

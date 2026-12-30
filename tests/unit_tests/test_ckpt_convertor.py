@@ -1189,3 +1189,67 @@ def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
     model_v2s = _load_model_for_conversion(model_cfg)
     assert called == ["vision2seq"]
     assert model_v2s.kind == "vision2seq"
+
+
+def test_convert_pt_to_hf_pipeline_handles_unregistered_and_omitted_model_type(
+    monkeypatch, tmp_path
+):
+    import torch
+    import transformers
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _load_model_for_conversion,
+        _prepare_model_cfg,
+        _save_hf_checkpoint,
+        _verify_openpi_rlt_conversion,
+    )
+
+    src_dir = tmp_path / "src_hf"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text('{"model_type": "qwen3_8"}\n')
+
+    class _RemoteConfig:
+        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    class _FakeAutoImageText:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            del config, kwargs
+            return torch.nn.Linear(4, 4)
+
+    monkeypatch.setattr(
+        transformers, "AutoModelForImageTextToText", _FakeAutoImageText, raising=False
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteConfig()),
+    )
+
+    for raw_model_cfg in (
+        {
+            "model_path": str(src_dir),
+            "model_type": "qwen3_8",
+            "precision": "bf16",
+            "trust_remote_code": True,
+        },
+        {
+            "model_path": str(src_dir),
+            "precision": "bf16",
+            "trust_remote_code": True,
+        },
+    ):
+        model_cfg = _prepare_model_cfg(OmegaConf.create(raw_model_cfg))
+        model = _load_model_for_conversion(model_cfg)
+        sd = model.state_dict()
+        _verify_openpi_rlt_conversion(model, model_cfg, sd, [])
+        out_dir = tmp_path / f"out_{raw_model_cfg.get('model_type', 'omitted')}"
+        cfg = OmegaConf.create(
+            {"convertor": {"torch_dtype": "bf16", "merge_lora_weighs": True}}
+        )
+        _save_hf_checkpoint(model, model_cfg, cfg, str(out_dir))
+        assert (out_dir / "config.json").is_file()
+        assert list(out_dir.glob("*.safetensors"))

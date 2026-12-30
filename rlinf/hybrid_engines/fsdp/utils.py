@@ -26,10 +26,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import functools
 import math
 import warnings
-import weakref
 from enum import Enum
 from typing import Any, ContextManager, Iterable, Optional, Union
 
@@ -490,12 +490,6 @@ _FP32_RESIDUAL_LAYER_NORM_ATTRS = (
 _FP32_RESIDUAL_FINAL_NORM_ATTRS = ("norm", "final_layernorm", "ln_f")
 _FP32_RESIDUAL_ROTARY_ATTRS = ("rotary_emb", "rotary_emb_local", "rotary_pos_emb")
 _FP32_RESIDUAL_BUILTIN_NORM_TYPES = (torch.nn.LayerNorm, torch.nn.RMSNorm)
-# Tracks hooked built-in LayerNorm / RMSNorm submodules per root model so
-# apply_fsdp2_to_model keeps their parameters in FP32 alongside the FP32
-# residual stream instead of casting their weights to bf16.
-_FP32_RESIDUAL_FP32_PARAM_NORMS: weakref.WeakKeyDictionary[
-    torch.nn.Module, set[torch.nn.Module]
-] = weakref.WeakKeyDictionary()
 
 
 def _resolve_fp32_residual_backbone(module: torch.nn.Module) -> torch.nn.Module:
@@ -547,7 +541,7 @@ def install_fp32_residual_stream(
     module: torch.nn.Module,
     compute_dtype: torch.dtype = torch.bfloat16,
     fp32_modules: Optional[Iterable[str]] = None,
-) -> None:
+) -> set[torch.nn.Module]:
     """Keep the residual stream in FP32 while running layer projections in ``compute_dtype``.
 
     Promotes token embeddings to FP32, casts transformer block norms and final
@@ -557,9 +551,13 @@ def install_fp32_residual_stream(
     ``(cos, sin)`` stay in ``compute_dtype`` without mutating module globals.
     Submodules matching ``fp32_modules`` are skipped so FP32-sharded text
     subtrees keep FP32 inputs and parameters.
+
+    Returns:
+        The set of hooked built-in ``LayerNorm`` / ``RMSNorm`` submodules whose
+        parameters should remain in FP32 under FSDP2.
     """
     if getattr(module, "_rlinf_fp32_residual_installed", False):
-        return
+        return set(getattr(module, "_rlinf_fp32_residual_builtin_norms", ()))
 
     fp32_targets = normalize_fp32_modules(
         fp32_modules,
@@ -602,6 +600,7 @@ def install_fp32_residual_stream(
         )
     )
 
+    builtin_norms: set[torch.nn.Module] = set()
     if compute_dtype != torch.float32:
         text_backbone = _resolve_fp32_residual_backbone(inner)
         found_layer_norms = 0
@@ -687,10 +686,10 @@ def install_fp32_residual_stream(
             for norm_mod in tagged_norms
             if isinstance(norm_mod, _FP32_RESIDUAL_BUILTIN_NORM_TYPES)
         }
-        if builtin_norms:
-            _FP32_RESIDUAL_FP32_PARAM_NORMS[module] = builtin_norms
 
     module._rlinf_fp32_residual_installed = True
+    module._rlinf_fp32_residual_builtin_norms = frozenset(builtin_norms)
+    return builtin_norms
 
 
 def apply_fsdp2_to_model(
@@ -702,6 +701,7 @@ def apply_fsdp2_to_model(
     reshard_after_forward: bool,
     fp32_modules: tuple[str, ...] = (),
     fp32_mp_policy: Optional[MixedPrecisionPolicy] = None,
+    residual_fp32_norms: Optional[Iterable[torch.nn.Module]] = None,
 ):
     """
     FSDP2 version of module sharding application, corresponding to FSDP1's auto_wrap_policy logic
@@ -768,7 +768,19 @@ def apply_fsdp2_to_model(
         field_name="fsdp_config.mixed_precision.fp32_modules",
     )
     matched_fp32_targets: set[str] = set()
-    residual_fp32_norms = _FP32_RESIDUAL_FP32_PARAM_NORMS.get(module, ())
+    residual_fp32_norm_set = set(residual_fp32_norms or ())
+
+    param_owners: dict[int, set[torch.nn.Module]] = {}
+    non_fp32_config_ids: set[int] = set()
+    cloned_sdpa_cfgs: dict[int, Any] = {}
+    if fp32_targets and fp32_mp_policy is not None:
+        for mod_name, sub in module.named_modules(remove_duplicate=False):
+            for param in sub.parameters(recurse=False):
+                param_owners.setdefault(id(param), set()).add(sub)
+            if not (mod_name and matches_fp32_module(mod_name, fp32_targets)):
+                sub_cfg = getattr(sub, "config", None)
+                if sub_cfg is not None:
+                    non_fp32_config_ids.add(id(sub_cfg))
 
     for name, submodule in module.named_modules():
         if not name:
@@ -780,11 +792,32 @@ def apply_fsdp2_to_model(
         ]
         matched_fp32_targets.update(matched_here)
         is_fp32_root = bool(matched_here)
-        is_residual_fp32_norm = submodule in residual_fp32_norms
-        if is_fp32_root and fp32_mp_policy is not None:
+        is_in_fp32 = bool(fp32_targets) and matches_fp32_module(name, fp32_targets)
+        is_residual_fp32_norm = submodule in residual_fp32_norm_set
+        if is_in_fp32 and fp32_mp_policy is not None:
             sub_cfg = getattr(submodule, "config", None)
             if sub_cfg is not None:
-                sub_cfg._attn_implementation = "sdpa"
+                cfg_id = id(sub_cfg)
+                if cfg_id in non_fp32_config_ids:
+                    cloned = cloned_sdpa_cfgs.get(cfg_id)
+                    if cloned is None:
+                        cloned = copy.copy(sub_cfg)
+                        cloned._attn_implementation = "sdpa"
+                        cloned_sdpa_cfgs[cfg_id] = cloned
+                    submodule.config = cloned
+                else:
+                    sub_cfg._attn_implementation = "sdpa"
+        if is_fp32_root and fp32_mp_policy is not None:
+            subtree_mods = set(submodule.modules())
+            for param in submodule.parameters():
+                if param_owners.get(id(param), set()) - subtree_mods:
+                    raise ValueError(
+                        f"fsdp_config.mixed_precision.fp32_modules target {name!r} "
+                        "cannot be sharded separately under FSDP2 because it shares "
+                        "tied parameters with modules outside its subtree. Use "
+                        "actor.use_fp32_head=True for FP32 LM-head computation or "
+                        "untie weights."
+                    )
             _wrap_fp32_disable_autocast(submodule)
         elif is_residual_fp32_norm:
             _wrap_fp32_disable_autocast(submodule)
@@ -799,9 +832,7 @@ def apply_fsdp2_to_model(
             or is_fp32_root
             or is_residual_fp32_norm
         ):
-            use_fp32 = fp32_mp_policy is not None and matches_fp32_module(
-                name, fp32_targets
-            )
+            use_fp32 = fp32_mp_policy is not None and is_in_fp32
             if use_fp32:
                 module_tag = "fp32"
             elif is_residual_fp32_norm:
@@ -828,7 +859,7 @@ def apply_fsdp2_to_model(
             else torch.float32,
             cast_forward_inputs=True,
         )
-        if residual_fp32_norms
+        if residual_fp32_norm_set
         else None
     )
 

@@ -274,8 +274,9 @@ class FSDPModelManager:
             trust_remote_code=True,
             attn_implementation=resolve_attn_implementation(),
         )
-        fp32_modules = tuple(
-            cfg.fsdp_config.get("mixed_precision", {}).get("fp32_modules", None) or ()
+        fp32_modules = normalize_fp32_modules(
+            cfg.fsdp_config.get("mixed_precision", {}).get("fp32_modules", None),
+            field_name="fsdp_config.mixed_precision.fp32_modules",
         )
         vision_cfg = getattr(model_config, "vision_config", None)
         if vision_cfg is not None and any(

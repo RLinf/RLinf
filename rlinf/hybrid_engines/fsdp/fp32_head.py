@@ -200,34 +200,14 @@ def _chunked_fp32_logprobs_no_grad(
         return log_probs
 
 
-def _extract_hidden_states(output: Any) -> torch.Tensor:
-    """Extract the ``[batch, seq, hidden]`` tensor from a backbone forward output."""
-    if torch.is_tensor(output):
-        return output
-    last_hidden = getattr(output, "last_hidden_state", None)
-    if torch.is_tensor(last_hidden):
-        return last_hidden
-    if isinstance(output, (tuple, list)) and output and torch.is_tensor(output[0]):
-        return output[0]
-    raise TypeError(
-        "actor.use_fp32_head=True expects backbone output to be a Tensor or expose "
-        f"`last_hidden_state` / `tuple[0]`, got {type(output).__name__}."
-    )
-
-
-def validate_fp32_head_model(
-    model: torch.nn.Module,
-) -> tuple[torch.nn.Module, torch.nn.Module]:
-    """Validate and return ``(backbone, lm_head)`` for chunked FP32 head execution."""
-    backbone = getattr(model, "model", None)
+def validate_fp32_head_model(model: torch.nn.Module) -> torch.nn.Module:
+    """Validate and return ``lm_head`` for chunked FP32 head execution."""
     get_head = getattr(model, "get_output_embeddings", None)
     lm_head = get_head() if callable(get_head) else None
-    if not isinstance(backbone, torch.nn.Module) or not isinstance(
-        lm_head, torch.nn.Module
-    ):
+    if not isinstance(lm_head, torch.nn.Module):
         raise ValueError(
-            "actor.use_fp32_head=True requires the model to expose both `.model` "
-            "and `get_output_embeddings()`."
+            "actor.use_fp32_head=True requires the model to expose "
+            "`get_output_embeddings()` returning an nn.Module."
         )
     if getattr(lm_head, "weight", None) is None:
         raise ValueError(
@@ -237,24 +217,30 @@ def validate_fp32_head_model(
         raise ValueError(
             "actor.use_fp32_head=True does not support an lm_head with bias."
         )
-    return backbone, lm_head
-
-
-def _unwrap_fp32_head_output(raw_out: Any) -> torch.Tensor:
-    """Locate the packed FP32 head tensor returned through the root forward."""
-    if torch.is_tensor(raw_out):
-        return raw_out
-    logits_attr = getattr(raw_out, "logits", None)
-    if torch.is_tensor(logits_attr):
-        return logits_attr
-    if isinstance(raw_out, dict) and torch.is_tensor(raw_out.get("logits")):
-        return raw_out["logits"]
-    if isinstance(raw_out, (tuple, list)) and raw_out and torch.is_tensor(raw_out[0]):
-        return raw_out[0]
-    raise RuntimeError(
-        "actor.use_fp32_head=True failed to receive chunked FP32 head outputs "
-        f"from {type(raw_out).__name__}."
-    )
+    if (
+        getattr(lm_head, "lora_A", None) is not None
+        or getattr(lm_head, "base_layer", None) is not None
+    ):
+        raise ValueError(
+            "actor.use_fp32_head=True does not support a LoRA-wrapped lm_head."
+        )
+    cfg = getattr(model, "config", None)
+    for sub_cfg in (cfg, getattr(cfg, "text_config", None)):
+        if sub_cfg is None:
+            continue
+        softcap = getattr(sub_cfg, "final_logit_softcapping", None)
+        if softcap is not None and float(softcap) != 0.0:
+            raise ValueError(
+                "actor.use_fp32_head=True does not support models with "
+                f"final_logit_softcapping={softcap!r}."
+            )
+        logit_scale = getattr(sub_cfg, "logit_scale", None)
+        if logit_scale is not None and float(logit_scale) != 1.0:
+            raise ValueError(
+                "actor.use_fp32_head=True does not support models with "
+                f"logit_scale={logit_scale!r}."
+            )
+    return lm_head
 
 
 def forward_chunked_fp32_head(
@@ -275,9 +261,13 @@ def forward_chunked_fp32_head(
 
     Avoids materializing ``[batch, seq_len, vocab_size]`` logits for both
     padded and packed (``enable_dynamic_batch_size``) batches across training
-    and inference/recompute passes. Backbone hidden states are captured via a
-    forward hook and projected in chunks inside the ``lm_head`` forward hook so
-    FSDP2 root unsharding and post-backward hook registration stay intact.
+    and inference/recompute passes. Hidden states are captured directly from
+    ``lm_head``'s input pre-hook (without assuming a ``.model`` backbone
+    attribute), projected in FP32 chunks inside ``lm_head``'s ``prepend=True``
+    post-hook so ``lm_head`` FSDP2 hooks run on the chunked output, intercepted
+    after ``lm_head``'s FSDP2 post-forward so HF ``model.forward()`` only sees
+    a zero-element logits tensor, and restored at the root ``prepend=True``
+    post-hook so root FSDP2 post-forward hooks attach cleanly.
 
     Args:
         model: Root causal LM / VLM (optionally FSDP2-wrapped).
@@ -306,40 +296,68 @@ def forward_chunked_fp32_head(
         ``calculate_entropy=False``), and ``[N, K]`` (or ``None`` when
         ``head_ids is None``).
     """
-    backbone, lm_head = validate_fp32_head_model(model)
+    lm_head = validate_fp32_head_model(model)
     call_inputs = dict(model_inputs)
     call_inputs["use_cache"] = False
 
     captured_hidden: list[torch.Tensor] = []
+    captured_empty_meta: list[tuple[torch.Size, torch.dtype]] = []
+    captured_vocab_size: list[int] = []
+    captured_packed: list[torch.Tensor] = []
     head_hook_ran = False
 
-    def _capture_backbone(_module, _args, output):
-        captured_hidden.append(_extract_hidden_states(output))
-
-    def _slice_empty_lm_head_input(_module, args):
-        # Guarantee lm_head never materializes [B, S, V] / [N, V] logits even
-        # on models whose forward() ignores logits_to_keep or flattens hidden states.
-        if args and torch.is_tensor(args[0]) and args[0].ndim >= 2:
-            seq_dim = args[0].ndim - 2
-            if args[0].shape[seq_dim] > 0:
-                return (args[0].narrow(seq_dim, 0, 0), *args[1:])
-        return None
+    def _capture_and_slice_lm_head_input(_module, args):
+        # Capture the un-sliced hidden states directly at lm_head entry (works
+        # for standard HF models, PeftModel, and .transformer/.gpt_neox
+        # backbones), then pass a 0-length slice so lm_head never materializes
+        # [B, S, V] / [N, V] logits.
+        if not args or not torch.is_tensor(args[0]) or args[0].ndim < 2:
+            raise TypeError(
+                "actor.use_fp32_head=True expects lm_head input to be a Tensor "
+                "with ndim >= 2."
+            )
+        raw_hidden = args[0]
+        captured_hidden.append(raw_hidden)
+        seq_dim = raw_hidden.ndim - 2
+        empty_in = (
+            raw_hidden.narrow(seq_dim, 0, 0)
+            if raw_hidden.shape[seq_dim] > 0
+            else raw_hidden
+        )
+        captured_empty_meta.append((empty_in.shape, empty_in.dtype))
+        return (empty_in, *args[1:])
 
     def _chunked_head_hook(_module, _args, _output):
         nonlocal head_hook_ran
         head_hook_ran = True
         if not captured_hidden:
             raise RuntimeError(
-                "actor.use_fp32_head=True did not capture backbone hidden states "
+                "actor.use_fp32_head=True did not capture hidden states "
                 "before lm_head executed."
             )
         hidden = captured_hidden.pop()
+        if hidden.ndim == 2:
+            input_ids = call_inputs.get("input_ids")
+            if (
+                torch.is_tensor(input_ids)
+                and input_ids.ndim == 2
+                and hidden.shape[0] == input_ids.shape[0] * input_ids.shape[1]
+            ):
+                hidden = hidden.view(
+                    input_ids.shape[0], input_ids.shape[1], hidden.shape[-1]
+                )
+            else:
+                raise ValueError(
+                    "actor.use_fp32_head=True received 2D lm_head hidden states "
+                    f"of shape {tuple(hidden.shape)} that cannot be reshaped to "
+                    "match input_ids."
+                )
         lm_weight = lm_head.weight
+        captured_vocab_size.append(int(lm_weight.shape[0]))
         dev = hidden.device
 
         # Pack [sel_lp, (sel_ent), (sel_topk...)] into a single contiguous FP32
-        # tensor so both FSDP2 post-forward hooks and HF model forwards that
-        # call ``logits = logits.float()`` on lm_head outputs work seamlessly.
+        # tensor so FSDP2 post-forward hooks attach cleanly.
         with _disable_autocast(dev):
             if batch_indices.numel() == 0:
                 k = (
@@ -406,15 +424,42 @@ def forward_chunked_fp32_head(
             # post-forward hooks never register on view tensors.
             return torch.cat(parts, dim=-1)
 
-    # Call the root module so FSDP2 unshards root-level parameters (final
-    # norm and lm_head) and attaches pre-/post-backward hooks to the returned
-    # chunked logprob tensor, while never allocating [B, S, V] logits.
-    # Register _chunked_head_hook with prepend=True so it runs before FSDP2's
-    # _post_forward when lm_head is itself an FSDPModule (keeping lm_head.weight
-    # unsharded and letting FSDP2 attach backward hooks to the chunked outputs).
-    backbone_hook = backbone.register_forward_hook(_capture_backbone)
-    head_pre_hook = lm_head.register_forward_pre_hook(_slice_empty_lm_head_input)
+    def _intercept_post_fsdp_head_output(_module, _args, output):
+        # Runs after lm_head's FSDP2 _post_forward (if lm_head is an FSDPModule)
+        # so ``output`` already carries lm_head's post-backward hook. Hand HF's
+        # model.forward() a harmless 0-element logits tensor so post-head model
+        # code cannot inspect or mutate the packed FP32 outputs.
+        captured_packed.append(output)
+        empty_shape, empty_dtype = captured_empty_meta.pop()
+        vocab_size = captured_vocab_size.pop()
+        return output.new_empty((*empty_shape[:-1], vocab_size), dtype=empty_dtype)
+
+    def _restore_packed_for_root_fsdp(_module, _args, _output):
+        # Runs before root FSDP2 _post_forward so the root module attaches its
+        # post-backward hook directly to the packed FP32 tensor.
+        if captured_packed:
+            return captured_packed[-1]
+        return None
+
+    # Hook execution order:
+    # 1. lm_head pre-hook (prepend=True): capture full hidden, narrow input to 0.
+    # 2. lm_head FSDP2 _pre_forward -> lm_head.forward(empty).
+    # 3. lm_head post-hook (prepend=True): compute packed FP32 head outputs while
+    #    lm_head.weight is unsharded.
+    # 4. lm_head FSDP2 _post_forward (if sharded): wrap packed with post-backward hook.
+    # 5. lm_head post-hook (prepend=False): stash wrapped packed, return 0-element
+    #    logits tensor to HF model.forward().
+    # 6. root post-hook (prepend=True): hand stashed packed to root FSDP2 _post_forward.
+    head_pre_hook = lm_head.register_forward_pre_hook(
+        _capture_and_slice_lm_head_input, prepend=True
+    )
     head_hook = lm_head.register_forward_hook(_chunked_head_hook, prepend=True)
+    head_post_hook = lm_head.register_forward_hook(
+        _intercept_post_fsdp_head_output, prepend=False
+    )
+    root_post_hook = model.register_forward_hook(
+        _restore_packed_for_root_fsdp, prepend=True
+    )
     offload_ctx = (
         activation_offload_context
         if activation_offload_context is not None
@@ -424,15 +469,16 @@ def forward_chunked_fp32_head(
         with amp_context, offload_ctx:
             raw_out = model(**call_inputs)
     finally:
-        backbone_hook.remove()
         head_pre_hook.remove()
         head_hook.remove()
+        head_post_hook.remove()
+        root_post_hook.remove()
 
-    if not head_hook_ran:
+    if not head_hook_ran or not torch.is_tensor(raw_out):
         raise RuntimeError(
             "actor.use_fp32_head=True did not trigger lm_head during model forward."
         )
-    packed = _unwrap_fp32_head_output(raw_out)
+    packed = raw_out
     sel_lp = packed[:, 0]
     col = 1
     sel_ent: Optional[torch.Tensor] = None

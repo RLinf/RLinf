@@ -177,7 +177,7 @@ def _prepare_model_cfg(model_cfg: DictConfig) -> DictConfig:
     if model_type is None:
         return model_cfg
 
-    if SupportedModel(model_type) == SupportedModel.DREAMZERO:
+    if str(model_type) == SupportedModel.DREAMZERO.value:
         from rlinf.models.embodiment.dreamzero.dreamzero_config import (
             validate_dreamzero_sft_model_cfg,
         )
@@ -199,7 +199,7 @@ def _verify_openpi_rlt_conversion(
     checkpoint_state_dict: Mapping,
     missing_keys: list[str],
 ) -> None:
-    if SupportedModel(model_cfg.get("model_type", "")) != SupportedModel.OPENPI:
+    if str(model_cfg.get("model_type", "")) != SupportedModel.OPENPI.value:
         return
     if not _openpi_use_rlt(model_cfg):
         return
@@ -295,7 +295,7 @@ def _save_hf_checkpoint(
         print(f"Saving weights with torch_dtype={save_dtype}")
         model = model.to(dtype=save_dtype)
 
-    model_save_helper_func = get_model_save_helper(model_cfg.model_type)
+    model_save_helper_func = get_model_save_helper(model_cfg.get("model_type", None))
     helper_kwargs: dict = {"model": model}
     if save_dtype is not None:
         helper_kwargs["save_torch_dtype"] = save_dtype
@@ -340,9 +340,10 @@ def _save_hf_checkpoint(
 
 def _load_model_for_conversion(model_cfg: DictConfig):
     """Build the model skeleton for FSDP-to-HF conversion, falling back to HF AutoModel."""
-    model = get_model(model_cfg)
-    if model is not None:
-        return model
+    if model_cfg.get("model_type", None) is not None:
+        model = get_model(model_cfg)
+        if model is not None:
+            return model
 
     from transformers import AutoConfig, AutoModelForCausalLM
 
