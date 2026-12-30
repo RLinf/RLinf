@@ -6,9 +6,10 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-用 RLinf 复现 RUA-R1 的两阶段训练，从 Qwen3.8-27B 开始，先用 5 个仿真器训练，再扩展到 7 个。
+RUA-R1 从 Qwen3.8-27B 出发，在**多个异构仿真器**中联合训练同一个 policy。<br>
+训练采用**纯在线强化学习**，不使用机器人示范数据，也不针对具体任务做监督微调（SFT）。
 
-[快速开始](#快速开始) &emsp; [论文](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.zh-CN.md) &emsp; [English](README.md)
+[用 RLinf 训练](#快速开始) &emsp; [论文](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.zh-CN.md) &emsp; [English](README.md)
 
 </div>
 
@@ -16,7 +17,7 @@
 
 ## 论文结果
 
-我们在 7 个仿真器的 13,890 个场景中用在线强化学习训练 RUA-R1，无需机器人示范数据或监督微调。跨仿真器训练提高了样本效率，也让模型更能适应新场景和新机器人。
+Stage 1 使用 5 个仿真器，Stage 2 扩展到 7 个，共覆盖 13,890 个场景。各仿真器的回合耗时差异很大，RLinf 通过采样配额控制各仿真器在每批训练数据中的样本占比。
 
 - **样本效率**　在 LIBERO 上达到 85% 的在线成功率，单独训练需要 5.73 万个有效回合，联合 5 个仿真器训练只需 2.47 万个 LIBERO 回合，样本效率是前者的 **2.3&nbsp;倍**。
 - **跨域泛化**　在三个共有套件上，LIBERO 与 LIBERO-PRO 的成功率差距从 8.2 个百分点（只用 LIBERO 训练）降至 2.7 个百分点（Stage 2），缩小约 **68%**。
@@ -48,6 +49,8 @@
 | [5-Sim](examples/agent/rpent/README.zh-CN.md#仿真器数量消融实验) | 104 | 39.3k | 95.3% | 89.5% | −5.8 |
 | [5-Sim](examples/agent/rpent/README.zh-CN.md#仿真器数量消融实验) | 130 | 49.1k | 98.7% | 89.7% | −9.0 |
 | [7-Sim](examples/agent/rpent/README.zh-CN.md#stage-2) | 200 | 69.3k | 93.3% | 90.7% | −2.7 |
+
+训练 65 步后，1-Sim 和 5-Sim 在这三个 LIBERO 套件上的成功率接近。在 LIBERO-PRO 上，5-Sim 抓空后最终完成任务的比例更高，每回合平均生成的 token 也更少（[论文第 5.3 节](https://arxiv.org/html/2612.41437v2#S5.SS3)）。
 
 训练回合数只统计筛选后参与模型更新的 LIBERO 回合。7-Sim 还加入了 LIBERO-10，并按难度采样（Frontier Sampling）。
 

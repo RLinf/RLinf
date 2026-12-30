@@ -6,9 +6,10 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-Train RUA-R1 with RLinf, starting from Qwen3.8-27B in five simulators and continuing in seven.
+RUA-R1 is a single policy trained across **heterogeneous simulators** with **pure online RL**.<br>
+We start from Qwen3.8-27B with no robot demonstrations or task-specific SFT.
 
-[Quick Start](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
+[Train with RLinf](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -16,7 +17,7 @@ Train RUA-R1 with RLinf, starting from Qwen3.8-27B in five simulators and contin
 
 ## Paper Results
 
-RUA-R1 learned to manipulate objects through online RL across 13,890 scenarios in seven simulators, without robot demonstrations or supervised fine-tuning. Training across simulators improved sample efficiency and helped the policy transfer to new settings and robots.
+Training spans 13,890 scenarios across five simulators in Stage 1 and seven in Stage 2. Episode durations vary widely, so RLinf sets a sampling quota for each simulator to keep faster ones from dominating the training data.
 
 - **Sample efficiency** · Training across five simulators cut the effective LIBERO episodes needed to reach 85% online success from 57.3k with LIBERO alone to 24.7k, a **2.3×** gain.
 - **Generalization** · Across three shared suites, the success rate gap between LIBERO and LIBERO-PRO fell from 8.2 percentage points with LIBERO alone to 2.7 in Stage 2, a reduction of about **68%**.
@@ -48,6 +49,8 @@ Table 4 compares Spatial, Object and Goal only (150 LIBERO and 590 LIBERO-PRO ep
 | [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 104 | 39.3k | 95.3% | 89.5% | −5.8 |
 | [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 130 | 49.1k | 98.7% | 89.7% | −9.0 |
 | [7-Sim](examples/agent/rpent/README.md#stage-2) | 200 | 69.3k | 93.3% | 90.7% | −2.7 |
+
+After 65 updates, 1-Sim and 5-Sim had similar success rates on these three LIBERO suites. On LIBERO-PRO, 5-Sim completed tasks more often after a missed grasp and generated fewer tokens per episode on average ([Section 5.3](https://arxiv.org/html/2612.41437v2#S5.SS3)).
 
 Episode counts include only LIBERO rollouts that contributed to training after filtering. The 7-Sim run also adds LIBERO-10 and uses frontier sampling.
 
