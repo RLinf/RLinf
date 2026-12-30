@@ -22,10 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
 from rlinf.scheduler.connection.http import HTTPServer
@@ -44,8 +44,6 @@ class EnvServerShardWorker(Worker):
         super().__init__()
         self._shard_spec = dict(shard_spec)
         self._server: Any = None
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
 
     def start_shard(self) -> dict[str, Any]:
         """Start the local :class:`EnvServer` shard and return its hosted env descriptors."""
@@ -67,12 +65,7 @@ class EnvServerShardWorker(Worker):
         total_shards = self._world_size
         base_seed_offset = int(spec["seed_offset"]) + self._rank * envs_per_shard
         total_procs = total_shards * envs_per_shard
-        sandbox_cfg = spec.get("sandbox")
-        sb = (
-            SandboxRegistry.from_config(sandbox_cfg)
-            if isinstance(sandbox_cfg, Mapping)
-            else None
-        )
+        sb = SandboxRegistry.deserialize_blueprints(spec.get("sandbox"))
         raw_env_cfg = spec.get("env_cfg")
         env_cfg = (
             _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
@@ -98,6 +91,8 @@ class EnvServerShardWorker(Worker):
             sandbox=sb,
             dir=spec["dir"],
             warm_size=int(spec["warm_size"]),
+            warm_background=spec.get("warm_background", False),
+            warm_concurrency=spec.get("warm_concurrency"),
             env_cfg=env_cfg,
             compression=spec["compression"],
             device=shard_device,
@@ -110,45 +105,17 @@ class EnvServerShardWorker(Worker):
             ),
             wrappers=wrappers,
         )
-        loop = asyncio.new_event_loop()
-        ready = threading.Event()
-
-        def _run_loop() -> None:
-            asyncio.set_event_loop(loop)
-            ready.set()
-            loop.run_forever()
-
-        thread = threading.Thread(
-            target=_run_loop,
-            name=f"rlinf-env-shard-{self._rank}",
-            daemon=True,
-        )
-        thread.start()
-        ready.wait()
-        start_fut = asyncio.run_coroutine_threadsafe(server.start(), loop)
-        try:
-            start_fut.result()
-        except BaseException:
-            start_fut.cancel()
-            with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(server.close(), loop).result(
-                    timeout=15.0
-                )
-            with contextlib.suppress(Exception):
-                loop.call_soon_threadsafe(loop.stop)
-            thread.join(timeout=3.0)
-            if not thread.is_alive() and not loop.is_closed():
-                with contextlib.suppress(Exception):
-                    loop.close()
-            raise
-
+        server.start_background(thread_name=f"rlinf-env-shard-{self._rank}")
         self._server = server
-        self._loop = loop
-        self._thread = thread
 
         node_ip = SocketStreamIO.resolve_local_ip(self._worker_info.node_ip)
-        port = int(server.url.rsplit(":", 1)[1])
-        advertised_url = f"http://{node_ip}:{port}"
+        host_part = (
+            f"[{node_ip}]"
+            if ":" in node_ip and not node_ip.startswith("[")
+            else node_ip
+        )
+        port = urlsplit(server.url).port
+        advertised_url = f"http://{host_part}:{port}"
         return {
             "rank": self._rank,
             "url": advertised_url,
@@ -177,24 +144,9 @@ class EnvServerShardWorker(Worker):
     def stop_shard(self) -> None:
         """Close the local :class:`EnvServer` shard and stop its event loop."""
         server = self._server
-        loop = self._loop
-        thread = self._thread
         self._server = None
-        self._loop = None
-        self._thread = None
-        if server is not None and loop is not None and not loop.is_closed():
-            with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(server.close(), loop).result(
-                    timeout=15.0
-                )
-        if loop is not None and not loop.is_closed():
-            with contextlib.suppress(Exception):
-                loop.call_soon_threadsafe(loop.stop)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=3.0)
-        if loop is not None and not loop.is_closed():
-            with contextlib.suppress(Exception):
-                loop.close()
+        if server is not None:
+            server.stop_background(timeout_s=15.0)
 
 
 class ClusterShardManager:

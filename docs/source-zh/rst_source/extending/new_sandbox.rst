@@ -47,7 +47,10 @@
      - 在沙箱内拉起整个 ``Env`` 或 ``VectorEnv`` 并返回代理句柄（参考 ``ProcessSandbox``）。
    * - ``pause`` / ``resume``
      - 可选
-     - 在推理采样与训练更新之间挂起或恢复运行时。
+     - 在 rollout 与训练更新之间挂起或恢复运行时。
+   * - ``endpoints`` / ``is_recyclable()``
+     - 可选
+     - 映射 ``ports`` 时填充 ``self.endpoints``\ （``{port_name: host:port}``）；若服务实例被写脏后不应回收到预热池，让 ``is_recyclable()`` 返回 ``False``。
 
 实现示例
 --------
@@ -85,7 +88,7 @@
 --------
 
 1. 启动任何环境实例前，RLinf 先调用 ``probe()`` 确认宿主机支持情况并校验运行模式是否匹配。
-2. 对于注入式环境（如 ``ShellEnv`` 或自定义 ``SandboxedEnv`` 子类），``EnvServer`` 通过 ``start(manifest, spec)`` 启动预热或独占沙箱，并在实例化环境时自动绑定 ``self.sandbox``。
+2. 对于注入式环境（``AgentEnv`` 或 ``SandboxedEnv``），``EnvServer`` 调用 ``start(manifest, spec)`` 并在初始化前自动绑定沙箱句柄。
 3. 对于整环境托管型沙箱（如 ``ProcessSandbox``），``EnvServer`` 调用 ``host_env(env_fn, ...)`` 在沙箱内运行整个 ``Env`` 或 ``VectorEnv``。
 4. 会话结束或服务关闭时，``EnvServer`` 会将健康且可复用的沙箱重置后放回预热池，否则直接关闭释放。
 
