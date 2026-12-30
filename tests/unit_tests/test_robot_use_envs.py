@@ -29,7 +29,6 @@ import sys
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -768,18 +767,6 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
     monkeypatch.setattr(Path, "write_text", _ro_write)
     create_curobo_configs(str(tmp_path))
 
-    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
-    proc._num_envs = 2
-    proc._task_config = {"max_episode_steps": 100}
-    proc._enable_depth_tools = True
-    proc._overlay_coord_ruler = True
-    proc._png_compress_level = 1
-    proc._png_executor = ThreadPoolExecutor(max_workers=2)
-    proc._init_slot_tracking()
-
-    # ready() returns True (not None).
-    assert proc.ready() is True
-
     img = np.full((32, 32, 3), 80, dtype=np.uint8)
     depth = np.full((32, 32), 1.0, dtype=np.float32)
     K = np.array([[20.0, 0.0, 16.0], [0.0, 20.0, 16.0], [0.0, 0.0, 1.0]])
@@ -852,7 +839,16 @@ def test_robodojo_process_helpers_ready_and_done_slot_guard(
         def close(self, clear_cache=True):
             del clear_cache
 
-    proc.cohort = FakeCohort()
+    proc = RoboDojoCohortProcess(
+        task_config={"max_episode_steps": 100},
+        num_envs=2,
+        enable_depth_tools=True,
+        overlay_coord_ruler=True,
+        png_compress_level=1,
+        cohort=FakeCohort(),
+    )
+    # ready() returns True (not None).
+    assert proc.ready() is True
     r0 = proc.reset_macro([0, 0], encode_png_compress_level=1)
     assert len(r0) == 2
     assert r0[0]["budget_left_pct"] == 100
@@ -1298,26 +1294,29 @@ def test_robodojo_pool_start_racing_astop_does_not_leak_actors(monkeypatch):
 
 def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
     """close() terminates a hung child immediately without blocking on _rpc_lock
-    or closing conn out from under the active _call() thread."""
+    or closing conn out from under the active _call() thread, and cancels the
+    exit finalizer once the active borrow releases."""
     from multiprocessing.connection import Pipe
+
+    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
 
     parent_conn, child_conn = Pipe()
     proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30.0)"],
         start_new_session=True,
     )
+    sock_path = tmp_path / "unused.sock"
     client = SubprocessCohortClient.__new__(SubprocessCohortClient)
     client._task_name = "stack_bowls"
     client._startup_timeout_s = 30.0
     client._request_timeout_s = 30.0
     client._warmed_up = True
     client._rpc_lock = threading.Lock()
-    client._state_lock = threading.Lock()
-    client._closed = False
-    client._closing = False
-    client._proc = proc
-    client._conn = parent_conn
-    client._sock_path = tmp_path / "unused.sock"
+    client._sock_path = sock_path
+    client._handles = _ChildHandles(sock_path)
+    client._handles.attach_finalizer(client)
+    client._handles.set_proc(proc)
+    client._handles.set_conn(parent_conn)
 
     call_errors: list[BaseException] = []
 
@@ -1349,6 +1348,8 @@ def test_subprocess_cohort_close_unblocks_hung_call_immediately(tmp_path: Path):
         worker_thread.join(timeout=2.0)
         assert not worker_thread.is_alive()
         assert parent_conn.closed
+        assert client._handles._finalizer is None
+        assert client._handles._conn is None
         assert len(call_errors) == 1 and isinstance(call_errors[0], CohortProcessError)
     finally:
         if proc.poll() is None:
@@ -1526,8 +1527,8 @@ def test_cohort_pool_concurrency_retry_and_shielded_boot():
             pool=slow_pool,
         )
         try:
-            t_a = asyncio.create_task(env_a._ensure_pool_started())
-            t_b = asyncio.create_task(env_b._ensure_pool_started())
+            t_a = asyncio.create_task(env_a.pool.start())
+            t_b = asyncio.create_task(env_b.pool.start())
             await asyncio.sleep(0.03)
             t_a.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -1620,7 +1621,7 @@ def test_robodojo_pool_non_uniform_task_cohort_counts():
             actor_factory=_factory,
         )
         try:
-            await env._ensure_pool_started()
+            await env.pool.start()
             assert len(spawned) == 16
             assert Counter(t for t, _ in spawned) == Counter(counts)
             assert {t for t, g in spawned if g == 0} == set(tasks)
@@ -1643,9 +1644,8 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
     repo_root = Path(__file__).resolve().parents[2]
     child_code = (
         "import time\n"
-        "from rlinf.envs.robot_use.robodojo.process import "
-        "_register_hang_dump_signal_handler\n"
-        "_register_hang_dump_signal_handler()\n"
+        "from rlinf.envs.sandbox.base import ProcessGroupMixin\n"
+        "ProcessGroupMixin.register_hang_dump_signal_handler()\n"
         "def _fake_hung_step_macro():\n"
         "    print('READY', flush=True)\n"
         "    time.sleep(30.0)\n"
@@ -1664,26 +1664,30 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
         ready_line = proc.stdout.readline().strip()
         assert ready_line == "READY", f"Child failed to start: {proc.stderr.read()}"
 
+        from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+
+        sock_path = tmp_path / "unused.sock"
         client = SubprocessCohortClient.__new__(SubprocessCohortClient)
         client._task_name = "stack_blocks_by_language"
         client._startup_timeout_s = 0.05
         client._request_timeout_s = 0.05
         client._warmed_up = True
         client._rpc_lock = threading.Lock()
-        client._state_lock = threading.Lock()
-        client._closed = False
-        client._proc = proc
-        client._sock_path = tmp_path / "unused.sock"
+        client._sock_path = sock_path
+        client._handles = _ChildHandles(sock_path)
+        client._handles.attach_finalizer(client)
+        client._handles.set_proc(proc)
         fake_conn = MagicMock()
         fake_conn.poll.return_value = False
-        client._conn = fake_conn
+        client._handles.set_conn(fake_conn)
 
         with pytest.raises(CohortProcessError, match=r"timed out.*step_macro\(\)"):
             client._call("step_macro", [])
 
-        assert client._closed is True
-        assert client._proc is None
-        assert client._conn is None
+        assert client._handles.is_closed is True
+        assert client._handles._proc is None
+        assert client._handles._conn is None
+        assert client._handles._finalizer is None
         assert proc.poll() is not None
         stderr_out = proc.stderr.read()
         assert "_fake_hung_step_macro" in stderr_out, (
@@ -1702,19 +1706,21 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
 def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
     tmp_path: Path,
 ):
+    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
+
+    sock_path = tmp_path / "unused.sock"
     client = SubprocessCohortClient.__new__(SubprocessCohortClient)
     client._task_name = "stack_blocks_by_language"
     client._startup_timeout_s = 1200.0
     client._request_timeout_s = 180.0
     client._warmed_up = False
     client._rpc_lock = threading.Lock()
-    client._state_lock = threading.Lock()
-    client._closed = False
-    client._sock_path = tmp_path / "unused.sock"
+    client._sock_path = sock_path
+    client._handles = _ChildHandles(sock_path)
 
     fake_proc = MagicMock()
     fake_proc.poll.return_value = None
-    client._proc = fake_proc
+    client._handles.set_proc(fake_proc)
 
     seen_poll_timeouts: list[float] = []
     responses = iter(
@@ -1741,7 +1747,7 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_and_ready_true(
         def close(self) -> None:
             pass
 
-    client._conn = _FakeConn()
+    client._handles.set_conn(_FakeConn())
 
     # ready() returns True when worker returns True.
     assert client.ready() is True
@@ -2266,18 +2272,20 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
     ) == {"error": "zoom_crop_disabled"}
 
     # RoboDojoCohortProcess enforces enable_zoom_crop=False at runtime.
-    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
-    proc._num_envs = 1
-    proc._task_config = {"max_episode_steps": 100}
-    proc._enable_depth_tools = True
-    proc._enable_zoom_crop = False
-    proc._overlay_coord_ruler = True
-    proc._png_compress_level = 1
-    proc._init_slot_tracking()
+    proc = RoboDojoCohortProcess(
+        task_config={"max_episode_steps": 100},
+        num_envs=1,
+        enable_depth_tools=True,
+        enable_zoom_crop=False,
+        overlay_coord_ruler=True,
+        png_compress_level=1,
+        cohort=SimpleNamespace(close=lambda _clear=True: None),
+    )
     proc._slot_rgb[0] = {"head": np.zeros((32, 32, 3), dtype=np.uint8)}
     assert proc.query_slot(
         0, {"tool": "zoom_crop", "camera": "head", "bbox": [0, 0, 500, 500]}
     ) == {"error": "zoom_crop_disabled"}
+    proc.close(False)
 
     # RoboDojoRobotUseEnv forwards enable_zoom_crop=False into its shared pool.
     env = RoboDojoRobotUseEnv(
@@ -2336,54 +2344,60 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
 
 
 def test_robodojo_progress_score_prefers_get_score_and_warns_once_on_error(caplog):
-    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
-    proc._num_envs = 2
-    proc._warned_progress_score_error = False
-
     # Prefers public get_score() (which applies success gating) over _score_for_env(_, 1.0).
     rm_public = MagicMock()
     rm_public.get_score.return_value = [25.0, 100.0]
     rm_public._score_for_env.side_effect = lambda _i, _r: 100.0
-    proc.cohort = SimpleNamespace(
-        _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_public))
+    proc = RoboDojoCohortProcess(
+        task_config={"max_episode_steps": 100},
+        num_envs=2,
+        cohort=SimpleNamespace(
+            _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_public)),
+            close=lambda _clear=True: None,
+        ),
     )
-    assert proc._read_progress_scores() == [0.25, 1.0]
-    rm_public._score_for_env.assert_not_called()
+    try:
+        assert proc._read_progress_scores() == [0.25, 1.0]
+        rm_public._score_for_env.assert_not_called()
 
-    # Logs a one-time warning when get_score() raises unexpectedly.
-    rm_broken = MagicMock()
-    rm_broken.get_score.side_effect = RuntimeError("upstream signature changed")
-    proc.cohort = SimpleNamespace(
-        _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_broken))
-    )
-    with caplog.at_level("WARNING", logger="rlinf.envs.robot_use.robodojo.process"):
-        assert proc._read_progress_scores() == [0.0, 0.0]
-        assert proc._read_progress_scores() == [0.0, 0.0]
-    warn_msgs = [r.message for r in caplog.records if "get_score()" in r.message]
-    assert len(warn_msgs) == 1
+        # Logs a one-time warning when get_score() raises unexpectedly.
+        rm_broken = MagicMock()
+        rm_broken.get_score.side_effect = RuntimeError("upstream signature changed")
+        proc.cohort = SimpleNamespace(
+            _backend=SimpleNamespace(env=SimpleNamespace(reward_manager=rm_broken)),
+            close=lambda _clear=True: None,
+        )
+        with caplog.at_level("WARNING", logger="rlinf.envs.robot_use.robodojo.process"):
+            assert proc._read_progress_scores() == [0.0, 0.0]
+            assert proc._read_progress_scores() == [0.0, 0.0]
+        warn_msgs = [r.message for r in caplog.records if "get_score()" in r.message]
+        assert len(warn_msgs) == 1
+    finally:
+        proc.close(False)
 
 
 def test_subprocess_cohort_close_closes_conn_when_rpc_already_finished():
-    """close() closes _conn when _rpc_lock is still held after _call() cleared _in_rpc."""
+    """close() closes _conn and cancels finalizer when _rpc_lock is held after _call() released its borrow."""
     from pathlib import Path
 
     from rlinf.envs.robot_use.robodojo import tools as rd_tools
-    from rlinf.envs.robot_use.robodojo.process import SubprocessCohortClient
+    from rlinf.envs.robot_use.robodojo.process import (
+        SubprocessCohortClient,
+        _ChildHandles,
+    )
 
     assert "validate_tool_command" in rd_tools.__all__
 
+    sock_path = Path("/tmp/nonexistent_test_rd_cohort.sock")
     client = SubprocessCohortClient.__new__(SubprocessCohortClient)
     client._rpc_lock = threading.Lock()
-    client._state_lock = threading.Lock()
-    client._closed = False
-    client._closing = False
-    client._in_rpc = False
-    client._proc = None
-    client._sock_path = Path("/tmp/nonexistent_test_rd_cohort.sock")
+    client._sock_path = sock_path
+    client._handles = _ChildHandles(sock_path)
+    client._handles.attach_finalizer(client)
     fake_conn = MagicMock()
-    client._conn = fake_conn
+    client._handles.set_conn(fake_conn)
 
-    # Simulate _call() having exited its IPC finally block (_in_rpc=False)
+    # Simulate _call() having exited its IPC finally block (released borrow)
     # while still holding _rpc_lock to return its payload.
     assert client._rpc_lock.acquire(blocking=False)
     try:
@@ -2391,8 +2405,9 @@ def test_subprocess_cohort_close_closes_conn_when_rpc_already_finished():
     finally:
         client._rpc_lock.release()
 
-    assert client._closed is True
-    assert client._conn is None
+    assert client._handles.is_closed is True
+    assert client._handles._conn is None
+    assert client._handles._finalizer is None
     fake_conn.close.assert_called_once()
 
 
@@ -2405,7 +2420,6 @@ def test_cohort_session_execute_shields_cancel_cleanup_on_double_cancel():
         session = _GroupCohortSession(
             group_id="g-double-cancel",
             barrier_key="g-double-cancel",
-            sub_key=("g-double-cancel", 0),
             task_name="align_blocks",
             expected_size=2,
             cohort=None,
@@ -2534,8 +2548,8 @@ def test_robodojo_deferred_release_does_not_abort_reused_group_id():
     asyncio.run(_run())
 
 
-def test_robodojo_multishard_sibling_abort_releases_all_pool_entries():
-    """F10: Multi-shard sibling abort must leave closed=False so sibling close_session drains pool tables."""
+def test_robodojo_rejects_oversized_group_size_and_supports_partial_cohort():
+    """1 <= group_size <= cohort_size is enforced; smaller groups (e.g. eval) and failure cleanup work cleanly."""
 
     async def _run():
         fail_first = True
@@ -2559,7 +2573,7 @@ def test_robodojo_multishard_sibling_abort_releases_all_pool_entries():
                 del env_seeds, encode_png_compress_level, overlay_coord_ruler
                 if fail_first:
                     fail_first = False
-                    raise RuntimeError("shard-0 reset boom")
+                    raise RuntimeError("reset boom")
                 return [
                     {
                         "instruction": "ok",
@@ -2584,40 +2598,40 @@ def test_robodojo_multishard_sibling_abort_releases_all_pool_entries():
         )
         await pool.start()
         try:
-            spec = {"task_name": "stack_bowls", "group_id": "g1", "group_size": 4}
-            # Shard 0 gets s0+s1 (fails reset_macro); shard 1 gets s2 (waits on barrier).
-            t0 = asyncio.create_task(pool.open_session("s0", spec))
-            t1 = asyncio.create_task(pool.open_session("s1", spec))
-            t2 = asyncio.create_task(pool.open_session("s2", spec))
-            results = await asyncio.wait_for(
-                asyncio.gather(t0, t1, t2, return_exceptions=True),
-                timeout=3.0,
-            )
-            assert all(isinstance(r, RuntimeError) for r in results)
-
-            # All multi-shard pool tables must be completely drained with no leaked shard 1.
+            # Oversized group_size > cohort_size is rejected upfront.
+            with pytest.raises(ValueError, match="cohort_size=2"):
+                await pool.open_session(
+                    "s_big",
+                    {"task_name": "stack_bowls", "group_id": "g_big", "group_size": 4},
+                )
             assert pool._groups == {}
-            assert pool._group_assigned_total == {}
-            assert pool._group_expected_total == {}
-            assert pool._idle_by_task["stack_bowls"].qsize() == 2
 
-            # Reusing the same group_id="g1" on a fresh wave must succeed cleanly.
-            wave2 = await asyncio.wait_for(
+            # Failed open drains pool._groups and returns the cohort cleanly.
+            spec = {"task_name": "stack_bowls", "group_id": "g1", "group_size": 2}
+            results = await asyncio.wait_for(
                 asyncio.gather(
-                    pool.open_session("n0", spec),
-                    pool.open_session("n1", spec),
-                    pool.open_session("n2", spec),
-                    pool.open_session("n3", spec),
+                    pool.open_session("s0", spec),
+                    pool.open_session("s1", spec),
+                    return_exceptions=True,
                 ),
                 timeout=3.0,
             )
-            assert all(r["instruction"] == "ok" for r in wave2)
-            await asyncio.gather(
-                *(pool.close_session(sid) for sid in ("n0", "n1", "n2", "n3"))
-            )
+            assert all(isinstance(r, RuntimeError) for r in results)
             assert pool._groups == {}
-            assert pool._group_assigned_total == {}
-            assert pool._group_expected_total == {}
+            assert pool._idle_by_task["stack_bowls"].qsize() == 2
+
+            # Partial-cohort group_size=1 (< cohort_size=2) succeeds and releases cleanly.
+            single_res = await asyncio.wait_for(
+                pool.open_session(
+                    "eval_0",
+                    {"task_name": "stack_bowls", "group_id": "g1", "group_size": 1},
+                ),
+                timeout=3.0,
+            )
+            assert single_res["instruction"] == "ok"
+            await pool.close_session("eval_0")
+            assert pool._groups == {}
+            assert pool._idle_by_task["stack_bowls"].qsize() == 2
         finally:
             await pool.astop()
 
@@ -2625,13 +2639,14 @@ def test_robodojo_multishard_sibling_abort_releases_all_pool_entries():
 
 
 def test_subprocess_cohort_parent_death_watchdog_and_pgid_reap(tmp_path: Path):
-    """F11: Worker exits on parent SIGKILL via watch_parent_death, and _terminate_proc reaps surviving PGID."""
+    """F11: Worker exits on parent SIGKILL via watch_parent_death, and _ChildHandles reaps surviving PGID."""
     import os
     import signal
 
+    from rlinf.envs.robot_use.robodojo.process import _ChildHandles
     from rlinf.envs.sandbox.base import ProcessGroupMixin
 
-    # 1. Verify _terminate_proc reaps surviving grandchildren even after direct child exits.
+    # 1. Verify _ChildHandles.terminate_process() reaps surviving grandchildren after direct child exits.
     grandchild_pid_file = tmp_path / "grandchild.pid"
     launcher = subprocess.Popen(
         [
@@ -2648,14 +2663,17 @@ def test_subprocess_cohort_parent_death_watchdog_and_pgid_reap(tmp_path: Path):
     launcher.wait(timeout=5.0)
     assert launcher.poll() is not None
     gc_pid = int(grandchild_pid_file.read_text().strip())
-    # Grandchild is still alive in launcher's PGID before _terminate_proc runs.
+    # Grandchild is still alive in launcher's PGID before terminate_process runs.
     assert not ProcessGroupMixin._pid_dead(gc_pid)
-    SubprocessCohortClient._terminate_proc(launcher, tmp_path / "unused.sock")
+    handles = _ChildHandles(tmp_path / "unused.sock")
+    handles.set_proc(launcher)
+    handles.terminate_process()
+    handles.release_owner()
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and not ProcessGroupMixin._pid_dead(gc_pid):
         time.sleep(0.05)
     assert ProcessGroupMixin._pid_dead(gc_pid), (
-        f"Grandchild pid={gc_pid} survived _terminate_proc()"
+        f"Grandchild pid={gc_pid} survived terminate_process()"
     )
 
     # 2. Verify _worker_main --parent-pid exits when parent is SIGKILLed.
@@ -2779,3 +2797,134 @@ def test_libero_atomic_config_repoint_is_concurrent_safe(tmp_path: Path):
         assert not failures, (
             f"Concurrent LIBERO config init failed (stale={setup_stale}): {failures}"
         )
+
+
+def test_robodojo_shared_pool_registry_waits_for_prior_astop_before_restart():
+    """New env sharing the same pool key waits for prior pool's astop() to finish before starting."""
+    events: list[str] = []
+    release_close = threading.Event()
+    close_started = threading.Event()
+
+    class _SlowCloseWorker:
+        def __init__(self, cohort_size: int) -> None:
+            self.cohort_size = cohort_size
+            self.id = len(events)
+
+        def reset_macro(self, env_seeds=None, **_kwargs):
+            del env_seeds
+            return [
+                {
+                    "instruction": "ok",
+                    "state": {"x": 0.0},
+                    "image_data": ["a"],
+                    "cameras": list(ROBODOJO_CAMERAS),
+                    "budget_left_pct": 100,
+                }
+                for _ in range(self.cohort_size)
+            ]
+
+        def close(self, clear_cache: bool = False) -> None:
+            del clear_cache
+            if "stop1_begin" not in events:
+                events.append("stop1_begin")
+                close_started.set()
+                release_close.wait(timeout=5.0)
+                events.append("stop1_done")
+
+    def _factory(_task: str, _gpu: int, cs: int, _cfg: dict[str, Any]):
+        events.append("spawn")
+        return _SlowCloseWorker(cs)
+
+    async def _run():
+        cfg = {
+            "tasks": ["stack_bowls"],
+            "gpu_ids": [0],
+            "cohorts_per_gpu": 1,
+            "cohort_size": 1,
+        }
+        env1 = RoboDojoRobotUseEnv(cfg, actor_factory=_factory)
+        await env1.reset(options={"task_name": "stack_bowls"})
+        close_task = asyncio.create_task(env1.close())
+        assert await asyncio.to_thread(close_started.wait, 2.0)
+
+        # Create env2 with identical key while env1's astop() is still running.
+        env2 = RoboDojoRobotUseEnv(cfg, actor_factory=_factory)
+        reset2_task = asyncio.create_task(
+            env2.reset(options={"task_name": "stack_bowls"})
+        )
+        await asyncio.sleep(0.05)
+        # env2 must not spawn its pool while env1 is still stopping.
+        assert events == ["spawn", "stop1_begin"]
+
+        release_close.set()
+        await close_task
+        await asyncio.wait_for(reset2_task, timeout=3.0)
+        assert events == ["spawn", "stop1_begin", "stop1_done", "spawn"]
+        await env2.close()
+
+    asyncio.run(_run())
+
+
+def test_libero_backend_open_rolls_back_on_partial_init_failure(monkeypatch):
+    """If LiberoEpisodeBackend.open() fails after creating OffScreenRenderEnv, it closes cleanly."""
+    import types
+
+    from rlinf.envs.robot_use.libero.env import LiberoRobotUseEnv
+    from rlinf.envs.sim.libero import utils as libero_utils
+
+    closed_envs: list[str] = []
+
+    class _FakeOffScreenEnv:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def seed(self, _seed: int) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def set_init_state(self, _state: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            closed_envs.append("closed")
+
+    class _FakeSuite:
+        task_suite_names = ["libero_spatial"]
+
+        def get_task(self, _task_id: int) -> Any:
+            return SimpleNamespace(
+                problem_folder="spatial", bddl_file="t0.bddl", language="pick"
+            )
+
+        def get_task_init_states(self, _task_id: int) -> list[Any]:
+            return [object()]  # only trial_id=0 exists
+
+    fake_base = types.ModuleType("fake_libero_pkg")
+    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
+    fake_envs = types.ModuleType("fake_libero_pkg.envs")
+    fake_envs.OffScreenRenderEnv = _FakeOffScreenEnv  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fake_libero_pkg", fake_base)
+    monkeypatch.setitem(sys.modules, "fake_libero_pkg.envs", fake_envs)
+    monkeypatch.setattr(
+        libero_utils, "ensure_libero_config_before_import", lambda: None
+    )
+    monkeypatch.setattr(libero_utils, "repoint_libero_config", lambda _mod: None)
+    monkeypatch.setattr(libero_utils, "import_libero_module", lambda _name: fake_envs)
+    monkeypatch.setattr(libero_utils, "get_benchmark_overridden", lambda _s: _FakeSuite)
+
+    env = LiberoRobotUseEnv({})
+    with pytest.raises(IndexError):
+        env.reset(
+            options={
+                "task_suite_name": "libero_spatial",
+                "task_id": 0,
+                "trial_id": 99,  # out of range -> fails after OffScreenRenderEnv()
+            }
+        )
+    assert closed_envs == ["closed"]
+    assert env._backend is None
+    assert env.query({"tool": "pixel_to_3d", "points": []}) == {
+        "error": "episode_closed"
+    }

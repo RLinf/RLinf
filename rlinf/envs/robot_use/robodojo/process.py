@@ -24,8 +24,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import errno
-import faulthandler
 import logging
 import multiprocessing.util
 import os
@@ -44,7 +42,6 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
-import yaml
 
 from rlinf.envs.robot_use.base import to_plain_dict
 from rlinf.envs.robot_use.overlay import draw_coord_ruler
@@ -60,6 +57,12 @@ from rlinf.envs.robot_use.robodojo.tools import (
     crop_robodojo_zoom,
     project_robodojo_pixel_to_3d,
     translate_tool_cmd_to_macro_action,
+)
+from rlinf.envs.sandbox.base import ProcessGroupMixin
+from rlinf.envs.sim.robodojo.utils import (
+    UNSTABLE_RESET_ATTEMPTS,
+    create_curobo_configs,
+    is_unstable_scene,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,8 +90,6 @@ def encode_rgb_to_png_b64(image: Any, *, compress_level: int = 1) -> str:
     return _encode_rgb_to_png_b64(image, compress_level=compress_level)
 
 
-UNSTABLE_RESET_ATTEMPTS = 8
-
 _AUTHKEY_ENV_VAR = "RLINF_ROBODOJO_COHORT_AUTHKEY"
 
 
@@ -100,72 +101,6 @@ def resolve_visible_gpu_selector(gpu_id: int) -> str:
         if 0 <= int(gpu_id) < len(tokens):
             return tokens[int(gpu_id)]
     return str(int(gpu_id))
-
-
-def is_unstable_scene(exc: BaseException) -> bool:
-    """Return whether a bridge error is RoboDojo's layout settle failure."""
-    return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
-
-
-def _curobo_config_resolves(config: Path) -> bool:
-    try:
-        kinematics = yaml.safe_load(config.read_text())["robot_cfg"]["kinematics"]
-        asset_root = kinematics["asset_root_path"]
-        urdf_path = kinematics["urdf_path"]
-    except (OSError, KeyError, TypeError, yaml.YAMLError):
-        return False
-    return os.path.isdir(asset_root) and os.path.isfile(urdf_path)
-
-
-def create_curobo_configs(assets_path: str) -> None:
-    """Ensure every robot's ``curobo.yml`` resolves against ``assets_path``.
-
-    Skips unrelated directories without a cuRobo config/template, uses atomic
-    ``os.replace`` (compatible with NFS/Lustre/FUSE), and tolerates read-only
-    asset mounts when ``curobo.yml`` already exists because
-    ``RLinf/RoboDojo@dev/cohort-runtime`` resolves ``${ASSETS_PATH}`` in memory.
-    """
-    robots_dir = Path(assets_path) / "Assets" / "Robots"
-    if not robots_dir.is_dir():
-        return
-    for robot in sorted(robots_dir.iterdir()):
-        if not robot.is_dir():
-            continue
-        config = robot / "curobo.yml"
-        template = robot / "curobo_tmp.yml"
-        if not config.is_file() and not template.is_file():
-            continue
-        if config.is_file() and _curobo_config_resolves(config):
-            continue
-        if not template.is_file():
-            logger.warning(
-                "RoboDojo robot %s has curobo.yml with unresolved paths and no "
-                "curobo_tmp.yml template; relying on runtime path resolution.",
-                robot,
-            )
-            continue
-        content = template.read_text().replace("${ASSETS_PATH}", assets_path)
-        temporary = config.with_name(f".{config.name}.{os.getpid()}.tmp")
-        try:
-            temporary.write_text(content)
-            os.replace(temporary, config)
-        except OSError as exc:
-            with contextlib.suppress(OSError):
-                if temporary.exists():
-                    temporary.unlink()
-            if config.is_file() and exc.errno in (
-                errno.EROFS,
-                errno.EACCES,
-                errno.EPERM,
-            ):
-                logger.warning(
-                    "Cannot rewrite %s on read-only mount (%s); relying on runtime "
-                    "in-memory asset path resolution.",
-                    config,
-                    exc,
-                )
-                continue
-            raise
 
 
 def _sanitize_vulkan_icd_env(env: dict[str, str]) -> None:
@@ -241,9 +176,6 @@ class RoboDojoCohortProcess:
     overlays, structured proprioceptive feedback, and parallel PNG encoding.
     """
 
-    _enable_zoom_crop: bool = True
-    _warned_progress_score_error: bool = False
-
     def __init__(
         self,
         task_config: dict,
@@ -254,9 +186,8 @@ class RoboDojoCohortProcess:
         enable_zoom_crop: bool = True,
         overlay_coord_ruler: bool = True,
         png_compress_level: int = 1,
+        cohort: Any = None,
     ):
-        from robodojo_runtime.bridge import CohortEnv
-
         self._num_envs = int(num_envs)
         self._task_config = dict(task_config)
         self._enable_depth_tools = bool(enable_depth_tools)
@@ -265,12 +196,17 @@ class RoboDojoCohortProcess:
         self._png_compress_level = int(png_compress_level)
         self._warned_progress_score_error = False
 
-        self.cohort = CohortEnv(
-            task_config=self._task_config,
-            num_envs=self._num_envs,
-            env_seeds=env_seeds,
-            in_process=True,
-        )
+        if cohort is None:
+            from robodojo_runtime.bridge import CohortEnv
+
+            self.cohort = CohortEnv(
+                task_config=self._task_config,
+                num_envs=self._num_envs,
+                env_seeds=env_seeds,
+                in_process=True,
+            )
+        else:
+            self.cohort = cohort
         self._png_executor = ThreadPoolExecutor(
             max_workers=min(8, max(2, self._num_envs)),
             thread_name_prefix="cohort-png",
@@ -699,20 +635,140 @@ class RoboDojoCohortProcess:
             self.cohort.close(clear_cache)
 
 
+class _ChildHandles:
+    """Refcounted owner of one cohort child process, its IPC conn, and socket path.
+
+    Process termination is idempotent and may be invoked concurrently by
+    ``close()`` to unblock an in-flight RPC via peer EOF. The IPC connection is
+    closed, socket path unlinked, and exit finalizer cancelled exactly once when
+    the last reference (owner + any active ``_call()`` borrow) drops to zero.
+    """
+
+    def __init__(self, sock_path: Path) -> None:
+        self._lock = threading.Lock()
+        self._sock_path = sock_path
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._conn: Any = None
+        self._refs = 1
+        self._closed = False
+        self._closing = False
+        self._owner_released = False
+        self._proc_terminated = False
+        self._finalizer: multiprocessing.util.Finalize | None = None
+
+    def attach_finalizer(self, owner: Any) -> None:
+        self._finalizer = multiprocessing.util.Finalize(
+            owner,
+            self._finalize,
+            args=(self,),
+            exitpriority=0,
+        )
+
+    @staticmethod
+    def _finalize(handles: _ChildHandles) -> None:
+        handles.terminate_process()
+        handles.release_owner()
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def set_proc(self, proc: subprocess.Popen[bytes]) -> None:
+        with self._lock:
+            self._proc = proc
+
+    def set_conn(self, conn: Any) -> None:
+        with self._lock:
+            self._conn = conn
+
+    def borrow(self) -> tuple[Any, subprocess.Popen[bytes] | None] | None:
+        with self._lock:
+            if self._closed or self._conn is None:
+                return None
+            self._refs += 1
+            return self._conn, self._proc
+
+    def release_borrow(self) -> None:
+        self._drop_ref()
+
+    def begin_close(self) -> tuple[bool, Any, subprocess.Popen[bytes] | None]:
+        """Claim shutdown ownership once; return ``(claimed, conn, proc)``."""
+        with self._lock:
+            if self._closing or self._closed:
+                return False, None, None
+            self._closing = True
+            self._closed = True
+            return True, self._conn, self._proc
+
+    def terminate_process(self) -> None:
+        with self._lock:
+            if self._proc_terminated:
+                proc = None
+            else:
+                self._proc_terminated = True
+                proc = self._proc
+                self._proc = None
+        if proc is not None:
+            pid = proc.pid
+            try:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
+                    proc.wait(timeout=5.0)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    ProcessGroupMixin.terminate_pgid(pid)
+                    proc.wait(timeout=2.0)
+            # Unconditionally reap surviving grandchildren left in the child's
+            # session even if the direct child process already exited.
+            ProcessGroupMixin.terminate_pgid(pid)
+
+    def release_owner(self) -> None:
+        with self._lock:
+            if self._owner_released:
+                return
+            self._owner_released = True
+            self._closed = True
+            self._closing = True
+        self._drop_ref()
+
+    def _drop_ref(self) -> None:
+        conn: Any = None
+        finalizer: multiprocessing.util.Finalize | None = None
+        unlink_sock = False
+        with self._lock:
+            self._refs -= 1
+            if self._refs == 0:
+                conn = self._conn
+                self._conn = None
+                finalizer = self._finalizer
+                self._finalizer = None
+                unlink_sock = True
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        if unlink_sock:
+            with contextlib.suppress(OSError):
+                if self._sock_path.exists():
+                    self._sock_path.unlink()
+        if finalizer is not None:
+            finalizer.cancel()
+
+
 class SubprocessCohortClient:
     """Host-side synchronous proxy for one ``RoboDojoCohortProcess`` child process.
 
     Communicates over a private ``AF_UNIX`` :class:`multiprocessing.connection`
     socket so Isaac Sim / Omniverse Kit stdout/stderr logs never interfere with
-    IPC frames. Uses a two-lock hierarchy (``_rpc_lock`` serializes RPCs while
-    ``_state_lock`` is a short leaf lock) so :meth:`close` terminates a hung
-    child process immediately without blocking behind an in-flight ``_call()``.
+    IPC frames. Uses ``_rpc_lock`` to serialize RPCs and a refcounted
+    :class:`_ChildHandles` owner so :meth:`close` terminates a hung child
+    immediately without closing ``conn`` out from under an active ``_call()``.
     """
 
     _SIGUSR1_FLUSH_WAIT_S = 0.3
-    _closed: bool = False
-    _closing: bool = False
-    _in_rpc: bool = False
 
     def __init__(
         self,
@@ -735,12 +791,6 @@ class SubprocessCohortClient:
         self._request_timeout_s = float(request_timeout_s)
         self._warmed_up = False
         self._rpc_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._closed = False
-        self._closing = False
-        self._in_rpc = False
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._conn: Any = None
         sock_name = f"rd_cohort_{os.getpid()}_{uuid4().hex[:8]}.sock"
         sock_path = Path(tempfile.gettempdir()) / sock_name
         # AF_UNIX sun_path is capped at 104/108 bytes on macOS/Linux; fall back
@@ -748,15 +798,8 @@ class SubprocessCohortClient:
         if len(str(sock_path).encode("utf-8")) >= 100 and Path("/tmp").is_dir():
             sock_path = Path("/tmp") / sock_name
         self._sock_path = sock_path
-        self._live_handles: list[Any] = [None, None, self._sock_path]
-        # Reap the isolated child process group on GC or interpreter exit even
-        # if close() is never called explicitly.
-        self._exit_finalizer = multiprocessing.util.Finalize(
-            self,
-            self._finalize_child_handles,
-            args=(self._state_lock, self._live_handles),
-            exitpriority=0,
-        )
+        self._handles = _ChildHandles(sock_path)
+        self._handles.attach_finalizer(self)
         authkey_hex = secrets.token_hex(16)
         authkey = bytes.fromhex(authkey_hex)
 
@@ -795,9 +838,7 @@ class SubprocessCohortClient:
                 env=child_env,
                 start_new_session=True,
             )
-            with self._state_lock:
-                self._proc = proc
-                self._live_handles[1] = proc
+            self._handles.set_proc(proc)
 
             deadline = time.monotonic() + float(startup_timeout_s)
             conn = None
@@ -806,7 +847,7 @@ class SubprocessCohortClient:
                     raise CohortProcessError(
                         "RoboDojo cohort startup aborted by pool stop"
                     )
-                rc = self._proc.poll()
+                rc = proc.poll()
                 if rc is not None:
                     raise CohortProcessError(
                         f"RoboDojo cohort child exited during startup with code {rc}"
@@ -819,10 +860,8 @@ class SubprocessCohortClient:
                     conn = listener.accept()
                 except socket.timeout:
                     continue
-            with self._state_lock:
-                self._conn = conn
-                self._live_handles[0] = conn
-            self._conn.send(
+            self._handles.set_conn(conn)
+            conn.send(
                 (
                     "init",
                     {
@@ -843,24 +882,23 @@ class SubprocessCohortClient:
                     )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
-                    self._dump_hung_child_tracebacks(
-                        self._proc, "init()", startup_timeout_s
-                    )
+                    self._dump_hung_child_tracebacks(proc, "init()", startup_timeout_s)
                     raise CohortProcessError(
                         f"RoboDojo cohort child init timed out after {startup_timeout_s:.1f}s"
                     )
-                if self._conn.poll(min(0.2, remaining)):
+                if conn.poll(min(0.2, remaining)):
                     break
-                rc = self._proc.poll()
+                rc = proc.poll()
                 if rc is not None:
                     raise CohortProcessError(
                         f"RoboDojo cohort child exited during init with code {rc}"
                     )
-            status, payload = self._conn.recv()
+            status, payload = conn.recv()
             if status != "ok":
                 raise CohortProcessError(f"RoboDojo cohort init failed: {payload}")
         except BaseException:
-            self.close(False)
+            self._handles.terminate_process()
+            self._handles.release_owner()
             raise
         finally:
             if listener is not None:
@@ -880,114 +918,25 @@ class SubprocessCohortClient:
         if proc is None or proc.poll() is not None:
             return
         task_name = self._task_name or "unknown"
-        sigusr1 = getattr(signal, "SIGUSR1", None)
-        if sigusr1 is None:
-            logger.warning(
-                "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
-                "during %s.",
-                proc.pid,
-                task_name,
-                timeout_s,
-                phase,
-            )
-            return
-        logger.warning(
-            "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
-            "during %s; requesting SIGUSR1 traceback dump before kill.",
+        ProcessGroupMixin.dump_hung_pid_tracebacks(
             proc.pid,
-            task_name,
-            timeout_s,
-            phase,
+            label=f"RoboDojo cohort process (task={task_name})",
+            action=f"during {phase}",
+            timeout_s=timeout_s,
+            flush_wait_s=self._SIGUSR1_FLUSH_WAIT_S,
         )
-        try:
-            proc.send_signal(sigusr1)
-        except OSError:
-            return
-        flush_wait_s = float(self._SIGUSR1_FLUSH_WAIT_S)
-        if flush_wait_s > 0.0:
-            time.sleep(flush_wait_s)
-
-    def _detach_handles(self) -> tuple[Any, subprocess.Popen[bytes] | None]:
-        with self._state_lock:
-            conn = self._conn
-            proc = self._proc
-            self._conn = None
-            self._proc = None
-            live = getattr(self, "_live_handles", None)
-            if live is not None:
-                live[0] = None
-                live[1] = None
-            self._closed = True
-        return conn, proc
-
-    @classmethod
-    def _finalize_child_handles(
-        cls,
-        state_lock: threading.Lock,
-        live_handles: list[Any],
-    ) -> None:
-        with state_lock:
-            conn = live_handles[0]
-            proc = live_handles[1]
-            sock_path = live_handles[2]
-            live_handles[0] = None
-            live_handles[1] = None
-        cls._terminate_handles(conn, proc, sock_path)
-
-    @staticmethod
-    def _terminate_proc(
-        proc: subprocess.Popen[bytes] | None,
-        sock_path: Path,
-    ) -> None:
-        from rlinf.envs.sandbox.base import ProcessGroupMixin
-
-        if proc is not None:
-            pid = proc.pid
-            try:
-                if proc.poll() is None:
-                    try:
-                        os.killpg(pid, signal.SIGTERM)
-                    except OSError:
-                        proc.terminate()
-                    proc.wait(timeout=5.0)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    ProcessGroupMixin.terminate_pgid(pid)
-                    proc.wait(timeout=2.0)
-            # Unconditionally reap surviving grandchildren left in the child's
-            # session even if the direct child process already exited.
-            ProcessGroupMixin.terminate_pgid(pid)
-        with contextlib.suppress(OSError):
-            if sock_path.exists():
-                sock_path.unlink()
-
-    @classmethod
-    def _terminate_handles(
-        cls,
-        conn: Any,
-        proc: subprocess.Popen[bytes] | None,
-        sock_path: Path,
-    ) -> None:
-        # Always terminate the child process first before closing conn so peer
-        # EOF unblocks cleanly and no live fd is closed out from under an RPC.
-        cls._terminate_proc(proc, sock_path)
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
 
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         with self._rpc_lock:
-            with self._state_lock:
-                if self._closed or self._conn is None:
-                    raise CohortProcessError("RoboDojo cohort process is closed")
-                self._in_rpc = True
-                conn = self._conn
-                proc = self._proc
+            borrowed = self._handles.borrow()
+            if borrowed is None:
+                raise CohortProcessError("RoboDojo cohort process is closed")
+            conn, proc = borrowed
             try:
                 if proc is not None and proc.poll() is not None:
                     rc = proc.returncode
-                    c, p = self._detach_handles()
-                    self._terminate_handles(c, p, self._sock_path)
+                    self._handles.terminate_process()
+                    self._handles.release_owner()
                     raise CohortProcessError(
                         f"RoboDojo cohort process exited unexpectedly (code={rc})"
                     )
@@ -1001,12 +950,10 @@ class SubprocessCohortClient:
                 try:
                     conn.send((method, args, kwargs))
                     if not conn.poll(timeout_s):
-                        with self._state_lock:
-                            still_open = not self._closed
-                        if still_open:
+                        if not self._handles.is_closed:
                             self._dump_hung_child_tracebacks(proc, phase, timeout_s)
-                        c, p = self._detach_handles()
-                        self._terminate_handles(c, p, self._sock_path)
+                        self._handles.terminate_process()
+                        self._handles.release_owner()
                         raise CohortProcessError(
                             f"RoboDojo cohort process timed out after "
                             f"{timeout_s:.1f}s during {phase}"
@@ -1015,21 +962,13 @@ class SubprocessCohortClient:
                 except CohortProcessError:
                     raise
                 except (EOFError, BrokenPipeError, OSError, ValueError) as exc:
-                    c, p = self._detach_handles()
-                    self._terminate_handles(c, p, self._sock_path)
+                    self._handles.terminate_process()
+                    self._handles.release_owner()
                     raise CohortProcessError(
                         f"RoboDojo cohort process IPC failed during {method}(): {exc}"
                     ) from exc
             finally:
-                with self._state_lock:
-                    self._in_rpc = False
-                    close_conn_now = self._closed and self._conn is not None
-                    stale_conn = self._conn if close_conn_now else None
-                    if close_conn_now:
-                        self._conn = None
-                if stale_conn is not None:
-                    with contextlib.suppress(Exception):
-                        stale_conn.close()
+                self._handles.release_borrow()
             if status == "ok":
                 if method == "reset_macro":
                     self._warmed_up = True
@@ -1077,70 +1016,31 @@ class SubprocessCohortClient:
         """Close the child process immediately, even if another thread is blocked in ``_call()``."""
         acquired_rpc = self._rpc_lock.acquire(blocking=False)
         try:
-            if acquired_rpc:
-                with self._state_lock:
-                    if self._closed and self._proc is None and self._conn is None:
-                        return
-                    self._closing = True
-                    self._closed = True
-                    conn = self._conn
-                    proc = self._proc
-                if conn is not None and proc is not None and proc.poll() is None:
-                    with contextlib.suppress(Exception):
-                        conn.send(("close", (bool(clear_cache),), {}))
-                        if conn.poll(5.0):
-                            conn.recv()
-                c, p = self._detach_handles()
-                self._terminate_handles(c, p, self._sock_path)
-            else:
-                with self._state_lock:
-                    # Another close() already owns shutdown (e.g., graceful RPC);
-                    # do not force-kill out from under it.
-                    if self._closing:
-                        return
-                    self._closing = True
-                    self._closed = True
-                    proc = self._proc
-                    self._proc = None
-                    live = getattr(self, "_live_handles", None)
-                    if live is not None:
-                        live[1] = None
-                    # If _call() has already exited its IPC finally block while
-                    # still holding _rpc_lock to return, close() owns _conn.
-                    conn = None if self._in_rpc else self._conn
-                    if not self._in_rpc:
-                        self._conn = None
-                        if live is not None:
-                            live[0] = None
-                # Terminate the child process first so peer EOF unblocks any
-                # active _call() thread, then close conn if close() took ownership.
-                self._terminate_handles(conn, proc, self._sock_path)
+            claimed, conn, proc = self._handles.begin_close()
+            if not claimed:
+                return
+            if (
+                acquired_rpc
+                and conn is not None
+                and proc is not None
+                and proc.poll() is None
+            ):
+                with contextlib.suppress(Exception):
+                    conn.send(("close", (bool(clear_cache),), {}))
+                    if conn.poll(5.0):
+                        conn.recv()
+            self._handles.terminate_process()
+            self._handles.release_owner()
         finally:
             if acquired_rpc:
                 self._rpc_lock.release()
-                finalizer = getattr(self, "_exit_finalizer", None)
-                if finalizer is not None:
-                    finalizer.cancel()
-
-
-def _register_hang_dump_signal_handler() -> None:
-    """Enable faulthandler and bind SIGUSR1 to dump all-thread tracebacks on hang."""
-    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
-    with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
-        faulthandler.enable(file=target, all_threads=True)
-    sigusr1 = getattr(signal, "SIGUSR1", None)
-    if sigusr1 is not None:
-        with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
-            faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
 
 
 def _worker_main(socket_path: str, parent_pid: int | None = None) -> None:
     """Main-thread IPC loop for one ``RoboDojoCohortProcess`` child worker."""
-    _register_hang_dump_signal_handler()
+    ProcessGroupMixin.register_hang_dump_signal_handler()
     parent_watch: threading.Event | None = None
     if parent_pid is not None:
-        from rlinf.envs.sandbox.base import ProcessGroupMixin
-
         parent_watch = ProcessGroupMixin.watch_parent_death(parent_pid, kill_group=True)
         if parent_watch is None:
             return
@@ -1158,7 +1058,7 @@ def _worker_main(socket_path: str, parent_pid: int | None = None) -> None:
         try:
             worker = RoboDojoCohortProcess(**init_kw)
             # Re-register after Isaac Sim / Kit init in case it overwrote SIGUSR1.
-            _register_hang_dump_signal_handler()
+            ProcessGroupMixin.register_hang_dump_signal_handler()
             conn.send(("ok", True))
         except Exception as exc:
             conn.send(("err", f"{type(exc).__name__}: {exc}"))

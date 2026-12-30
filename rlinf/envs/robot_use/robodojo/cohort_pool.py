@@ -20,10 +20,11 @@ vectorized slots for a single task on a dedicated GPU — with zero Ray and zero
 host-side ``torch`` dependencies.
 
 Key invariants:
-- One GRPO group shard binds exclusively to one cohort for its full episode
-  lifetime; all slots in the shard step together via a deadlock-free
-  intra-group barrier (early-exiting trajectories shrink ``alive_slots`` and
-  never block siblings).
+- One GRPO group (``1 <= group_size <= cohort_size``) binds exclusively to one
+  cohort for its full episode lifetime; all slots step together via a
+  deadlock-free intra-group barrier (early-exiting trajectories shrink
+  ``alive_slots`` and never block siblings). For larger GRPO groups, callers
+  split into distinct sub-group IDs so each sub-group maps cleanly to one cohort.
 - Zero-step queries (``pixel_to_3d``, ``zoom_crop``) execute directly against
   the worker's local RGB-D cache without waiting on the motion barrier.
 - Pre-open cancellations or barrier timeouts abort, wake waiting siblings
@@ -78,20 +79,7 @@ def _default_save_dir() -> str:
 
 def _is_dead_worker_error(exc: BaseException) -> bool:
     """Return whether ``exc`` indicates a crashed or unreachable cohort worker."""
-    if isinstance(exc, CohortProcessError):
-        return True
-    name = type(exc).__name__
-    return name in (
-        "CohortProcessError",
-        "RayActorError",
-        "ActorDiedError",
-        "ActorUnavailableError",
-    )
-
-
-def _validate_step_command(cmd: dict[str, Any]) -> None:
-    """Validate that ``cmd`` is a well-formed motion tool call or raw macro dict."""
-    validate_tool_command(cmd)
+    return isinstance(exc, CohortProcessError)
 
 
 def _format_macro_result(
@@ -148,18 +136,16 @@ class _CohortHandle:
 
 @dataclass
 class _GroupCohortSession:
-    """Deadlock-free intra-group barrier binding one GRPO group shard to one cohort."""
+    """Deadlock-free intra-group barrier binding one GRPO group to one cohort."""
 
     group_id: str
     barrier_key: Hashable
-    sub_key: tuple[Hashable, int]
     task_name: str
     expected_size: int
     cohort: _CohortHandle | None
     pool: RoboDojoGroupCohortPool
 
     session_to_slot: dict[str, int] = field(default_factory=dict)
-    assigned_count: int = 0
     seeds: list[int] = field(default_factory=list)
     alive_slots: set[int] = field(default_factory=set)
     opened: bool = False
@@ -405,7 +391,7 @@ class _GroupCohortSession:
 
     async def execute(self, session_id: str, action: dict[str, Any]) -> dict[str, Any]:
         """Submit one trajectory's motion command and await the cohort's batch step."""
-        _validate_step_command(action)
+        validate_tool_command(action)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         should_flush = False
@@ -602,15 +588,9 @@ class _GroupCohortSession:
         if release_cohort:
             await self.pool._release_group(self)
 
-    def abort_waiters(self, exc: BaseException, *, close: bool = True) -> None:
-        """Synchronously fail all pending waiters during pool shutdown or sibling abort.
-
-        Pass ``close=False`` for sibling aborts so waiting sessions still drain
-        ``alive_slots`` through ``close_session()`` and trigger ``_release_group()``
-        to remove this shard from pool tables.
-        """
-        if close:
-            self.closed = True
+    def abort_waiters(self, exc: BaseException) -> None:
+        """Synchronously fail all pending waiters during pool shutdown."""
+        self.closed = True
         if not self.opened and self.open_failed is None:
             self.open_failed = exc
         if self._acquire_task is not None and not self._acquire_task.done():
@@ -746,12 +726,10 @@ class RoboDojoGroupCohortPool:
         self._dying_cohorts: list[_CohortHandle] = []
         self._idle_by_task: dict[str, asyncio.Queue[_CohortHandle | None]] = {}
         self._live_cohorts_by_task: dict[str, int] = {}
-        self._groups: dict[tuple[Hashable, int], _GroupCohortSession] = {}
-        self._group_assigned_total: dict[Hashable, int] = {}
-        self._group_expected_total: dict[Hashable, int] = {}
+        self._groups: dict[Hashable, _GroupCohortSession] = {}
         self._aborted_group_tokens: dict[tuple[str, str], BaseException] = {}
         self._group_create_lock: asyncio.Lock | None = None
-        self._session_to_group: dict[str, tuple[Hashable, int]] = {}
+        self._session_to_group: dict[str, Hashable] = {}
         self._encode_executor: ThreadPoolExecutor | None = None
         self._bg_tasks: set[asyncio.Task] = set()
         self._start_task: asyncio.Task[None] | None = None
@@ -1060,9 +1038,6 @@ class RoboDojoGroupCohortPool:
         ):
             self._idle_by_task[cohort.task_name].put_nowait(cohort)
 
-    async def _return_cohort(self, cohort: _CohortHandle) -> None:
-        self._return_cohort_nowait(cohort)
-
     def _decrement_live_cohorts(self, task_name: str) -> None:
         remaining = max(0, self._live_cohorts_by_task.get(task_name, 0) - 1)
         self._live_cohorts_by_task[task_name] = remaining
@@ -1239,8 +1214,12 @@ class RoboDojoGroupCohortPool:
             )
         default_group_size = self.cohort_size if has_explicit_group else 1
         group_size = int(spec.get("group_size", default_group_size))
-        if group_size <= 0:
-            raise ValueError(f"group_size must be positive, got {group_size}")
+        if group_size <= 0 or group_size > self.cohort_size:
+            raise ValueError(
+                f"group_size must be in [1, cohort_size={self.cohort_size}], "
+                f"got {group_size}; split larger GRPO groups into distinct "
+                "sub-group IDs at the caller or increase cohort_size."
+            )
         barrier_timeout_s = (
             float(spec["open_barrier_timeout_s"])
             if spec.get("open_barrier_timeout_s") is not None
@@ -1257,31 +1236,23 @@ class RoboDojoGroupCohortPool:
                 and barrier_key in self._aborted_group_tokens
             ):
                 raise self._aborted_group_tokens[barrier_key]
-            assigned_idx = self._group_assigned_total.get(barrier_key, 0)
-            self._group_assigned_total[barrier_key] = assigned_idx + 1
-            self._group_expected_total.setdefault(barrier_key, group_size)
-            shard_idx = assigned_idx // self.cohort_size
-            sub_key = (barrier_key, shard_idx)
-            group = self._groups.get(sub_key)
+            group = self._groups.get(barrier_key)
             if group is None:
-                remaining = group_size - shard_idx * self.cohort_size
-                expected_size = (
-                    min(self.cohort_size, remaining)
-                    if remaining > 0
-                    else min(self.cohort_size, group_size)
-                )
                 group = _GroupCohortSession(
                     group_id=group_id,
                     barrier_key=barrier_key,
-                    sub_key=sub_key,
                     task_name=task_name,
-                    expected_size=expected_size,
+                    expected_size=group_size,
                     cohort=None,
                     pool=self,
                 )
-                self._groups[sub_key] = group
-            group.assigned_count += 1
-            self._session_to_group[session_id] = sub_key
+                self._groups[barrier_key] = group
+            elif group.expected_size != group_size:
+                raise ValueError(
+                    f"group {group_id!r} expected group_size={group.expected_size}, "
+                    f"got conflicting group_size={group_size}"
+                )
+            self._session_to_group[session_id] = barrier_key
 
         try:
             return await group.join_and_open(
@@ -1295,10 +1266,10 @@ class RoboDojoGroupCohortPool:
         self, session_id: str, query_req: dict[str, Any]
     ) -> dict[str, Any]:
         """Run a zero-step sensor query (``pixel_to_3d`` / ``zoom_crop``) on a slot."""
-        sub_key = self._session_to_group.get(session_id)
-        if sub_key is None or sub_key not in self._groups:
+        barrier_key = self._session_to_group.get(session_id)
+        if barrier_key is None or barrier_key not in self._groups:
             raise RuntimeError(f"unknown RoboDojo session {session_id!r}")
-        res = await self._groups[sub_key].query(session_id, query_req)
+        res = await self._groups[barrier_key].query(session_id, query_req)
         self._stats["completed_queries"] += 1
         return res
 
@@ -1306,17 +1277,17 @@ class RoboDojoGroupCohortPool:
         self, session_id: str, action: dict[str, Any]
     ) -> dict[str, Any]:
         """Submit one trajectory's motion command to its group's cohort barrier."""
-        sub_key = self._session_to_group.get(session_id)
-        if sub_key is None or sub_key not in self._groups:
+        barrier_key = self._session_to_group.get(session_id)
+        if barrier_key is None or barrier_key not in self._groups:
             raise RuntimeError(f"unknown RoboDojo session {session_id!r}")
-        return await self._groups[sub_key].execute(session_id, action)
+        return await self._groups[barrier_key].execute(session_id, action)
 
     async def close_session(self, session_id: str) -> None:
         """Close one trajectory; release the cohort when the whole group finishes."""
-        sub_key = self._session_to_group.pop(session_id, None)
-        if sub_key is None:
+        barrier_key = self._session_to_group.pop(session_id, None)
+        if barrier_key is None:
             return
-        group = self._groups.get(sub_key)
+        group = self._groups.get(barrier_key)
         if group is not None:
             await group.close_session(session_id)
 
@@ -1329,43 +1300,16 @@ class RoboDojoGroupCohortPool:
                 should_detach = True
 
         if should_detach:
-            siblings_to_abort: list[_GroupCohortSession] = []
             async with self._group_create_lock:
-                if self._groups.get(group.sub_key) is group:
-                    self._groups.pop(group.sub_key, None)
-                if group.open_failed is not None:
-                    if isinstance(group.barrier_key, tuple):
-                        self._aborted_group_tokens[group.barrier_key] = (
-                            group.open_failed
-                        )
-                        while len(self._aborted_group_tokens) > 4096:
-                            oldest = next(iter(self._aborted_group_tokens))
-                            self._aborted_group_tokens.pop(oldest, None)
-                    siblings_to_abort = [
-                        other
-                        for (bk, _), other in self._groups.items()
-                        if bk == group.barrier_key and not other.opened
-                    ]
-                has_active_shards = any(
-                    bk == group.barrier_key for bk, _ in self._groups
-                )
-                assigned_total = self._group_assigned_total.get(group.barrier_key, 0)
-                expected_total = self._group_expected_total.get(group.barrier_key, 0)
-                if not has_active_shards and (
-                    assigned_total >= expected_total or group.open_failed is not None
+                if self._groups.get(group.barrier_key) is group:
+                    self._groups.pop(group.barrier_key, None)
+                if group.open_failed is not None and isinstance(
+                    group.barrier_key, tuple
                 ):
-                    self._group_assigned_total.pop(group.barrier_key, None)
-                    self._group_expected_total.pop(group.barrier_key, None)
-            if siblings_to_abort and group.open_failed is not None:
-                empty_siblings: list[_GroupCohortSession] = []
-                for other in siblings_to_abort:
-                    other.abort_waiters(group.open_failed, close=False)
-                    async with other.lock:
-                        if not other.alive_slots and not other.closed:
-                            other.closed = True
-                            empty_siblings.append(other)
-                for other in empty_siblings:
-                    await self._release_group(other)
+                    self._aborted_group_tokens[group.barrier_key] = group.open_failed
+                    while len(self._aborted_group_tokens) > 4096:
+                        oldest = next(iter(self._aborted_group_tokens))
+                        self._aborted_group_tokens.pop(oldest, None)
 
         await self._return_group_cohort(group)
 
@@ -1543,8 +1487,6 @@ class RoboDojoGroupCohortPool:
             if handle not in cohorts:
                 cohorts.append(handle)
         self._groups.clear()
-        self._group_assigned_total.clear()
-        self._group_expected_total.clear()
         self._aborted_group_tokens.clear()
         self._session_to_group.clear()
         self._started = False

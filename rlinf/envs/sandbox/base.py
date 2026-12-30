@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
+import logging
 import os
 import shutil
 import signal
@@ -26,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -304,6 +307,50 @@ class CoWWorkspaceMixin:
 
 class ProcessGroupMixin:
     """Helpers for launching and reaping process groups cleanly."""
+
+    @staticmethod
+    def register_hang_dump_signal_handler() -> None:
+        """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
+        target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+        with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+            faulthandler.enable(file=target, all_threads=True)
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is not None:
+            with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+                faulthandler.register(
+                    sigusr1, file=target, all_threads=True, chain=False
+                )
+
+    @staticmethod
+    def dump_hung_pid_tracebacks(
+        pid: int | None,
+        *,
+        label: str,
+        action: str,
+        timeout_s: float | None,
+        flush_wait_s: float = 0.2,
+    ) -> None:
+        """Ask a timed-out child PID to dump all-thread tracebacks via SIGUSR1 before kill."""
+        if pid is None:
+            return
+        log = logging.getLogger(__name__)
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is None:
+            log.warning("%s pid=%s timed out %s.", label, pid, action)
+            return
+        log.warning(
+            "%s pid=%s timed out %s (timeout=%ss); requesting SIGUSR1 traceback dump before kill.",
+            label,
+            pid,
+            action,
+            timeout_s,
+        )
+        try:
+            os.kill(pid, sigusr1)
+        except OSError:
+            return
+        if flush_wait_s > 0.0:
+            time.sleep(float(flush_wait_s))
 
     @staticmethod
     def terminate_pgid(pgid: int | None) -> None:

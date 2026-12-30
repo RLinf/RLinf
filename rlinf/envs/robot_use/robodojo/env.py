@@ -16,10 +16,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar
 from uuid import uuid4
 
@@ -65,6 +66,13 @@ class _SharedPoolEntry:
     refcount: int = 0
 
 
+@dataclass
+class _StoppingPoolMarker:
+    loop: asyncio.AbstractEventLoop | None
+    done_event: asyncio.Event | None
+    thread_event: threading.Event = field(default_factory=threading.Event)
+
+
 class _SharedCohortPoolRegistry:
     """Process-local refcounted registry sharing one ``RoboDojoGroupCohortPool``
     across all ``RoboDojoRobotUseEnv`` instances hosted inside one ``EnvServer`` shard.
@@ -73,6 +81,7 @@ class _SharedCohortPoolRegistry:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, _SharedPoolEntry] = {}
+        self._stopping: dict[str, list[_StoppingPoolMarker]] = {}
 
     @staticmethod
     def _pool_key(
@@ -158,7 +167,13 @@ class _SharedCohortPoolRegistry:
             entry.refcount += 1
             return key, entry
 
-    def detach_for_release(self, key: str) -> RoboDojoGroupCohortPool | None:
+    def detach_for_release(
+        self, key: str
+    ) -> tuple[RoboDojoGroupCohortPool, _StoppingPoolMarker] | None:
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
         with self._lock:
             entry = self._entries.get(key)
             if entry is None:
@@ -166,8 +181,43 @@ class _SharedCohortPoolRegistry:
             entry.refcount -= 1
             if entry.refcount <= 0:
                 self._entries.pop(key, None)
-                return entry.pool
+                marker = _StoppingPoolMarker(
+                    loop=running_loop,
+                    done_event=asyncio.Event() if running_loop is not None else None,
+                )
+                self._stopping.setdefault(key, []).append(marker)
+                return entry.pool, marker
         return None
+
+    def mark_stop_complete(self, key: str, marker: _StoppingPoolMarker) -> None:
+        with self._lock:
+            markers = self._stopping.get(key)
+            if markers is not None:
+                if marker in markers:
+                    markers.remove(marker)
+                if not markers:
+                    self._stopping.pop(key, None)
+        marker.thread_event.set()
+        if marker.done_event is not None and marker.loop is not None:
+            if not marker.loop.is_closed():
+                marker.loop.call_soon_threadsafe(marker.done_event.set)
+
+    async def wait_for_prior_stops(self, key: str) -> None:
+        while True:
+            with self._lock:
+                markers = list(self._stopping.get(key, ()))
+            if not markers:
+                return
+            current_loop = asyncio.get_running_loop()
+            for marker in markers:
+                if (
+                    marker.done_event is not None
+                    and marker.loop is current_loop
+                    and not marker.done_event.is_set()
+                ):
+                    await marker.done_event.wait()
+                elif not marker.thread_event.is_set():
+                    await asyncio.to_thread(marker.thread_event.wait)
 
 
 _SHARED_POOL_REGISTRY = _SharedCohortPoolRegistry()
@@ -229,9 +279,6 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
     def pool(self) -> RoboDojoGroupCohortPool:
         return self._pool
 
-    async def _ensure_pool_started(self) -> None:
-        await self._pool.start()
-
     async def reset(
         self,
         *,
@@ -241,6 +288,10 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         """Join the GRPO cohort barrier and return Turn 0 observation."""
         await self.on_release()
         gen = self._release_generation
+        if self._pool_key is not None:
+            await _SHARED_POOL_REGISTRY.wait_for_prior_stops(self._pool_key)
+        if self._release_generation != gen:
+            raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled before open.")
         await self._pool.start()
         if self._release_generation != gen:
             raise RuntimeError("RoboDojoRobotUseEnv.reset() cancelled before open.")
@@ -340,6 +391,12 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         finally:
             if self._owns_registry_ref and self._pool_key is not None:
                 self._owns_registry_ref = False
-                pool_to_stop = _SHARED_POOL_REGISTRY.detach_for_release(self._pool_key)
-                if pool_to_stop is not None:
-                    await pool_to_stop.astop()
+                detached = _SHARED_POOL_REGISTRY.detach_for_release(self._pool_key)
+                if detached is not None:
+                    pool_to_stop, stop_marker = detached
+                    try:
+                        await pool_to_stop.astop()
+                    finally:
+                        _SHARED_POOL_REGISTRY.mark_stop_complete(
+                            self._pool_key, stop_marker
+                        )

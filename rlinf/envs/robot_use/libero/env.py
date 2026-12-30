@@ -92,8 +92,6 @@ def _parse_explicit_egl_device_ids(raw: Any) -> list[int]:
 class LiberoEpisodeBackend:
     """One stateful LIBERO simulator instance driven by unified JSON tool commands."""
 
-    _enable_zoom_crop: bool = True
-
     def __init__(
         self,
         spec: dict[str, Any],
@@ -262,34 +260,38 @@ class LiberoEpisodeBackend:
             camera_depths=self._enable_depth_tools,
             hard_reset=False,
         )
-        self._env.seed(self._seed)
-        self._env.reset()
-        init_states = suite.get_task_init_states(task_id)
-        self._env.set_init_state(init_states[trial_id])
+        try:
+            self._env.seed(self._seed)
+            self._env.reset()
+            init_states = suite.get_task_init_states(task_id)
+            self._env.set_init_state(init_states[trial_id])
 
-        wait_steps = reset_wait_steps(self._num_steps_wait)
-        zero_action = np.zeros(7, dtype=np.float64)
-        if self._reset_gripper_open:
-            zero_action[-1] = -1.0
-        with self._no_render():
-            for _ in range(wait_steps):
-                self._env.step(zero_action)
+            wait_steps = reset_wait_steps(self._num_steps_wait)
+            zero_action = np.zeros(7, dtype=np.float64)
+            if self._reset_gripper_open:
+                zero_action[-1] = -1.0
+            with self._no_render():
+                for _ in range(wait_steps):
+                    self._env.step(zero_action)
 
-        source_suite = self._spec.get("source_suite")
-        if not source_suite:
-            suite_names = getattr(suite, "task_suite_names", None)
-            if suite_names is not None and 0 <= task_id < len(suite_names):
-                source_suite = suite_names[task_id]
-            else:
-                source_suite = suite_name
-        self._initial_native_budget = native_step_budget(str(source_suite))
-        self._remaining_native_budget = self._initial_native_budget
-        self._instruction = str(
-            self._spec.get("instruction") or mirror_instruction(str(task.language))
-        )
-        self._done = False
-        self._last_gripper_cmd = "open" if self._reset_gripper_open else "close"
-        state, image_data = self._capture_obs()
+            source_suite = self._spec.get("source_suite")
+            if not source_suite:
+                suite_names = getattr(suite, "task_suite_names", None)
+                if suite_names is not None and 0 <= task_id < len(suite_names):
+                    source_suite = suite_names[task_id]
+                else:
+                    source_suite = suite_name
+            self._initial_native_budget = native_step_budget(str(source_suite))
+            self._remaining_native_budget = self._initial_native_budget
+            self._instruction = str(
+                self._spec.get("instruction") or mirror_instruction(str(task.language))
+            )
+            self._done = False
+            self._last_gripper_cmd = "open" if self._reset_gripper_open else "close"
+            state, image_data = self._capture_obs()
+        except BaseException:
+            self.close()
+            raise
         return {
             "state": state,
             "image_data": image_data,
@@ -542,8 +544,16 @@ class LiberoRobotUseEnv(RobotUseEnv):
             episode_spec["seed"] = int(seed)
         if self._backend is not None:
             self._backend.close()
-        self._backend = LiberoEpisodeBackend(episode_spec, **self._init_kwargs)
-        raw = self._backend.open()
+            self._backend = None
+        backend = LiberoEpisodeBackend(episode_spec, **self._init_kwargs)
+        self._backend = backend
+        try:
+            raw = backend.open()
+        except BaseException:
+            backend.close()
+            if self._backend is backend:
+                self._backend = None
+            raise
         cameras = list(raw.get("cameras") or LIBERO_CAMERAS)
         obs = {
             "instruction": raw.get("instruction"),

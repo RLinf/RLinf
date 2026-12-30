@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from rlinf.envs.manifest import ResourceSpec
 from rlinf.envs.registry import register_env
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from rlinf.envs.robot_use.libero.env import LiberoRobotUseEnv
@@ -42,8 +45,10 @@ def load_robot_use_libero(_env_cfg: Any = None) -> type[Any]:
         from rlinf.envs.sim.libero.utils import ensure_libero_config_before_import
 
         ensure_libero_config_before_import()
-    except Exception:
+    except ImportError:
         pass
+    except OSError as exc:
+        logger.warning("Failed to pre-initialize LIBERO config before import: %s", exc)
     from rlinf.envs.robot_use.libero.env import LiberoRobotUseEnv
 
     return LiberoRobotUseEnv
