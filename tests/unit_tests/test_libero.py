@@ -53,6 +53,7 @@ def libero_history_env(request):
     env = LiberoEnv.__new__(LiberoEnv)
     env.num_envs = 2
     env.art_cluster_states = False
+    env._shared_rendering = False
     env.skip_intermediate_renders = False
     env.history_length = 3
     env.history_stride = 2
@@ -97,11 +98,16 @@ def test_libero_history_sampling_after_rollover(libero_history_env, history_leng
     assert libero_history_env._observation_history[0][-1][0][0, 0, 0] == 6
 
 
-def test_libero_partial_reset_preserves_other_histories(libero_history_env):
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("is_libero_mem", [False, True])
+def test_libero_partial_reset_preserves_other_histories(
+    libero_history_env, shared, is_libero_mem
+):
     env = libero_history_env
+    env._shared_rendering = shared
     env._is_start = False
     env.is_eval = True
-    env.is_libero_mem = True
+    env.is_libero_mem = is_libero_mem
     env.short_memory = {"num_frames": 3, "stride": 2, "fps": 20}
     env.cfg = OmegaConf.create({"num_steps_wait": 1, "reset_gripper_open": True})
     env.seed = 0
@@ -119,7 +125,12 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
         "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]),
         "robot0_gripper_qpos": np.zeros(2),
     }
-    env.current_raw_obs = [raw_obs.copy(), raw_obs.copy()]
+    other = dict(
+        raw_obs,
+        agentview_image=np.arange(12, dtype=image_dtype).reshape(2, 2, 3),
+        robot0_eye_in_hand_image=np.arange(12, 24, dtype=image_dtype).reshape(2, 2, 3),
+    )
+    env.current_raw_obs = [raw_obs.copy(), other]
     from rlinf.envs import BatchVectorEnv
 
     class _StubLiberoWorker:
@@ -127,12 +138,24 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
             return [_seed]
 
         def reset(self):
-            return raw_obs
+            return "scene" if shared else raw_obs
+
+        def set_scenes(self, models):
+            assert models == {0: "scene"}
+
+        def render_batch(self, states):
+            assert list(states) == [0]
+            np.testing.assert_array_equal(states[0], [42])
+            return {0: {k: v for k, v in raw_obs.items() if k.endswith("_image")}}
 
         def set_init_state(self, _state):
             return raw_obs
 
         def step(self, _action):
+            if shared:
+                obs = {k: v for k, v in raw_obs.items() if not k.endswith("_image")}
+                obs["render_state"] = np.array([42])
+                return obs, 0.0, False, {}
             return raw_obs, 0.0, False, {}
 
         def reset_memory_progress(self):
@@ -148,6 +171,13 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
     before = env._get_history_obs()
     obs, _ = env.reset(env_idx=[0], reset_state_ids=[0])
 
+    for key, extract in (
+        ("main_images", get_libero_image),
+        ("wrist_images", get_libero_wrist_image),
+    ):
+        expected = extract(other, is_libero_mem=is_libero_mem)
+        np.testing.assert_array_equal(obs[key][1].numpy(), expected)
+        assert obs[key].is_contiguous()
     assert obs["history"]["frame_mask"][0].tolist() == [False, False, True]
     assert obs["history"]["main_images"][0, :, 0, 0, 0].tolist() == [0, 0, 9]
     assert obs["history"]["wrist_images"][0, :, 0, 0, 0].tolist() == [0, 0, 19]
@@ -157,6 +187,140 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
 
     assert before["main_images"][0, :, 0, 0, 0].tolist() == [2, 4, 6]
     assert before["frame_mask"][0].tolist() == [True, True, True]
+
+
+@pytest.fixture
+def render_backend(monkeypatch):
+    """Record vendor context bindings and frees without requiring a GPU."""
+    from types import SimpleNamespace
+
+    active = []
+    released = []
+
+    def load(xml):
+        data = SimpleNamespace(
+            **{
+                f"{prefix}_{suffix}": np.zeros((2, width))
+                for prefix in ("geom", "site", "cam")
+                for suffix, width in (("xpos", 3), ("xmat", 9))
+            },
+            light_xpos=np.zeros(3),
+            light_xdir=np.zeros(3),
+            xpos=np.zeros(3),
+            xmat=np.zeros(9),
+            xipos=np.zeros(3),
+            ximat=np.zeros(9),
+        )
+        model = SimpleNamespace(
+            geom_rgba=np.zeros(4), site_rgba=np.zeros(4), camera_name2id=lambda _: 0
+        )
+        return SimpleNamespace(
+            name=xml,
+            data=data,
+            model=model,
+            free=lambda: released.append((xml, active[-1])),
+        )
+
+    def context(sim, device_id):
+        return SimpleNamespace(
+            sim=sim,
+            gl_ctx=SimpleNamespace(make_current=lambda: active.append(sim.name)),
+            vopt=SimpleNamespace(geomgroup=np.zeros(2)),
+            con=SimpleNamespace(sim=sim, offWidth=640, offHeight=480),
+            render=Mock(),
+        )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "robosuite.utils.binding_utils",
+        SimpleNamespace(
+            MjSim=SimpleNamespace(from_xml_string=load),
+            MjRenderContextOffscreen=context,
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "mujoco", Mock())
+    return load, active, released
+
+
+def test_libero_shared_scene_lifetime_and_camera_samples(render_backend):
+    """Two slots can reuse the same model with independent poses and visibility."""
+    from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
+
+    load, active, released = render_backend
+    source = load("kitchen")
+    source.data.cam_xpos[1] = [1, 2, 3]
+    source.model.site_rgba[3] = 1
+    first = capture_visuals(source)
+    source.data.cam_xpos[1] = [4, 5, 6]
+    source.model.site_rgba[3] = 0
+    second = capture_visuals(source)
+
+    scenes = RenderScenes(0, False, True)
+    scenes.update({0: "kitchen", 1: "kitchen"})
+    a = scenes.prepare(0, first).sim
+    np.testing.assert_array_equal(a.data.cam_xpos[1], [1, 2, 3])
+    assert a.model.site_rgba[3] == 1
+    b = scenes.prepare(1, second).sim
+    assert a is b
+    np.testing.assert_array_equal(b.data.cam_xpos[1], [4, 5, 6])
+    assert b.model.site_rgba[3] == 0
+
+    scenes.update({0: "table"})
+    assert not released
+    assert scenes.prepare(0, second).sim.name == active[-1] == "table"
+    assert scenes.prepare(1, first).sim.name == active[-1] == "kitchen"
+    scenes.update({1: "table"})
+    assert released == [("kitchen", "kitchen")]
+    scenes.close()
+    scenes.close()
+    assert released == [("kitchen", "kitchen"), ("table", "table")]
+
+
+@pytest.mark.parametrize(
+    ("failures", "depth_only"), [(0, False), (1, False), (1, True), (2, False)]
+)
+def test_libero_readback_retries_same_sample_once(
+    monkeypatch, render_backend, failures, depth_only
+):
+    """Recover unwritten buffers and preserve legitimate black frames."""
+    from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
+
+    load, _, released = render_backend
+    source = load("table")
+    source.data.cam_xpos[0] = [1, 2, 3]
+    state = capture_visuals(source)
+    calls = []
+
+    def read_pixels(rgb, z, viewport, con):
+        calls.append(con.sim)
+        np.testing.assert_array_equal(con.sim.data.cam_xpos[0], [1, 2, 3])
+        if depth_only or len(calls) > failures:
+            rgb.fill(0)
+            rgb[-1] = [255, 0, 255]
+        if len(calls) > failures:
+            z.fill(0.5)
+
+    vendor = Mock(mjr_readPixels=read_pixels)
+    monkeypatch.setitem(sys.modules, "mujoco", vendor)
+    scenes = RenderScenes(0, False, True)
+    scenes.update({1: "table"})
+    if failures == 2:
+        with pytest.raises(RuntimeError, match="wrist.*slot 1.*failed readback twice"):
+            scenes.render(1, state, "wrist", 9, 5, True)
+    else:
+        rgb, z = scenes.render(1, state, "wrist", 9, 5, True)
+        assert rgb.shape == (5, 9, 3) and not rgb.any()
+        assert z.shape == (5, 9) and (z == 0.5).all()
+    assert len(calls) == (2 if failures else 1)
+    assert vendor.mjr_rectangle.call_count == len(calls)
+    vendor.MjrRect.assert_any_call(0, 5, 9, 1)
+    vendor.MjrRect.assert_any_call(0, 0, 9, 6)
+    if failures:
+        assert calls[0] is not calls[1]
+        assert released == [("table", "table")]
+    assert vendor.mjr_finish.call_count == int(bool(failures))
+    scenes.close()
+    assert vendor.mjr_finish.call_count == len(calls)
 
 
 @pytest.mark.parametrize(
@@ -521,6 +685,23 @@ def test_libero_in_process_config_validation(libero_reset_env):
         env._init_env()
 
 
+def test_libero_shared_renderer_config_validation(libero_reset_env, monkeypatch):
+    """Reject incompatible modes before launching any worker."""
+    env = _in_process_libero_env(libero_reset_env, renderer="shared_mujoco")
+    with pytest.raises(ValueError, match="use_subproc_vector_env"):
+        env._init_env()
+
+    env.cfg.use_subproc_vector_env = True
+    for variant in ("pro", "plus"):
+        monkeypatch.setenv("LIBERO_TYPE", variant)
+        with pytest.raises(ValueError, match="standard LIBERO"):
+            env._init_env()
+    monkeypatch.setenv("LIBERO_TYPE", "standard")
+    env.cfg.init_params.camera_segmentations = "instance"
+    with pytest.raises(ValueError, match="camera_segmentations"):
+        env._init_env()
+
+
 def test_libero_in_process_failed_reconfigure(libero_reset_env, tmp_path):
     log = tmp_path / "closed"
     env = _in_process_libero_env(libero_reset_env, close_log=str(log))
@@ -740,6 +921,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     env.prev_step_reward = np.zeros(2)
     env._elapsed_steps = np.zeros(2, dtype=np.int32)
     env._init_metrics()
+    env._shared_rendering = False
     env.env = BatchVectorEnv([Simulator, Simulator], in_process=True)
 
     counts = []
@@ -894,6 +1076,7 @@ def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
     env.use_step_penalty = False
     env.use_fixed_reset_state_ids = True
     env.skip_intermediate_renders = True
+    env._shared_rendering = False
     env.short_memory = None
     env.specific_reset_id = None
     env.current_raw_obs = None

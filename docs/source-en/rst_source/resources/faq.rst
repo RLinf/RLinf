@@ -302,14 +302,18 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 
    * Use **osmesa** for rendering by setting ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` in your running script. CPU rendering with osmesa is roughly 10× slower than EGL.
 
-Black Frames in LIBERO
-~~~~~~~~~~~~~~~~~~~~~~
+LIBERO Stalls or Returns Black Frames
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Symptom:** LIBERO camera images are black or nearly black under EGL, but simulation states and rewards look normal.
+With EGL, LIBERO cameras can return black or nearly black frames even when simulation states and rewards look normal. If ``reset()`` or ``step()`` takes minutes, check the worker stacks for ``mjr_render`` or ``mjr_readPixels``.
 
-**Cause:** LIBERO starts one subprocess per environment by default. On some GPU and driver combinations, EGL can return black frames when multiple processes render on the same GPU.
+By default, each environment renders in its own subprocess. If the problem occurs only when several processes render on the same GPU, use one EGL rendering process per affected GPU. Choose one of these modes.
 
-**Fix:** Assign one environment worker per GPU and run LIBERO environments inside the worker process by setting ``use_subproc_vector_env: false`` for training or evaluation as needed. If you evaluate during training, set both.
+**Keep physics parallel.** For standard LIBERO with RGB or depth cameras, add ``++env.train.init_params.renderer=shared_mujoco`` to the training command. For standalone evaluation, use ``++env.eval.init_params.renderer=shared_mujoco``. One subprocess per pool renders all views in sequence. If a readback fails its check, the renderer redraws the same frame once. A second failure raises an error.
+
+If the driver hangs, use ``++env.train.process.rpc_timeout_s=240`` or ``++env.eval.process.rpc_timeout_s=240`` to limit the wait for each subprocess call. The timeout is in seconds. Allow enough time for startup and resets.
+
+**Run all environments in one process.** Keep the default ``renderer`` and disable subprocesses as shown below. If training and evaluation share a worker process, apply the setting to both pools.
 
 .. code-block:: yaml
 
@@ -319,7 +323,9 @@ Black Frames in LIBERO
      eval:
        use_subproc_vector_env: false
 
-Each worker steps its environments in sequence inside one process, which can reduce throughput. If your own code shares that process and draws random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox. To keep separate simulator subprocesses, switch the GPU driver version or follow the OSMesa instructions above to render on the CPU.
+This mode steps environments in sequence, which can reduce throughput. If other code in the same process generates random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox.
+
+Check both cameras and compare step times with the same number of environments. If EGL still fails, switch to OSMesa as described above and use the default renderer.
 
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

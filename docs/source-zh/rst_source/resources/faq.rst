@@ -302,14 +302,18 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 
    * 改用 **osmesa** 渲染：在运行脚本中将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 设为 ``"osmesa"``。使用 CPU 渲染的 osmesa 速度通常比 EGL 慢约 10 倍。
 
-LIBERO 相机画面全黑
-~~~~~~~~~~~~~~~~~~~~
+LIBERO 卡顿或相机画面全黑
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**现象：** LIBERO 使用 EGL 渲染时，相机画面全黑或接近全黑，但仿真状态和奖励正常。
+LIBERO 使用 EGL 渲染时，即使仿真状态和奖励正常，相机画面也可能全黑或接近全黑。如果 ``reset()`` 或 ``step()`` 耗时几分钟，检查子进程的调用栈，看是否卡在 ``mjr_render`` 或 ``mjr_readPixels``\ 。
 
-**原因：** LIBERO 默认为每个环境启动一个子进程。在某些 GPU 和驱动组合下，多个进程同时在同一张 GPU 上用 EGL 渲染时，可能会出现黑帧。
+默认情况下，每个环境都在自己的子进程中渲染。如果只有多个进程共用一张 GPU 渲染时才出现问题，请在每张受影响的 GPU 上只用一个进程做 EGL 渲染，并选择以下两种方式之一。
 
-**修复：** 每张 GPU 只分配一个环境 worker，并在 YAML 配置中设置 ``use_subproc_vector_env: false``，让环境在 worker 进程内运行。训练期间还要评估时，两处都要设置。
+**并行运行物理仿真。** 标准版 LIBERO 使用 RGB 或深度相机时，在训练命令末尾加上 ``++env.train.init_params.renderer=shared_mujoco``\ 。单独评估时用 ``++env.eval.init_params.renderer=shared_mujoco``\ 。每个环境池由一个子进程依次渲染所有相机的画面。如果读回的图像未通过检查，渲染器会重新渲染这一帧。再次检查失败就会报错。
+
+如果驱动调用一直不返回，可用 ``++env.train.process.rpc_timeout_s=240`` 或 ``++env.eval.process.rpc_timeout_s=240`` 限制每次调用子进程的等待时间。超时时间以秒为单位，要留足启动和重置所需的时间。
+
+**在同一进程中运行所有环境。** 保留默认的 ``renderer``\ ，按以下配置关闭子进程。如果训练和评估共用一个 worker 进程，两个环境池都要设置。
 
 .. code-block:: yaml
 
@@ -319,7 +323,9 @@ LIBERO 相机画面全黑
      eval:
        use_subproc_vector_env: false
 
-该模式在单个 worker 进程内依次推进各个环境，吞吐量可能下降。如果同一进程里的其他代码需要并发生成随机数，请使用 ``np.random.default_rng()`` 或将环境放到独立进程沙箱中运行。如需保留独立仿真子进程，可更换 GPU 驱动版本，或按上文说明改用 OSMesa 在 CPU 上渲染。
+这种方式会依次推进各个环境，吞吐量可能下降。如果同一进程中的其他代码也在并发生成随机数，请用 ``np.random.default_rng()`` 或将环境放到独立的进程沙箱中运行。
+
+保持环境数量不变，检查两台相机的画面，并对比每步耗时。如果 EGL 仍然出错，按上文说明改用 OSMesa，并使用默认的渲染器。
 
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~
