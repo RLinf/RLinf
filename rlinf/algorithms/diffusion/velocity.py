@@ -43,19 +43,17 @@ _CONDITION_INPUT_EXCLUDED_KEYS = frozenset(
 
 def filter_velocity_condition_inputs(
     forward_inputs: Mapping[str, Any],
-    indices: torch.Tensor | slice | None = None,
 ) -> dict[str, Any]:
     """Strip rollout and diffusion bookkeeping keys, keeping model condition inputs.
 
     Preserves model-specific condition tensors such as Cosmos3's
     ``nft_joint_x0`` and ``nft_joint_noise``.
     """
-    inputs = {
+    return {
         key: value
         for key, value in forward_inputs.items()
         if not key.startswith("art_") and key not in _CONDITION_INPUT_EXCLUDED_KEYS
     }
-    return inputs if indices is None else select_nested_rows(inputs, indices)
 
 
 def forward_velocity(
