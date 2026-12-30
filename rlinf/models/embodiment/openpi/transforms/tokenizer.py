@@ -17,10 +17,14 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from rlinf.models.embodiment.openpi.transforms import download
+
+if TYPE_CHECKING:
+    import sentencepiece
 
 _PALIGEMMA_TOKENIZER_URI = "gs://big_vision/paligemma_tokenizer.model"
 
@@ -29,22 +33,32 @@ class PaligemmaTokenizer:
     """PaliGemma prompt tokenizer for Pi0 and Pi0.5 (JAX-free)."""
 
     def __init__(self, max_len: int = 48) -> None:
-        try:
-            import sentencepiece
-        except ImportError as exc:
-            raise ImportError(
-                "PaligemmaTokenizer requires `sentencepiece`. Install OpenPI "
-                "dependencies from `requirements/embodied/models/openpi.txt`."
-            ) from exc
-
         self._max_len = max_len
-        path = download.maybe_download(_PALIGEMMA_TOKENIZER_URI, gs={"token": "anon"})
-        with path.open("rb") as f:
-            self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
+        self._tokenizer: sentencepiece.SentencePieceProcessor | None = None
+
+    def _load_tokenizer(self) -> sentencepiece.SentencePieceProcessor:
+        if self._tokenizer is None:
+            try:
+                import sentencepiece
+            except ImportError as exc:
+                raise ImportError(
+                    "PaligemmaTokenizer requires `sentencepiece`. Install OpenPI "
+                    "dependencies from `requirements/embodied/models/openpi.txt`."
+                ) from exc
+
+            path = download.maybe_download(
+                _PALIGEMMA_TOKENIZER_URI, gs={"token": "anon"}
+            )
+            with path.open("rb") as f:
+                self._tokenizer = sentencepiece.SentencePieceProcessor(
+                    model_proto=f.read()
+                )
+        return self._tokenizer
 
     def tokenize(
         self, prompt: str, state: np.ndarray | None = None
     ) -> tuple[np.ndarray, np.ndarray]:
+        tokenizer = self._load_tokenizer()
         cleaned_text = prompt.strip().replace("_", " ").replace("\n", " ")
         if state is not None:
             # Pi0.5 format: state is discretized into 256 bins in [-1, 1] and embedded in text.
@@ -53,12 +67,12 @@ class PaligemmaTokenizer:
             )
             state_str = " ".join(map(str, discretized_state))
             full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
-            tokens = self._tokenizer.encode(full_prompt, add_bos=True)
+            tokens = tokenizer.encode(full_prompt, add_bos=True)
         else:
             # Pi0 format: tokenize "\n" separately as the "start of answer" token.
-            tokens = self._tokenizer.encode(
-                cleaned_text, add_bos=True
-            ) + self._tokenizer.encode("\n")
+            tokens = tokenizer.encode(cleaned_text, add_bos=True) + tokenizer.encode(
+                "\n"
+            )
 
         tokens_len = len(tokens)
         if tokens_len < self._max_len:
