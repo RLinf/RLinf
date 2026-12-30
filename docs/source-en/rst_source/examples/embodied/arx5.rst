@@ -257,7 +257,7 @@ Setup and Run
          export ARX5_SFT_CHECKPOINT="$(realpath ./logs/arx5_sft/dual_arx5_tcp_rot6d_openpi_sft/checkpoints/global_step_30000/actor/model_state_dict/full_weights.pt)"
          export ARX5_NORM_STATS="$(realpath ./arx5-data/lerobot_merged/norm_stats.json)"
          export ARX5_TASK_DESCRIPTION="Pick and place the objects with both arms."
-         rlinf train --async realworld_dual_arx5_dagger_openpi
+         RAY_FLUSH_DRIVER_LOGS=1 rlinf train --async realworld_dual_arx5_dagger_openpi
 
       **3. Correct actions and stop**
 
@@ -265,7 +265,7 @@ Setup and Run
 
       When switching hands, hold the other grip button before releasing the first. Taking over after releasing both can wait for a policy response.
 
-      Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Press Ctrl+C to stop and wait for both arms to park before exiting.
+      Press **X** for success or **A** for failure. Each episode ends with reset and waits for **B** again. Set down any objects held by the grippers before pressing Ctrl+C, then check that both arms have parked.
 
       The launcher creates ``logs/<timestamp>-realworld_dual_arx5_dagger_openpi/`` as ``<log_dir>``. If you override it with ``--log-dir`` or ``RLINF_LOG_DIR``, choose a separate directory for each run. On the GPU host, find:
 

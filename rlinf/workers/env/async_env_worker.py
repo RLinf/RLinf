@@ -14,10 +14,8 @@
 
 import asyncio
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf.omegaconf import DictConfig
 
-from rlinf.envs import EnvRegistry, SupportedEnvType
-from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel, Worker
 from rlinf.workers.env.env_worker import EnvWorker
 
@@ -25,90 +23,42 @@ from rlinf.workers.env.env_worker import EnvWorker
 class AsyncEnvWorker(EnvWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
-        self._env_future: asyncio.Future | None = None
-        self._train_stop_task: asyncio.Task | None = None
-        self._train_stop_requested: bool = False
-        self._envs_ready: bool = False
+        self._interact_task: asyncio.Task = None
+        self._initial_reset: asyncio.Future[None] | None = None
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
 
-    def _can_stop_train(self) -> bool:
-        return bool(self.env_list) and all(
-            get_env_attr(env, "supports_cooperative_stop", False)
-            for env in self.env_list
+    async def init_worker(self) -> None:
+        """Keep shutdown reachable while the first DAgger reset waits for the operator."""
+        self._setup_envs()
+        if not (
+            self.enable_online_lerobot
+            and self.train_assignment.cfg.auto_reset
+            and all("request_stop" in env.methods for env in self.env_list)
+        ):
+            self._init_env()
+            return
+
+        self._initial_reset = asyncio.get_running_loop().run_in_executor(
+            None, self._init_env
         )
-
-    def cooperative_stop_targets(self) -> tuple[bool, bool]:
-        """Return the training and evaluation tasks' stop capabilities."""
-        if self._envs_ready:
-            train, eval_ = self._can_stop_train(), self.supports_cooperative_stop()
-            if (self.enable_train and not train) or (self.enable_eval and not eval_):
-                return False, False
-            return train, eval_
-        for assignment in (self.train_assignment, self.eval_assignment):
-            if assignment is None:
-                continue
-            cfg = assignment.cfg
-            env_dir = cfg.get("dir") or self.cfg.env.get("dir") or ".rlinf"
-            env_type = EnvRegistry.resolve_supported_env_type(
-                cfg.env_type, env_dir=env_dir
-            )
-            if env_type is not SupportedEnvType.REAL:
-                return False, False
-            from rlinf.envs.real.registry import task_supports_cooperative_stop
-
-            task_id = OmegaConf.select(cfg, "init_params.id")
-            if not task_supports_cooperative_stop(task_id):
-                return False, False
-        return self.enable_train, self.enable_eval
-
-    async def init_worker(self):
-        await self._sync_setup_barrier(async_op=True).async_wait()
-        if self._train_stop_requested or self.should_stop:
-            return
-        if any(self.cooperative_stop_targets()):
-            self._setup_future = asyncio.get_running_loop().run_in_executor(
-                None, self._setup_envs
-            )
-            try:
-                await asyncio.shield(self._setup_future)
-            finally:
-                if self._setup_future.done():
-                    self._setup_future = None
-        else:
-            self._setup_envs()
-        self._envs_ready = True
-        await asyncio.sleep(0)
-        if self._train_stop_requested or self.should_stop:
-            return
         try:
-            await self._call_train_env(self._init_env)
-        except asyncio.CancelledError:
-            if not self._train_stop_requested:
+            await asyncio.shield(self._initial_reset)
+        except KeyboardInterrupt:
+            if not self.should_stop:
                 raise
 
-    async def _call_train_env(self, func, *args, **kwargs):
-        if not self._can_stop_train():
-            return func(*args, **kwargs)
-        if self._train_stop_requested:
-            raise asyncio.CancelledError
-
-        future = self._env_future = asyncio.get_running_loop().run_in_executor(
-            None, lambda: func(*args, **kwargs)
-        )
+    async def _shutdown(self, unregister: bool = True) -> None:
+        reset = self._initial_reset
         try:
-            result = await asyncio.shield(future)
-        except KeyboardInterrupt as exc:
-            if self._train_stop_requested:
-                raise asyncio.CancelledError from None
-            raise RuntimeError(f"Environment interrupted: {exc}") from exc
+            if reset is not None and not reset.done():
+                self.should_stop = True
+                for env in self.env_list:
+                    await asyncio.to_thread(env.request_stop)
+                await asyncio.wait([reset])
         finally:
-            if future.done():
-                self._env_future = None
-        if self._train_stop_requested:
-            raise asyncio.CancelledError
-        return result
+            super()._shutdown(unregister=unregister)
 
     @Worker.timer("interact")
     async def interact(
@@ -118,8 +68,6 @@ class AsyncEnvWorker(EnvWorker):
         reward_channel: Channel | None,
         metric_channel: Channel,
     ):
-        if self._train_stop_requested:
-            return
         assert self._interact_task is None or self._interact_task.done(), (
             "Previous interact task is still running while a new interact call is made."
         )
@@ -163,28 +111,6 @@ class AsyncEnvWorker(EnvWorker):
             }
             metric_channel.put(metrics, async_op=True)
 
-    async def close_train_envs(self) -> bool | None:
-        self._train_stop_requested = True
-        if self._setup_future is not None:
-            await asyncio.wait([self._setup_future])
-        if not self.env_list:
-            return None
-        if not self._can_stop_train():
-            return False
-        if self._train_stop_task is None:
-            self._train_stop_task = asyncio.create_task(
-                self._close_envs(
-                    self.env_list,
-                    (self._env_future, self._interact_task),
-                    cancel_tasks=(self._interact_task,),
-                )
-            )
-        await asyncio.shield(self._train_stop_task)
-        self._env_future = None
-        return True
-
     async def stop(self):
-        if self._interact_task is not None and not self._can_stop_train():
+        if self._interact_task is not None and not self._interact_task.done():
             self._interact_task.cancel()
-        else:
-            await self.close_train_envs()

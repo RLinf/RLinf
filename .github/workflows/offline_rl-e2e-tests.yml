@@ -58,6 +58,12 @@ jobs:
           unset PYTHONPATH
           rlinf train tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml
 
+      - name: CFG OpenPI 0.5 LIBERO eval test
+        timeout-minutes: 15
+        run: |
+          unset PYTHONPATH
+          rlinf eval tests/e2e_tests/evaluations/libero_spatial_openpi_cfg_eval.yaml
+
       - name: Clean up
         if: always()
         run: |

@@ -1950,12 +1950,14 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
     obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
-    assert term.tolist() == [[False, False, False, not timeout]]
-    assert trunc.tolist() == [[False, False, False, timeout]]
     if not stop_chunk:
+        assert term.tolist() == [[False, False, False, not timeout]]
+        assert trunc.tolist() == [[False, False, False, timeout]]
         assert infos[-1]["final_observation"]["states"].item() == 3
         assert "valid_action_mask" not in infos[-1]
         return
+    assert term.tolist() == [[False, not timeout, False, False]]
+    assert trunc.tolist() == [[False, timeout, False, False]]
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
@@ -1981,6 +1983,66 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     else:
         [episode] = episodes
         assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
+
+
+def test_real_world_env_multi_env_early_stop_aligns_valid_action_mask_and_dones():
+    from rlinf.envs.real.env import RealWorldEnv
+
+    # Env 0 terminates on step 0 (with overlapping truncation) without end_action_chunk;
+    # Env 1 triggers end_action_chunk on step 2 via a per-env array flag.
+    multi_env = object.__new__(RealWorldEnv)
+    multi_env.num_envs = 2
+    multi_env.auto_reset = True
+    multi_env.ignore_terminations = False
+    multi_env.use_fixed_reset_state_ids = False
+    multi_env._notify_action_chunk_begin = lambda: None
+    multi_results = iter(
+        [
+            (
+                {"states": torch.full((2, 1), 0.0)},
+                torch.tensor([1.0, 0.0]),
+                torch.tensor([True, False]),
+                torch.tensor([True, False]),
+                {"end_action_chunk": np.array([False, False])},
+            ),
+            (
+                {"states": torch.full((2, 1), 1.0)},
+                torch.tensor([-1.0, 0.0]),
+                torch.tensor([True, False]),
+                torch.tensor([False, False]),
+                {"end_action_chunk": np.array([False, False])},
+            ),
+            (
+                {"states": torch.full((2, 1), 2.0)},
+                torch.tensor([0.0, 2.0]),
+                torch.tensor([True, True]),
+                torch.tensor([False, False]),
+                {"end_action_chunk": np.array([False, True])},
+            ),
+        ]
+    )
+    multi_env.step = lambda *args, **kwargs: next(multi_results)
+    multi_env.reset = lambda **kwargs: ({"states": torch.full((2, 1), 99.0)}, {})
+
+    _, rewards, terminations, truncations, multi_infos = multi_env.chunk_step(
+        np.zeros((2, 4, 1))
+    )
+    assert multi_infos[-1]["valid_action_mask"].tolist() == [
+        [True, False, False, False],
+        [True, True, True, False],
+    ]
+    assert rewards.tolist() == [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+    ]
+    assert terminations.tolist() == [
+        [True, False, False, False],
+        [False, False, True, False],
+    ]
+    assert truncations.tolist() == [
+        [False, False, False, False],
+        [False, False, False, False],
+    ]
 
 
 @pytest.fixture
@@ -3457,12 +3519,14 @@ def test_every_shipped_config_names_a_registered_task():
     assert unknown == []
 
 
-def test_the_retired_env_type_still_resolves_and_warns():
-    from rlinf.envs import SupportedEnvType
+def test_real_env_is_registered_as_physical_and_retired_alias_rejected():
+    from rlinf.envs import EnvRegistry
 
-    assert SupportedEnvType("real") is SupportedEnvType.REAL
-    with pytest.warns(DeprecationWarning, match="'realworld' is retired"):
-        assert SupportedEnvType("realworld") is SupportedEnvType.REAL
+    manifest = EnvRegistry.get("real")
+    assert manifest.name == "real"
+    assert manifest.physical is True
+    with pytest.raises(KeyError):
+        EnvRegistry.get("realworld")
 
 
 def test_no_worker_compares_the_env_type_to_a_bare_string():
@@ -5845,6 +5909,7 @@ class _FakeEnv:
     def __init__(self):
         self.unwrapped = self
         self.device = "cpu"
+        self.gpu_sim_enabled = True
         self.scene = _FakeScene()
         self._main_rng = "main_rng"
         self._batched_main_rng = _FakeBatchedRng()
@@ -5984,31 +6049,27 @@ def test_maniskill_training_reset_keeps_reconfigure_default(
     assert ("episode_id" in env.env.options) is fixed_ids
 
 
-class _FakeManiskillEnv:
-    pass
-
-
-def _load_maniskill_offload_module(monkeypatch):
-    repo_root = Path(__file__).resolve().parents[2]
-    module_path = (
-        repo_root / "rlinf" / "envs" / "sim" / "maniskill" / "maniskill_offload_env.py"
-    )
-
-    fake_package = types.ModuleType("rlinf.envs.sim.maniskill")
-    fake_package.__path__ = [str(module_path.parent)]
-    fake_env_module = types.ModuleType("rlinf.envs.sim.maniskill.maniskill_env")
-    fake_env_module.ManiskillEnv = _FakeManiskillEnv
-
-    monkeypatch.setitem(sys.modules, "rlinf.envs.sim.maniskill", fake_package)
-    monkeypatch.setitem(
-        sys.modules, "rlinf.envs.sim.maniskill.maniskill_env", fake_env_module
-    )
-    monkeypatch.delitem(
-        sys.modules, "rlinf.envs.sim.maniskill.maniskill_offload_env", raising=False
-    )
+def _load_maniskill_env_module(monkeypatch):
+    package = "rlinf.envs.sim.maniskill"
+    package_dir = Path(__file__).resolve().parents[2] / "rlinf/envs/sim/maniskill"
+    fake_package = types.ModuleType(package)
+    fake_package.__path__ = [str(package_dir)]
+    monkeypatch.setitem(sys.modules, package, fake_package)
+    sdk_modules = {
+        "mani_skill.envs.sapien_env": SimpleNamespace(BaseEnv=object),
+        "mani_skill.utils": SimpleNamespace(common=None, gym_utils=None),
+        "mani_skill.utils.common": SimpleNamespace(torch_clone_dict=dict),
+        "mani_skill.utils.structs.types": SimpleNamespace(Array=torch.Tensor),
+        "mani_skill.utils.visualization.misc": SimpleNamespace(
+            put_info_on_image=None, tile_images=None
+        ),
+    }
+    for name, module in sdk_modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delitem(sys.modules, f"{package}.maniskill_env", raising=False)
 
     spec = importlib.util.spec_from_file_location(
-        "rlinf.envs.sim.maniskill.maniskill_offload_env", module_path
+        f"{package}.maniskill_env", package_dir / "maniskill_env.py"
     )
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
@@ -6016,72 +6077,87 @@ def _load_maniskill_offload_module(monkeypatch):
     return module
 
 
-def _make_core(module):
-    core = object.__new__(module._ManiskillEnvCore)
-    core.env = _FakeEnv()
-    core.seed = 10
-    core.device = "cpu"
-    core.prev_step_reward = torch.tensor([0.5])
-    core.reset_state_ids = torch.tensor([1])
-    core._generator = torch.Generator()
-    core._generator.manual_seed(0)
-    core.is_start = True
-    core.record_metrics = False
-    return core
+def _make_maniskill_state_env(module):
+    env = object.__new__(module.ManiskillEnv)
+    env.env = _FakeEnv()
+    env.seed = 10
+    env.prev_step_reward = torch.tensor([0.5])
+    env.reset_state_ids = torch.tensor([1])
+    env._generator = torch.Generator()
+    env._generator.manual_seed(0)
+    env._is_start = True
+    env.record_metrics = False
+    return env
 
 
-def test_maniskill_offload_state_does_not_require_record_video_counter(monkeypatch):
-    module = _load_maniskill_offload_module(monkeypatch)
-    core = _make_core(module)
-
-    state_buffer = core.get_state()
-    state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
-
-    assert "video_cnt" not in state
-
-
-def test_maniskill_offload_load_state_accepts_state_without_video_counter(
+def test_maniskill_state_returns_none_before_reset_and_excludes_video_counter(
     monkeypatch,
 ):
-    module = _load_maniskill_offload_module(monkeypatch)
+    module = _load_maniskill_env_module(monkeypatch)
+    env = _make_maniskill_state_env(module)
+    orig_reset_tensor = torch.tensor([1.0, 2.0])
+    env.env.task_reset_states = {"obj_pose": orig_reset_tensor}
+
+    state_buffer = env.get_state()
+    assert state_buffer is not None
+    state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
+    assert "video_cnt" not in state
+    # get_state() must not mutate self.env.task_reset_states in place.
+    assert env.env.task_reset_states["obj_pose"] is orig_reset_tensor
+
+    env.env._init_raw_obs = None
+    assert env.get_state() is None
+
+    # CPU PhysX backend (gpu_sim_enabled=False, no cuda_* buffers on scene.px)
+    # returns None cleanly instead of raising AttributeError.
+    env.env._init_raw_obs = {"obs": torch.tensor([1.0])}
+    env.env.gpu_sim_enabled = False
+    env.env.scene.px = object()
+    assert env.get_state() is None
+
+
+def test_maniskill_load_state_accepts_state_without_video_counter(
+    monkeypatch,
+):
+    module = _load_maniskill_env_module(monkeypatch)
     monkeypatch.setattr(
         module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
     )
-    core = _make_core(module)
+    env = _make_maniskill_state_env(module)
 
     source_state = torch.load(
-        io.BytesIO(core.get_state()),
+        io.BytesIO(env.get_state()),
         map_location="cpu",
         weights_only=False,
     )
     assert "video_cnt" not in source_state
 
-    core.load_state(_serialize_state(source_state))
+    env.load_state(_serialize_state(source_state))
 
-    assert core.env.reset_seed == core.seed
-    assert core.env.reset_options == {"reconfigure": False}
-    torch.testing.assert_close(core.env.loaded_state["sim"], torch.tensor([2.0]))
-    assert core.env.scene.timestep == 0.02
-    assert not hasattr(core, "video_cnt")
+    assert env.env.reset_seed == env.seed
+    assert env.env.reset_options == {"reconfigure": False}
+    torch.testing.assert_close(env.env.loaded_state["sim"], torch.tensor([2.0]))
+    assert env.env.scene.timestep == 0.02
+    assert not hasattr(env, "video_cnt")
 
 
-def test_maniskill_offload_load_state_ignores_legacy_video_counter(monkeypatch):
-    module = _load_maniskill_offload_module(monkeypatch)
+def test_maniskill_load_state_ignores_legacy_video_counter(monkeypatch):
+    module = _load_maniskill_env_module(monkeypatch)
     monkeypatch.setattr(
         module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
     )
-    core = _make_core(module)
+    env = _make_maniskill_state_env(module)
 
     source_state = torch.load(
-        io.BytesIO(core.get_state()),
+        io.BytesIO(env.get_state()),
         map_location="cpu",
         weights_only=False,
     )
     source_state["video_cnt"] = 7
 
-    core.load_state(_serialize_state(source_state))
+    env.load_state(_serialize_state(source_state))
 
-    assert not hasattr(core, "video_cnt")
+    assert not hasattr(env, "video_cnt")
 
 
 def _serialize_state(state):
@@ -6949,8 +7025,22 @@ def test_robotwin_env_passes_its_camera_near_to_robotwin(
         "robotwin.envs.vector_env",
         types.SimpleNamespace(VectorEnv=FakeVectorEnv),
     )
+    sapien_render = types.ModuleType("sapien.render")
+    sapien_render.set_camera_shader_dir = lambda shader_dir: None
+    sapien_pkg = types.ModuleType("sapien")
+    sapien_pkg.render = sapien_render
+    monkeypatch.setitem(sys.modules, "sapien", sapien_pkg)
+    monkeypatch.setitem(sys.modules, "sapien.render", sapien_render)
     monkeypatch.setattr(robotwin_env.mp, "set_start_method", lambda *a, **k: None)
     monkeypatch.setenv("ASSETS_PATH", "unused")
+    for key in (
+        "VK_ICD_FILENAMES",
+        "VK_DRIVER_FILES",
+        "MESA_SHADER_CACHE_DIR",
+        "LP_NUM_THREADS",
+        "RLINF_MANAGED_LP_NUM_THREADS",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
     env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
     env.cfg = OmegaConf.create(
@@ -6961,6 +7051,9 @@ def test_robotwin_env_passes_its_camera_near_to_robotwin(
         }
     )
     env.num_envs = 2
+    env.seed_offset = 0
+    env.total_num_processes = 1
+    env.worker_info = None
     env.reset_state_ids = torch.tensor([7, 8])
     env._init_env()
 
@@ -7017,48 +7110,6 @@ def test_arx5_close_releases_sessions_and_executors(monkeypatch, state):
     for executor in executors:
         with pytest.raises(RuntimeError, match="shutdown"):
             executor.submit(lambda: None)
-
-
-@pytest.mark.parametrize("fail_left", [False, True])
-def test_arx5_close_opens_both_grippers_before_parking(monkeypatch, fail_left):
-    from robot_mocks.sdks import arx5
-
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.robotics import DualARX5Config
-
-    sdk = arx5()["bimanual"]
-    monkeypatch.setitem(sys.modules, "bimanual", sdk)
-    env = DualARX5Env(
-        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
-    )
-    expected = [arm.gripper_open for arm in env._arms]
-    if fail_left:
-        monkeypatch.setattr(
-            sdk.SingleArm.instances[0],
-            "set_gripper_pos",
-            Mock(side_effect=RuntimeError("CAN gripper timeout")),
-        )
-        expected[0] = 0.0
-    parked_with = []
-    command = sdk.SingleArm.set_joint_positions
-
-    def park(device, positions, duration):
-        parked_with.append([arm.gripper for arm in sdk.SingleArm.instances])
-        return command(device, positions, duration)
-
-    monkeypatch.setattr(sdk.SingleArm, "set_joint_positions", park)
-    for device in sdk.SingleArm.instances:
-        device.gripper = 0.0
-        device.joints[:] = 0.02
-    env.close()
-    env.close()
-
-    assert parked_with
-    np.testing.assert_allclose(parked_with, np.tile(expected, (len(parked_with), 1)))
-    assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
-    assert all(
-        np.max(np.abs(device.joints)) < 0.01 for device in sdk.SingleArm.instances
-    )
 
 
 @pytest.mark.parametrize("failed_component", ["right_arm", "camera"])
@@ -7416,8 +7467,6 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     from robot_mocks.sdks import arx5
 
     from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.envs.real.env import RealWorldEnv
-    from rlinf.envs.real.venv import NoAutoResetSyncVectorEnv
     from rlinf.robotics import DualARX5Config
     from rlinf.workers.env.env_worker import EnvWorker
 
@@ -7429,10 +7478,7 @@ def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, fa
     # Only the scheduler constructor is bypassed; cleanup runs on a real env
     # and real drivers backed by the external SDK fake.
     worker = object.__new__(EnvWorker)
-    wrapped = object.__new__(RealWorldEnv)
-    wrapped.env = NoAutoResetSyncVectorEnv([lambda: base])
-    worker.eval_env_list = [wrapped]
-    worker._setup_future = worker._eval_stop_task = None
+    worker.eval_env_list = [base]
     worker.should_stop = False
     worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("arx5-cleanup-test")
@@ -7705,14 +7751,11 @@ def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
 
     worker = object.__new__(EnvWorker)
     worker.eval_env_list = [
-        SimpleNamespace(supports_cooperative_stop=True, close=fail_close),
-        SimpleNamespace(
-            supports_cooperative_stop=True, close=lambda: closed.append("stage1")
-        ),
+        SimpleNamespace(close=fail_close),
+        SimpleNamespace(close=lambda: closed.append("stage1")),
     ]
     worker.should_stop = False
     worker._eval_future = None
-    worker._setup_future = worker._eval_stop_task = None
     worker._active_proxy_eval_tasks = {}
     worker._logger = logging.getLogger("eval-close-stages-test")
     worker._stacklevel = 1
@@ -7774,23 +7817,6 @@ def test_data_collector_stop_propagates_teardown_exception():
 
     with pytest.raises(RuntimeError, match="park failed"):
         asyncio.run(run_and_stop())
-
-
-def test_task_stop_capability_does_not_run_hardware_setup(monkeypatch):
-    import rlinf.envs.real as real
-    from rlinf.envs.real.env import RealWorldEnv
-    from rlinf.envs.real.registry import task_supports_cooperative_stop
-
-    setup = Mock()
-    monkeypatch.setattr(real, "_setup_done", False)
-    monkeypatch.setattr(RealWorldEnv, "realworld_setup", setup)
-    assert task_supports_cooperative_stop("DualARX5TCPEnv-v1")
-    assert not task_supports_cooperative_stop("SO101ReachEnv-v1")
-    assert not task_supports_cooperative_stop("PiperReachEnv-v1")
-    setup.assert_not_called()
-    real.load_tasks()
-    real.load_tasks()
-    setup.assert_called_once()
 
 
 def _ur_collection_env(hardware=None, **overrides):
@@ -8183,8 +8209,10 @@ def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, mov
                 env.reset()
             if moving:
                 assert _wait_until(
-                    lambda: control.commands
-                    and np.allclose(control.commands[-1][1][0], receive.pose)
+                    lambda: (
+                        control.commands
+                        and np.allclose(control.commands[-1][1][0], receive.pose)
+                    )
                 )
             else:
                 assert control.commands == []
@@ -8285,8 +8313,10 @@ def test_ur_reset_waits_for_the_configured_tcp_pose(
                 expected = receive_cls.instances[-1].pose
                 commands = control_cls.instances[-1].commands
                 assert _wait_until(
-                    lambda: commands
-                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
+                    lambda: (
+                        commands
+                        and np.allclose(commands[-1][1][0], expected, atol=1e-7)
+                    ),
                     timeout=1.0,
                 )
             control = control_cls.instances[-1]

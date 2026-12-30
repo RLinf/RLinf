@@ -16,19 +16,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
-    LeaseSpec,
+    IsolationLevel,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
+    SandboxSpec,
 )
 from .registry import SandboxRegistry
 
@@ -45,11 +47,13 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
+        ports: Mapping[str, int] | None = None,
     ) -> None:
         super().__init__(
             network=network,
             env_vars=env_vars,
             warm_size=warm_size,
+            ports=ports,
         )
         self._bwrap_bin: str = ""
         self._effective_network: bool = False
@@ -98,8 +102,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             return SandboxCapabilities(
-                isolation="os",
-                supports_fork=True,
+                isolation=IsolationLevel.OS,
                 available=False,
                 reason="`bwrap` binary not found in PATH",
             )
@@ -120,38 +123,42 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             return SandboxCapabilities(
-                isolation="os",
-                supports_fork=True,
+                isolation=IsolationLevel.OS,
                 available=False,
                 reason=f"bwrap namespace check failed: {err}",
             )
         return SandboxCapabilities(
-            isolation="os",
-            supports_fork=True,
+            isolation=IsolationLevel.OS,
             available=True,
         )
 
     async def start(
         self,
         manifest: EnvManifest | None = None,
-        lease: LeaseSpec | None = None,
+        spec: SandboxSpec | None = None,
     ) -> BwrapSandbox:
         self._require_unstarted()
-        caps = self.probe()
+        resolved = self._resolve_spec(manifest, spec)
+        effective_network = self._resolve_network(manifest, resolved)
+        if resolved.ports and not effective_network:
+            raise ValueError(
+                f"BwrapSandbox cannot expose ports {sorted(resolved.ports)} "
+                "with network=False; set network=True."
+            )
+        caps = await asyncio.to_thread(self.probe)
         if not caps.available:
             raise RuntimeError(f"bwrap sandbox unavailable: {caps.reason}")
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             raise RuntimeError("`bwrap` binary not found in PATH.")
-        resolved = self._resolve_lease(manifest, lease)
         self._init_local_workspace(resolved)
         self._bwrap_bin = bwrap_bin
-        self._effective_network = self._resolve_network(manifest, resolved)
+        self._effective_network = effective_network
         self._runtime_env = self.build_minimal_sandbox_env(
             home_dir="/workspace",
             manifest_env=manifest.env_vars if manifest is not None else None,
             sandbox_env=self.env_vars,
-            lease_env=resolved.env_vars,
+            spec_env=resolved.env_vars,
         )
         return self
 
@@ -159,7 +166,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -183,6 +190,9 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         merged_env = dict(self._runtime_env)
         if env:
             merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=self.workdir, env=merged_env, timeout_s=timeout_s
+        return await self._exec_tracked(
+            argv,
+            cwd=self.workdir,
+            env=merged_env,
+            timeout_s=timeout_s,
         )

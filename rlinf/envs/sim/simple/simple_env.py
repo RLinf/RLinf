@@ -32,6 +32,7 @@ from gymnasium.wrappers import TimeLimit
 from omegaconf import DictConfig
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.simple.controller import (
     SimpleController,
     SimpleTeleopController,
@@ -265,7 +266,7 @@ class SimpleProcess(gym.Env):
         infos["_final_observation"] = np.array([True])
         infos["_final_info"] = np.array([True])
         infos["_elapsed_steps"] = np.array([True])
-        infos["executed_mask"] = terminal_info["executed_mask"]
+        infos["valid_action_mask"] = terminal_info["valid_action_mask"]
         return reset_obs, infos
 
     def chunk_step(self, chunk_actions):
@@ -290,7 +291,7 @@ class SimpleProcess(gym.Env):
             infos_list = [{} for _ in range(SIMPLE_ACTION_CHUNK_SIZE)]
             infos_list[-1] = {
                 "episode": self._terminal_episode,
-                "executed_mask": torch.zeros(chunk_mask_shape, dtype=torch.bool),
+                "valid_action_mask": torch.zeros(chunk_mask_shape, dtype=torch.bool),
             }
             return (
                 [terminal_observation] * SIMPLE_ACTION_CHUNK_SIZE,
@@ -305,7 +306,7 @@ class SimpleProcess(gym.Env):
         rewards = torch.zeros(chunk_mask_shape, dtype=torch.float32)
         raw_terminations = torch.zeros(chunk_mask_shape, dtype=torch.bool)
         raw_truncations = torch.zeros(chunk_mask_shape, dtype=torch.bool)
-        executed_mask = torch.zeros(chunk_mask_shape, dtype=torch.bool)
+        valid_action_mask = torch.zeros(chunk_mask_shape, dtype=torch.bool)
         terminal_observation = None
         terminal_info = None
 
@@ -319,7 +320,7 @@ class SimpleProcess(gym.Env):
                 )
             self._elapsed_steps += 1
             self._return += float(reward)
-            executed_mask[0, index] = True
+            valid_action_mask[0, index] = True
             rewards[0, index] = float(reward)
             raw_terminations[0, index] = bool(terminated)
             raw_truncations[0, index] = bool(truncated)
@@ -347,7 +348,7 @@ class SimpleProcess(gym.Env):
                 "episode_len": torch.tensor([self._elapsed_steps]),
             }
             terminal_info["episode"] = episode
-            terminal_info["executed_mask"] = executed_mask
+            terminal_info["valid_action_mask"] = valid_action_mask
             while len(obs_list) < SIMPLE_ACTION_CHUNK_SIZE:
                 obs_list.append(terminal_observation)
                 infos_list.append({})
@@ -360,14 +361,10 @@ class SimpleProcess(gym.Env):
                 self._terminal_episode = episode
                 self._last_observation = observation
         else:
-            infos_list[-1]["executed_mask"] = executed_mask
+            infos_list[-1]["valid_action_mask"] = valid_action_mask
             self._last_observation = observation
 
-        terminations = torch.zeros_like(raw_terminations)
-        truncations = torch.zeros_like(raw_truncations)
-        terminations[:, -1] = raw_terminations.any(dim=1)
-        truncations[:, -1] = raw_truncations.any(dim=1)
-        return obs_list, rewards, terminations, truncations, infos_list
+        return obs_list, rewards, raw_terminations, raw_truncations, infos_list
 
     def close(self):
         self._raw_env.close()
@@ -473,14 +470,14 @@ class SimpleEnv(gym.Env):
             chunk_actions = chunk_actions.detach().cpu().numpy()
         result = ray.get(self._ensure_process().chunk_step.remote(chunk_actions))
         _, _, _, _, infos = result
-        executed_mask = infos[-1].get("executed_mask")
+        valid_action_mask = infos[-1].get("valid_action_mask")
         if (
-            not isinstance(executed_mask, torch.Tensor)
-            or executed_mask.dtype != torch.bool
-            or executed_mask.shape != (1, SIMPLE_ACTION_CHUNK_SIZE)
+            not isinstance(valid_action_mask, torch.Tensor)
+            or valid_action_mask.dtype != torch.bool
+            or valid_action_mask.shape != (1, SIMPLE_ACTION_CHUNK_SIZE)
         ):
             raise RuntimeError(
-                "SIMPLE must return a bool executed_mask of shape "
+                "SIMPLE must return a bool valid_action_mask of shape "
                 f"[1, {SIMPLE_ACTION_CHUNK_SIZE}]."
             )
         return result
@@ -509,3 +506,24 @@ class SimpleEnv(gym.Env):
                     pass
         finally:
             self._kill_process()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Validate the fixed SIMPLE high-level action chunk without changing it."""
+        from rlinf.envs.sim.simple.utils import SIMPLE_ACTION_CHUNK_SHAPE
+
+        chunk_actions = np.asarray(
+            context.to_numpy(raw_chunk_actions), dtype=np.float32
+        )
+        if (
+            chunk_actions.ndim != 3
+            or chunk_actions.shape[1:] != SIMPLE_ACTION_CHUNK_SHAPE
+        ):
+            raise ValueError(
+                "SIMPLE expects actions shaped "
+                f"[B, {SIMPLE_ACTION_CHUNK_SHAPE[0]}, {SIMPLE_ACTION_CHUNK_SHAPE[1]}], "
+                f"got {chunk_actions.shape}."
+            )
+        if not np.isfinite(chunk_actions).all():
+            raise ValueError("SIMPLE actions must contain only finite values.")
+        return np.ascontiguousarray(chunk_actions)

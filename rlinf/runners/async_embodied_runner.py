@@ -13,8 +13,6 @@
 # limitations under the License.
 
 import asyncio
-import signal
-import threading
 import time
 from typing import TYPE_CHECKING, Union
 
@@ -128,55 +126,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         eval_metrics = compute_evaluate_metrics(eval_metrics_list)
         return eval_metrics
 
-    def _cooperative_stop_targets(self) -> tuple[bool, bool]:
-        targets = self.env.cooperative_stop_targets().wait()
-        train = bool(targets) and all(train for train, _ in targets)
-        return train, train and all(eval_ for _, eval_ in targets)
-
-    def _close_envs_safely(self, close_train, close_eval=False, stop_workers=False):
-        if not close_train:
-            return False
-
-        def wait(request):
-            try:
-                return request().wait()
-            except Exception:
-                self.logger.exception("Shutdown failed for %s", request)
-                return False
-
-        on_main = threading.current_thread() is threading.main_thread()
-        if on_main:
-            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            train = wait(self.env.close_train_envs)
-            if close_eval:
-                evaluation = wait(self.env.close_eval_envs)
-                if not evaluation or False in evaluation:
-                    return False
-        finally:
-            if on_main:
-                signal.signal(signal.SIGINT, previous)
-        if not train or not any(train) or False in train:
-            return False
-        if stop_workers:
-            workers = (self.rollout, self.actor, self.reward)
-            results = [wait(worker.stop) for worker in workers if worker is not None]
-            return False not in results
-        return True
-
-    def init_workers(self):
-        targets = self._cooperative_stop_targets()
-
-        def close_on_error(exc):
-            if not isinstance(exc, (KeyboardInterrupt, Exception)):
-                return
-            if self._close_envs_safely(*targets) and isinstance(exc, KeyboardInterrupt):
-                raise SystemExit(0) from None
-
-        self._init_workers(on_error=close_on_error)
-
     def run(self):
-        close_train, close_eval = self._cooperative_stop_targets()
         start_step = self.global_step
         start_time = time.time()
         env_handle: Handle | None = None
@@ -185,6 +135,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
         actor_handle: Handle | None = None
         stopped_normally = False
         try:
+            self.actor.set_global_step(self.global_step).wait()
             self.rollout.set_global_step(self.global_step).wait()
             self.env.set_global_step(self.global_step).wait()
             # Rollout must start from the actor's exact initial/resumed weights, so
@@ -231,6 +182,7 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
 
                     if not skip_step:
                         self.global_step += 1
+                        self.actor.set_global_step(self.global_step).wait()
                         if self.global_step % self.weight_sync_interval == 0:
                             self.update_rollout_weights(
                                 no_wait=self.sync_weight_no_wait
@@ -350,8 +302,6 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             self.drain_pending_rollout_weight_sync()
 
             self.env.stop().wait()
-            if close_eval:
-                self.env.close_eval_envs().wait()
             self.rollout.stop().wait()
             self.actor.stop().wait()
             if self.reward is not None:
@@ -361,12 +311,8 @@ class AsyncEmbodiedRunner(AsyncWeightSyncMixin, EmbodiedRunner):
             rollout_handle.wait()
             actor_handle.wait()
             stopped_normally = True
-        except (KeyboardInterrupt, Exception) as exc:
-            closed = self._close_envs_safely(close_train, close_eval, stop_workers=True)
-            if not closed or not isinstance(exc, KeyboardInterrupt):
-                raise
         finally:
-            if not stopped_normally and env_handle is not None and not close_train:
+            if not stopped_normally and env_handle is not None:
                 try:
                     self.env.stop().wait()
                 except BaseException as exc:

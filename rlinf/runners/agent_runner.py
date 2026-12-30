@@ -15,7 +15,9 @@
 import itertools
 import logging
 import typing
-from typing import Optional, Union
+from collections.abc import Mapping
+from typing import Any, Optional, Union
+from urllib.parse import urlsplit
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -31,6 +33,8 @@ from rlinf.workers.agent.tool_worker import ToolChannelInfo, ToolWorker, ToolWor
 from rlinf.workers.reward.reward_worker import RewardWorker
 
 if typing.TYPE_CHECKING:
+    from rlinf.envs.serving.server import EnvServer
+    from rlinf.scheduler.placement.placement import ComponentPlacement
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
     from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
@@ -40,6 +44,217 @@ if typing.TYPE_CHECKING:
     from rlinf.workers.rollout.vllm.vllm_worker import VLLMWorker
 
 logging.getLogger().setLevel(logging.INFO)
+
+
+class RunnerEnvServer:
+    """Owns the runner-managed :class:`EnvServer` lifecycle for one split.
+
+    Supports both homogeneous ``env.<split>`` configs (returning a single
+    endpoint string or shard URL tuple) and heterogeneous
+    ``env.<split>.envs.<name>`` configs (returning ``{name: endpoint}``,
+    allowing managed and external servers with independent per-env
+    ``cluster.component_placement.env_<name>`` placement).
+    """
+
+    def __init__(
+        self,
+        cfg: Union[DictConfig, Mapping[str, Any]],
+        *,
+        split: str = "train",
+        placement: Optional["ComponentPlacement"] = None,
+    ) -> None:
+        self._cfg = cfg
+        self._split = split
+        self._placement = placement
+        self._servers: dict[Optional[str], "EnvServer[Any]"] = {}
+        self._endpoint: Optional[
+            Union[
+                str,
+                tuple[str, ...],
+                dict[str, Union[str, tuple[str, ...]]],
+            ]
+        ] = None
+
+    @property
+    def endpoint(
+        self,
+    ) -> Optional[Union[str, tuple[str, ...], dict[str, Union[str, tuple[str, ...]]]]]:
+        """Advertised HTTP endpoint(s) after :meth:`start`, or ``None``."""
+        if isinstance(self._endpoint, dict):
+            return dict(self._endpoint)
+        return self._endpoint
+
+    @staticmethod
+    def _normalize_endpoint(raw: Any) -> Union[str, tuple[str, ...]]:
+        if isinstance(raw, str):
+            return raw
+        from rlinf.envs.manifest import to_plain_data
+
+        plain = to_plain_data(raw)
+        if isinstance(plain, list):
+            return tuple(str(u) for u in plain)
+        return str(plain)
+
+    def _start_one(
+        self,
+        *,
+        env_name: Optional[str],
+        item_cfg: Optional[Mapping[str, Any]],
+        fallback_endpoint: Any = None,
+    ) -> Optional[Union[str, tuple[str, ...]]]:
+        """Resolve an external endpoint or start one managed :class:`EnvServer`."""
+        raw_ext = (
+            item_cfg.get("endpoint", None) if isinstance(item_cfg, Mapping) else None
+        )
+        if raw_ext is None:
+            raw_ext = fallback_endpoint
+        if raw_ext is not None:
+            return self._normalize_endpoint(raw_ext)
+
+        if not isinstance(item_cfg, Mapping) or not item_cfg.get("env_type", None):
+            return None
+
+        # Phase 1: resolve optional Ray cluster placement (env_<name> -> env fallback).
+        cluster = None
+        env_placement = None
+        if self._placement is not None:
+            placement_key: Optional[str] = None
+            if env_name is not None and f"env_{env_name}" in self._placement.components:
+                placement_key = f"env_{env_name}"
+            elif "env" in self._placement.components:
+                placement_key = "env"
+            if placement_key is not None:
+                from rlinf.scheduler.cluster import Cluster
+
+                cluster = Cluster()
+                env_placement = self._placement.get_strategy(placement_key)
+
+        cluster_cfg = self._cfg.get("cluster", None)
+        num_nodes = (
+            int(cluster_cfg.get("num_nodes", 1) or 1)
+            if isinstance(cluster_cfg, Mapping)
+            else 1
+        )
+        config_path = (
+            f"env.{self._split}.envs.{env_name}"
+            if env_name is not None
+            else f"env.{self._split}"
+        )
+        if cluster is None and num_nodes > 1:
+            placement_hint = (
+                f"cluster.component_placement.env_{env_name} (or env)"
+                if env_name is not None
+                else "cluster.component_placement.env"
+            )
+            raise ValueError(
+                f"Multi-node run (cluster.num_nodes={num_nodes}) with managed "
+                f"{config_path}.env_type requires {placement_hint} "
+                f"or an external {config_path}.endpoint."
+            )
+        host = "0.0.0.0" if cluster is not None else "127.0.0.1"
+
+        # Phase 2: start the server on a daemon event-loop thread and compute its URL.
+        from rlinf.envs.serving.server import EnvServer
+
+        server = EnvServer.from_cfg(
+            self._cfg,
+            split=self._split,
+            env_name=env_name,
+            host=host,
+            port=0,
+            cluster=cluster,
+            placement=env_placement,
+        )
+        thread_name = (
+            f"rlinf-agent-envsrv-{self._split}-{env_name}"
+            if env_name is not None
+            else f"rlinf-agent-envsrv-{self._split}"
+        )
+        server.start_background(thread_name=thread_name)
+        self._servers[env_name] = server
+        if cluster is not None:
+            from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+            head_ip = SocketStreamIO.resolve_local_ip(cluster.get_node_ip(0))
+            host_part = (
+                f"[{head_ip}]"
+                if ":" in head_ip and not head_ip.startswith("[")
+                else head_ip
+            )
+            parsed = urlsplit(server.url)
+            return f"{parsed.scheme}://{host_part}:{parsed.port}"
+        return server.url
+
+    def start(
+        self,
+    ) -> Optional[Union[str, tuple[str, ...], dict[str, Union[str, tuple[str, ...]]]]]:
+        """Resolve external endpoint(s) or start background :class:`EnvServer` instance(s)."""
+        if self._endpoint is not None:
+            return self.endpoint
+
+        env_cfg = self._cfg.get("env", None)
+        if not isinstance(env_cfg, Mapping):
+            return None
+        split_cfg = env_cfg.get(self._split, None)
+
+        # Heterogeneous split: start or attach one endpoint per named entry under envs:.
+        if isinstance(split_cfg, Mapping) and split_cfg.get("envs", None) is not None:
+            envs_map = split_cfg.get("envs")
+            if not isinstance(envs_map, Mapping) or not envs_map:
+                raise ValueError(
+                    f"Expected non-empty mapping at env.{self._split}.envs, "
+                    f"got {envs_map!r}."
+                )
+            if split_cfg.get("endpoint", None) is not None:
+                raise ValueError(
+                    f"env.{self._split} lists envs under env.{self._split}.envs; "
+                    f"set endpoint on each named env instead of env.{self._split}.endpoint."
+                )
+            endpoints: dict[str, Union[str, tuple[str, ...]]] = {}
+            try:
+                for raw_name, item_cfg in envs_map.items():
+                    env_name = str(raw_name)
+                    if not isinstance(item_cfg, Mapping):
+                        raise ValueError(
+                            f"Expected mapping at env.{self._split}.envs.{env_name}, "
+                            f"got {type(item_cfg).__name__}."
+                        )
+                    ep = self._start_one(env_name=env_name, item_cfg=item_cfg)
+                    if ep is None:
+                        raise ValueError(
+                            f"env.{self._split}.envs.{env_name} must specify either "
+                            "'endpoint' or 'env_type'."
+                        )
+                    endpoints[env_name] = ep
+            except BaseException:
+                self.stop()
+                raise
+            self._endpoint = endpoints
+            return dict(endpoints)
+
+        # Homogeneous split: single endpoint or managed server.
+        ep = self._start_one(
+            env_name=None,
+            item_cfg=split_cfg if isinstance(split_cfg, Mapping) else None,
+            fallback_endpoint=env_cfg.get("endpoint", None),
+        )
+        self._endpoint = ep
+        return ep
+
+    def stop(self, *, timeout_s: float = 30.0) -> None:
+        """Idempotently stop all :class:`EnvServer` instances owned by this controller."""
+        servers = list(reversed(self._servers.values()))
+        self._servers.clear()
+        self._endpoint = None
+        first_err: Optional[Exception] = None
+        for server in servers:
+            try:
+                server.stop_background(timeout_s=timeout_s)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
 
 class AgentRunner(ReasoningRunner):
@@ -112,8 +327,18 @@ class AgentRunner(ReasoningRunner):
                 self.tool_name_map[tool_name] = worker.worker_group_name
 
         self.tool_output_channel = Channel.create("ToolOutput")
+        self._env_server = RunnerEnvServer(
+            self.cfg, split="train", placement=self.component_placement
+        )
         if self.recompute_logprobs:
             self.inference_channel = Channel.create("Inference", local=True)
+
+    def init_workers(self) -> None:
+        try:
+            super().init_workers()
+        except BaseException:
+            self._env_server.stop()
+            raise
 
     def _stop_rollouts(self):
         """Stop the main and solid rollout engines after training finishes."""
@@ -160,15 +385,21 @@ class AgentRunner(ReasoningRunner):
 
         # A SessionProxy exists only on runners launched with a session server.
         session_proxy = self._start_session_servers()
-        self.agent_loop.init_worker(
-            self.generate_input_channel,
-            self.generate_output_channel,
-            self.tool_channel_info_map,
-            self.tool_name_map,
-            self.tool_output_channel,
-            self.solid_generate_input_channels,
-            session_proxy=session_proxy,
-        ).wait()
+        env_endpoint = self._env_server.start()
+        try:
+            self.agent_loop.init_worker(
+                self.generate_input_channel,
+                self.generate_output_channel,
+                self.tool_channel_info_map,
+                self.tool_name_map,
+                self.tool_output_channel,
+                self.solid_generate_input_channels,
+                session_proxy=session_proxy,
+                env_endpoint=env_endpoint,
+            ).wait()
+        except BaseException:
+            self._env_server.stop()
+            raise
 
     def _start_session_servers(self) -> Optional["SessionProxy"]:
         """Start the session server group, if this runner has one.
@@ -220,8 +451,10 @@ class AgentRunner(ReasoningRunner):
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
         if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
-            # epoch done
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+            self._env_server.stop()
+            self.metric_logger.finish()
             return
 
         global_pbar = tqdm(
@@ -231,18 +464,18 @@ class AgentRunner(ReasoningRunner):
             ncols=620,
         )
 
-        self.run_timer.start_time()
-        self.rollout.rollout_serverless(
-            self.generate_input_channel, self.generate_output_channel
-        )
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
         try:
+            self.run_timer.start_time()
+            self.rollout.rollout_serverless(
+                self.generate_input_channel, self.generate_output_channel
+            )
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
             for _ in epoch_iter:
                 for batch in self.train_dataloader:
                     with self.timer("step"):
@@ -284,8 +517,7 @@ class AgentRunner(ReasoningRunner):
                             run_time_exceeded=run_time_exceeded,
                         )
 
-                        if save_model:
-                            self._save_checkpoint()
+                        self._maybe_save_checkpoint(save_model)
 
                     time_metrics = self.timer.consume_durations()
                     time_metrics.update(training_times)
@@ -322,11 +554,24 @@ class AgentRunner(ReasoningRunner):
                     global_pbar.update(1)
 
                     if is_train_end or run_time_exceeded:
+                        self._checkpoint_manager.close()
                         self._stop_rollouts()
                         return
 
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
         finally:
+            if self._env_server.endpoint is not None:
+                try:
+                    self.agent_loop.aclose_env_clients().wait()
+                except Exception as exc:
+                    logging.warning(
+                        f"Failed closing agent loop EnvClient pools: {exc!r}"
+                    )
+            self._env_server.stop()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
             global_pbar.close()

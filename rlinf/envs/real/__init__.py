@@ -26,10 +26,12 @@ registers that robot's tasks on its own.
 import importlib
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.registry import register_env
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .env import RealWorldEnv
 
-__all__ = ["RealWorldEnv", "load_tasks"]
+__all__ = ["RealWorldEnv", "load_real", "load_tasks"]
 
 #: Robot packages whose import registers their Gymnasium tasks.
 _ROBOT_PACKAGES = (
@@ -47,20 +49,27 @@ _ROBOT_PACKAGES = (
 )
 
 _loaded = False
-_setup_done = False
 
 
-def load_tasks(*, setup: bool = True) -> None:
-    """Register tasks, optionally running node-level hardware setup."""
-    global _loaded, _setup_done
-    if not _loaded:
-        for module in _ROBOT_PACKAGES:
-            importlib.import_module(module, __name__)
-        _loaded = True
-    if setup and not _setup_done:
-        env_module = importlib.import_module(".env", __name__)
-        env_module.RealWorldEnv.realworld_setup()
-        _setup_done = True
+def load_tasks() -> None:
+    """Import every robot package and register its Gymnasium tasks.
+
+    Idempotent, and safe to call from a process that reached a submodule
+    directly rather than through this package.
+    """
+    global _loaded
+    if _loaded:
+        return
+    _loaded = True
+    for module in _ROBOT_PACKAGES:
+        importlib.import_module(module, __name__)
+
+
+@register_env("real", batched=True, lazy=True, physical=True)
+def load_real(_env_cfg: Any = None) -> type[Any]:
+    """Lazily load :class:`RealWorldEnv` and register all robot tasks."""
+    load_tasks()
+    return importlib.import_module(".env", __name__).RealWorldEnv
 
 
 def __getattr__(name: str) -> Any:
