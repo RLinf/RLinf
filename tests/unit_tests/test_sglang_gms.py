@@ -12,19 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""GPU integration test for actor IPC, split restore and warm SRT failover."""
+"""GPU integration test for actor IPC, split restore and rollout worker recovery."""
 
 import asyncio
 import os
 import signal
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import psutil
 import pytest
+import ray
 from omegaconf import OmegaConf
 
-from rlinf.scheduler import Cluster, Worker
+from rlinf.scheduler import Cluster, Worker, WorkerGroup
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
@@ -61,24 +63,11 @@ class _Rollout(SGLangWorker):
         )
         return result["output_ids"]
 
-    async def interrupt_decode(self, wait_for_spare: bool) -> list[list[int]]:
-        if wait_for_spare:
-            await self._backend._standby.wait()
-        spare = self._backend._standby.process
-        assert spare is not None
-        port = urlsplit(self.get_server_url()).port
-        (primary,) = [
-            child
-            for child in psutil.Process().children()
-            if any(
-                conn.status == psutil.CONN_LISTEN and conn.laddr.port == port
-                for conn in child.net_connections(kind="tcp")
-            )
-        ]
-        # Kill only the server listening on this rollout's endpoint, once
-        # the scheduler has actually started decoding both requests.
+    async def interrupt_decode(
+        self, attempt: int, kill_server: bool
+    ) -> tuple[int, int, int, list[list[int]]]:
         pending = asyncio.gather(self.decode(256), self.decode(256))
-        try:
+        if self.restart_count == attempt:
             async with asyncio.timeout(150):
                 while (await self.check_running_state()).num_running_reqs < 2:
                     if pending.done():
@@ -86,12 +75,27 @@ class _Rollout(SGLangWorker):
                             "Both requests finished before fault injection"
                         )
                     await asyncio.sleep(0.005)
-                primary.send_signal(signal.SIGKILL)
-                tokens = await pending
-                assert self._backend._incarnation == spare.uid
-                return tokens
-        finally:
-            pending.cancel()
+                if kill_server:
+                    port = urlsplit(self.get_server_url()).port
+                    (primary,) = [
+                        child
+                        for child in psutil.Process().children()
+                        if any(
+                            conn.status == psutil.CONN_LISTEN
+                            and conn.laddr.port == port
+                            for conn in child.net_connections(kind="tcp")
+                        )
+                    ]
+                    primary.send_signal(signal.SIGKILL)
+                else:
+                    os.kill(os.getpid(), signal.SIGKILL)
+        tokens = await pending
+        assert self.restart_info is not None
+        assert any(
+            call.func_name == "interrupt_decode"
+            for call in self.restart_info.pending_calls
+        )
+        return os.getpid(), self.restart_count, self._weight_version, tokens
 
 
 @pytest.mark.placement
@@ -150,19 +154,25 @@ def test_sglang_standby_preserves_weights_and_reconnects_actor():
     )
     placement = ModelParallelComponentPlacement(cfg, cluster)
     rollout = _Rollout.create_group(cfg, placement).launch(
-        cluster, name="GMSRollout", placement_strategy=placement.get_strategy("rollout")
+        cluster,
+        name="GMSRollout",
+        placement_strategy=placement.get_strategy("rollout"),
+        failover=False,
     )
+    assert type(rollout) is WorkerGroup
     actor = _Actor.create_group().launch(
         cluster, name="GMSActor", placement_strategy=placement.get_strategy("actor")
     )
 
     def sync(zero_embeddings=False):
         pending = actor.publish(checkpoint, zero_embeddings)
-        rollout.sync_model_from_actor().wait()
+        rollout.sync_model_from_actor(version=17).wait()
         pending.wait()
 
     try:
         rollout.init_worker().wait()
+        service_name = "gms-GMSRollout:0"
+        service = ray.get_actor(service_name, namespace=Cluster.NAMESPACE)
         sync()
         rollout.onload_kv_cudagraph().wait()
         expected = rollout.decode().wait()
@@ -170,9 +180,25 @@ def test_sglang_standby_preserves_weights_and_reconnects_actor():
         sync()
         rollout.onload_kv_cudagraph().wait()
         assert rollout.decode().wait() == expected
-        # Fail again during refill, then after a full background warmup.
-        for wait_for_spare in (True, False, True):
-            (replayed,) = rollout.interrupt_decode(wait_for_spare).wait()
+        # Each failure must consume the scheduler's standby and replay the RPC.
+        for attempt, kill_server in enumerate((False, True, False)):
+            prepared = cluster.wait_standbys(["GMSRollout:0"], timeout=120)[
+                "GMSRollout:0"
+            ]
+            # The same SRT and TP processes must survive the handoff.
+            children = psutil.Process(prepared).children()
+            (server,) = [child for child in children if len(child.children()) >= tp]
+            schedulers = server.children()
+            assert len(schedulers) >= tp
+            ((pid, count, version, replayed),) = rollout.interrupt_decode(
+                attempt, kill_server
+            ).wait()
+            assert ray.get_actor(service_name, namespace=Cluster.NAMESPACE) == service
+            assert pid == prepared
+            assert server.is_running()
+            assert all(child.is_running() for child in schedulers)
+            assert count == attempt + 1
+            assert version == 17
             for tokens in replayed:
                 assert len(tokens) == 256
                 assert tokens[:12] == expected[0]
@@ -184,116 +210,77 @@ def test_sglang_standby_preserves_weights_and_reconnects_actor():
         rollout.onload_kv_cudagraph().wait()
         assert rollout.decode().wait() == expected
     finally:
-        rollout.stop().wait()
-        rollout.shutdown()
-        actor.shutdown()
+        try:
+            rollout.stop().wait()
+        finally:
+            rollout.shutdown()
+            actor.shutdown()
+
+    # The detached service should retire with the rank even on a live cluster.
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            ray.get_actor(service_name, namespace=Cluster.NAMESPACE)
+        except ValueError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail("Detached GMS service survived permanent rank removal")
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-def test_concurrent_promotion_fences_incomplete_sync(monkeypatch, acknowledged):
-    """Only a completed sync can be adopted by the single promoted server."""
-    from types import SimpleNamespace
+def test_gms_restart_fences_incomplete_sync(monkeypatch, acknowledged):
+    """A replacement must never adopt a partial update or a stale acknowledgement."""
     from unittest.mock import AsyncMock, Mock
 
+    from rlinf.hybrid_engines.sglang.common.gms_server import GMSServers, GMSState
     from rlinf.scheduler import WorkerAddress
-    from rlinf.scheduler.manager import WorkerManager
+    from rlinf.workers.rollout.backend import RlinfContext
     from rlinf.workers.rollout.sglang.backends import SGLangServerBackend, make_backend
-    from rlinf.workers.rollout.sglang.gms_backend import _StandbyServer
 
-    parent = WorkerAddress("rollout", 0)
+    owner = GMSServers()
+    # Exercise the state handoff without creating any GPU daemons.
+    devices = range(0)
     backend = make_backend(
         "server",
-        {"tp_size": 2},
-        SimpleNamespace(parent_address=parent),
+        {"tp_size": 1},
+        RlinfContext(WorkerAddress("rollout", 0), "sync", None, OmegaConf.create(), 0),
         acquire_free_port=Mock(),
         memory_backend="gms_shadow",
     )
-    assert backend._with_standby
-    manager = Mock()
-    manager.unregister_workers.return_value = {}
-    monkeypatch.setattr(WorkerManager, "get_proxy", lambda: manager)
-    primary, spare = Mock(), Mock()
-    primary.is_child_alive.return_value = True
-    backend._process = primary
-    backend._standby.prepare(_StandbyServer("replacement", spare))
-    original_id = backend._incarnation
-    sync = AsyncMock(return_value={})
-    if not acknowledged:
-        sync.side_effect = ConnectionError("lost sync acknowledgement")
+    backend._owner = Mock()
+    backend._owner.record.remote = AsyncMock(side_effect=owner.record)
+    backend._generation = 1
+
+    async def sync(self, pause_mode):
+        if not acknowledged:
+            raise ConnectionError("lost sync acknowledgement")
+        return {}
+
     monkeypatch.setattr(SGLangServerBackend, "sync_weights", sync)
-    onload = AsyncMock()
-    monkeypatch.setattr(SGLangServerBackend, "onload", onload)
-    client = Mock(aclose=AsyncMock())
-    backend._services = Mock()
-    next_spare = _StandbyServer("second", Mock())
-    backend._spawn_standby = Mock(return_value=next_spare)
-    parked = asyncio.Event()
-
-    async def park(candidate):
-        await parked.wait()
-
-    backend._park_standby = park
-
-    async def initialize(**kwargs):
-        await asyncio.sleep(0)
-        backend._client = client
-
-    backend._initialize_entry_frontend = AsyncMock(side_effect=initialize)
 
     async def check():
+        directory, state = await owner.acquire(devices, 1)
+        assert state is None
+        owner.record(1, GMSState(ready=True))
         if acknowledged:
-            await backend.sync_weights()
+            await backend.sync_weights(version=7)
         else:
             with pytest.raises(ConnectionError):
-                await backend.sync_weights()
-        primary.is_child_alive.return_value = False
-        results = await asyncio.gather(
-            backend._generation_client(),
-            backend._generation_client(),
-            return_exceptions=True,
-        )
-        if acknowledged:
-            assert results == [client, client]
-        else:
-            assert all(isinstance(result, RuntimeError) for result in results)
-            sync.side_effect = None
-            await backend.sync_weights()
-            assert await backend._generation_client() is client
-        assert backend._process is spare
-        backend._initialize_entry_frontend.assert_awaited_once_with(
-            adopt_weights=acknowledged
-        )
-        onload.assert_awaited_once_with(["cuda_graph", "kv_cache", "weights"])
-        manager.unregister_workers.assert_called_once_with(
-            [(parent.get_child_address(i), original_id, None) for i in range(2)],
-            return_notify_request=True,
-        )
+                await backend.sync_weights(version=7)
+        restored_directory, state = await owner.acquire(devices, 2)
+        assert restored_directory == directory
+        assert state.ready is acknowledged
+        assert state.version == (7 if acknowledged else 0)
+        with pytest.raises(RuntimeError, match="Stale GMS generation"):
+            owner.record(1, GMSState(ready=True, version=8))
+        with pytest.raises(RuntimeError, match="Stale GMS generation"):
+            await owner.acquire(devices, 1)
+        with pytest.raises(RuntimeError, match="device change"):
+            await owner.acquire(range(1), 3)
 
-        # A live server can generate during refill. If it dies before the
-        # spare is parked, both callers must wait for the same warmup.
-        backend._spawn_standby.assert_called_once()
-        assert await backend._generation_client() is client
-        spare.is_child_alive.return_value = False
-        pending = asyncio.gather(
-            backend._generation_client(), backend._generation_client()
-        )
-        await asyncio.sleep(0)
-        assert not pending.done()
-        backend._spawn_standby.assert_called_once()
-        backend._spawn_standby.return_value = _StandbyServer("third", Mock())
-        parked.set()
-        assert await pending == [client, client]
-        assert backend._process is next_spare.process
-        assert backend._incarnation == "second"
-        assert manager.unregister_workers.call_count == 2
-        manager.unregister_workers.assert_called_with(
-            [(parent.get_child_address(i), "replacement", None) for i in range(2)],
-            return_notify_request=True,
-        )
-        await backend._standby.wait()
-        assert backend._spawn_standby.call_count == 2
-        await backend.async_shutdown()
-        backend._spawn_standby.return_value.process.terminate.assert_called_once()
-        next_spare.process.terminate.assert_called_once()
-
-    asyncio.run(check())
+    try:
+        asyncio.run(check())
+    finally:
+        owner.close()
+    assert not Path(owner.directory).exists()

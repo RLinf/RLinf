@@ -621,7 +621,7 @@ class Worker(metaclass=WorkerMeta):
         from .lock import DeviceLock, PortLock
 
         self._device_lock = DeviceLock(self)
-        self._port_lock = PortLock(self)
+        self._port_lock = PortLock()
 
         # Setup local rank and world size
         self._setup_local_rank_world_size()
@@ -2275,13 +2275,7 @@ class Worker(metaclass=WorkerMeta):
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
                 derive a second port from this one and would overflow past 65535.
         """
-        max_tries = 10000  # Retry up to 10000 times to find a free port
-        for _ in range(max_tries):
-            port = Cluster.find_free_port(max_port_num)
-            success = self._port_lock.acquire(port)
-            if success:
-                return port
-        raise RuntimeError(f"Failed to acquire a free port after {max_tries} attempts.")
+        return self._port_lock.acquire_free_port(max_port_num)
 
     def log_on_first_rank(self, msg):
         """Log a message only on the first rank of the worker group."""

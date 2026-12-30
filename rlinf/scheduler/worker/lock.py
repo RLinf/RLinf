@@ -99,9 +99,9 @@ class PortLock:
     _FORK_HOOK_LOCK: ClassVar[threading.Lock] = threading.Lock()
     _FORK_HOOK_REGISTERED: ClassVar[bool] = False
 
-    def __init__(self, worker: Worker):
-        """Initialize the port lock."""
-        self._worker = worker
+    def __init__(self, worker: Worker | None = None):
+        """Create a process-local set of port reservations, also usable before Ray activation."""
+        del worker
         self._use_abstract_socket = sys.platform == "linux"
         self._lock = threading.Lock()
         self._held_locks: dict[int, socket.socket | BinaryIO] = {}
@@ -165,6 +165,18 @@ class PortLock:
             return None
         return lock_file
 
+    def acquire_free_port(self, max_port_num: int | None = None) -> int:
+        """Reserve an available TCP port until the lock is released or the process exits."""
+        from ..cluster import Cluster
+
+        max_tries = 10000  # Retry up to 10000 times to find a free port
+        for _ in range(max_tries):
+            port = Cluster.find_free_port(max_port_num)
+            success = self.acquire(port)
+            if success:
+                return port
+        raise RuntimeError(f"Failed to acquire a free port after {max_tries} attempts.")
+
     def acquire(self, port: int) -> bool:
         """Lock a network port for the current worker.
 
@@ -175,13 +187,7 @@ class PortLock:
 
         Returns:
             bool: True if the port is successfully locked, False otherwise.
-
-        Raises:
-            RuntimeError: If the worker is not running in a worker context.
         """
-        if self._worker is None:
-            raise RuntimeError("Cannot lock ports when not running in a worker.")
-
         # Claim the OS-level port lock first, then verify the TCP port is still
         # unbound so no non-RLinf process owns it.
         lock_handle = self._acquire_os_lock(port)

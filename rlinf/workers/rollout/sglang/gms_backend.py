@@ -12,51 +12,190 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SRT server with an independent memory service and optional warm standby."""
+"""Independent GMS services and the SRT backend for one rollout rank."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import socket
+import sys
+import time
 import uuid
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
-from typing import NamedTuple
+from typing import TYPE_CHECKING
 
+import ray
 from omegaconf import OmegaConf
 
-from rlinf.hybrid_engines.sglang.common.gms_server import GMSServers
-from rlinf.scheduler import Worker
+from rlinf.hybrid_engines.sglang.common.gms_server import GMSServers, GMSState
+from rlinf.scheduler import Cluster, Worker, WorkerAddress
 from rlinf.scheduler.manager import WorkerManager
-from rlinf.scheduler.standby import StandbySlot
-from rlinf.utils.http_client import InferenceHTTPClient
+from rlinf.utils.logging import get_logger
 
 from .backends import SGLangServerBackend
 from .process import SGLangServerProcess
+from .server_args import build_srt_server_args, resolve_extra_env
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+
+    from rlinf.utils.http_client import InferenceHTTPClient
 
 _ALL_TAGS = frozenset(("weights", "kv_cache", "cuda_graph"))
 
 
-class _StandbyServer(NamedTuple):
-    uid: str
+_GMS_ENV = {
+    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "1",
+    "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
+}
+
+
+def _get_service(address: WorkerAddress) -> ActorHandle:
+    """Resolve the rank's named service before any SRT process opens its sockets."""
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    name = f"gms-{address.get_name()}"
+    try:
+        return ray.get_actor(name, namespace=Cluster.NAMESPACE)
+    except ValueError:
+        # A replacement must never silently substitute random weights.
+        restart = Worker.current_worker.restart_info
+        if restart is not None and not any(
+            call.func_name == "init_worker" for call in restart.pending_calls
+        ):
+            raise RuntimeError(f"GMS service {name} is no longer available") from None
+    manager = ray.get_actor(WorkerManager.MANAGER_NAME, namespace=Cluster.NAMESPACE)
+    return (
+        ray.remote(GMSServers)
+        .options(
+            name=name,
+            namespace=Cluster.NAMESPACE,
+            lifetime="detached",
+            get_if_exists=True,
+            num_cpus=0,
+            max_concurrency=1,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id=ray.get_runtime_context().get_node_id(), soft=False
+            ),
+            runtime_env={
+                "py_executable": sys.executable,
+                "env_vars": {
+                    "CUDA_VISIBLE_DEVICES": os.environ["CUDA_VISIBLE_DEVICES"]
+                },
+            },
+        )
+        .remote(manager, address)
+    )
+
+
+@dataclass
+class _PreparedSRT:
     process: SGLangServerProcess
+    schedulers: list[socket.socket]
+
+    def release(self, directory: str, unique_id: str) -> None:
+        """Give every parked TP scheduler the new identity and GMS endpoint."""
+        message = json.dumps(
+            {"GMS_SOCKET_DIR": directory, "WORKER_UNIQUE_ID": unique_id}
+        ).encode()
+        try:
+            for channel in self.schedulers:
+                channel.sendall(message)
+        finally:
+            self.close_channels()
+
+    def close_channels(self) -> None:
+        for channel in self.schedulers:
+            channel.close()
+
+
+# This interpreter becomes the Ray worker. Keep the process and connected
+# sockets local until on_restart runs with the new worker identity.
+_prepared: _PreparedSRT | None = None
+
+
+def prepare_standby() -> None:
+    """Start SRT and return only after every TP rank reaches graph capture."""
+    global _prepared
+
+    startup = os.environ.get("RLINF_GMS_STARTUP")
+    if not startup:
+        return
+    from rlinf.scheduler.worker.lock import PortLock
+
+    inputs = json.loads(startup)
+    rollout = OmegaConf.create(inputs["rollout"])
+    # The HTTP port must stay reserved throughout the potentially long pause.
+    ports = PortLock()
+    args = build_srt_server_args(
+        rollout,
+        "sync",
+        resume=inputs["resume"],
+        will_offload=inputs["will_offload"],
+        auto_trust_mm_hashes=False,
+        dist_port=ports.acquire_free_port(),
+        log_info=get_logger().info,
+    )
+    extra = resolve_extra_env(rollout.sglang)
+    # An abstract socket disappears even if Ray kills the whole standby.
+    endpoint = f"rlinf-gms-{uuid.uuid4().hex}"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind("\0" + endpoint)
+        listener.listen(args["tp_size"])
+        listener.settimeout(0.2)
+        process = SGLangServerProcess(
+            args,
+            acquire_free_port=ports.acquire_free_port,
+            bind_host="127.0.0.1",
+            advertise_host="127.0.0.1",
+            apply_rlinf_patch=True,
+            extra_env={
+                **(extra or {}),
+                **_GMS_ENV,
+                "RLINF_GMS_ROLE": "standby",
+                "RLINF_GMS_HANDOFF": endpoint,
+            },
+        )
+        prepared = _PreparedSRT(process, [])
+        try:
+            process.start(wait_for_health=False)
+            deadline = time.monotonic() + 900
+            while len(prepared.schedulers) < args["tp_size"]:
+                if not process.is_child_alive():
+                    raise RuntimeError("SRT exited during GMS standby initialization")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        "GMS standby TP ranks did not reach graph capture"
+                    )
+                try:
+                    channel, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                prepared.schedulers.append(channel)
+            _prepared = prepared
+        except BaseException:
+            prepared.close_channels()
+            process.terminate()
+            raise
 
 
 class GMSServerBackend(SGLangServerBackend):
-    """Fence weight updates and promote a parked SRT server on process loss."""
+    """Run one SRT process group against the rank's persistent GMS service."""
 
     def __init__(self, *args, standby: bool, **kwargs):
-        """Create a backend that maintains one spare across repeated server failures."""
         super().__init__(*args, **kwargs)
         self._with_standby = standby
-        self._services: GMSServers | None = None
-        self._standby = StandbySlot[_StandbyServer](
-            lambda spare: spare.process.is_child_alive(),
-            lambda spare: spare.process.terminate(),
-        )
         self._transition = asyncio.Lock()
-        self._offloaded: set[str] = set()
-        self._ready = self._server_args.get("load_format") != "dummy"
-        self._incarnation = uuid.uuid4().hex
+        self._state = GMSState(ready=self._server_args.get("load_format") != "dummy")
+        self.restored = False
+
+    @property
+    def weight_version(self) -> int:
+        """Return the last acknowledged actor version."""
+        return self._state.version
 
     def _check_config(self) -> None:
         if version("sglang") != "0.5.22":
@@ -95,157 +234,98 @@ class GMSServerBackend(SGLangServerBackend):
         ) == "true":
             raise ValueError("Disable DYN_GMS_USE_V1 when using RLinf GMS")
 
-    def _launch_role(self, role: str, uid: str) -> SGLangServerProcess:
-        process = self._create_server(
-            {
-                "GMS_SOCKET_DIR": self._services.directory,
-                "RLINF_GMS_ROLE": role,
-                "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "1",
-                "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS": "0",
-                "WORKER_UNIQUE_ID": uid,
-            }
-        )
-
-        process.start(wait_for_health=role == "primary")
-        return process
-
-    def _spawn_standby(self) -> _StandbyServer:
-        uid = uuid.uuid4().hex
-        return _StandbyServer(uid, self._launch_role("standby", uid))
-
-    async def _park_standby(self, spare: _StandbyServer) -> None:
-        # A standby owns neither a TP registration nor live GMS pages.
-        client = InferenceHTTPClient(spare.process.get_control_url())
-        try:
-            async with asyncio.timeout(900):
-                while not await client.async_health():
-                    if not spare.process.is_child_alive():
-                        raise RuntimeError("SGLang standby exited during warmup")
-                    await asyncio.sleep(0.5)
-                await client.async_release_memory_occupation()
-        finally:
-            await client.aclose()
-        self._log_info(f"SGLang standby {spare.uid} ready")
-
-    def _replenish(self) -> None:
-        if self._with_standby and self._services is not None:
-            self._standby.replenish(self._spawn_standby, self._park_standby)
+    async def _record(self, state: GMSState) -> None:
+        await self._owner.record.remote(self._generation, state)
+        self._state = state
 
     async def initialize(self) -> None:
-        """Prepare both servers before exposing the initial endpoint."""
+        """Adopt committed weights before graph capture and restore offloaded tags."""
         self._check_config()
         args = self._server_args
         start = args.get("base_gpu_id", 0)
         step = args.get("gpu_id_step", 1)
         devices = range(start, start + args["tp_size"] * step, step)
-        self._services = GMSServers()
+        self._generation: int = Worker.current_worker.generation
+        self._owner = _get_service(self._rlinf_ctx.parent_address)
+        directory, state = await self._owner.acquire.remote(devices, self._generation)
+        self.restored = state is not None
+        if state is not None:
+            self._state = state
+
+        global _prepared
+        prepared, _prepared = _prepared, None
+        adopt = self.restored and self._state.ready
         try:
-            await self._services.start(devices)
-            self._process = self._launch_role("primary", self._incarnation)
-            self._replenish()
-            await self._standby.wait()
-            await self._initialize_entry_frontend()
+            if prepared is not None and adopt and prepared.process.is_child_alive():
+                self._process = prepared.process
+                prepared.release(directory, os.environ["WORKER_UNIQUE_ID"])
+                self._process.wait_for_health()
+            else:
+                if prepared is not None:
+                    prepared.close_channels()
+                    prepared.process.terminate()
+                self._process = self._create_server(
+                    {
+                        **_GMS_ENV,
+                        "GMS_SOCKET_DIR": directory,
+                        "RLINF_GMS_ROLE": "adopt" if adopt else "primary",
+                    }
+                )
+                self._process.start()
+            await self._initialize_entry_frontend(restored=self.restored)
+            if self._state.offloaded:
+                await super().offload(sorted(self._state.offloaded))
+            await self._record(self._state)
         except BaseException:
             await self.async_shutdown()
             raise
 
-    def _unregister_primary(self) -> None:
-        manager = WorkerManager.get_proxy()
-        parent = self._rlinf_ctx.parent_address
-        retired = manager.unregister_workers(
-            [
-                (parent.get_child_address(rank), self._incarnation, None)
-                for rank in range(self._server_args["tp_size"])
-            ],
-            return_notify_request=True,
-        )
-        for notification in retired.values():
-            if notification:
-                Worker.wait_for_cmd_responses(*notification, timeout_s=5.0)
-
-    async def _ensure_active(self) -> None:
-        """Called under the transition lock, before serving or changing state."""
-        if self.is_server_process_alive():
-            self._replenish()
-            return
-        if self._process is not None:
-            await super().async_shutdown()
-            self._unregister_primary()
-        # A second crash can arrive while the next spare is still booting.
-        self._replenish()
-        await self._standby.wait()
-        spare = self._standby.take()
-        if spare is None:
-            raise RuntimeError("SGLang server died without a live GMS standby")
-        self._incarnation, self._process = spare
-        self._log_info(f"Promoting GMS standby {self._incarnation}")
-        try:
-            await self._initialize_entry_frontend(adopt_weights=self._ready)
-            # The standby starts with all three tags paused. Only adopt weights
-            # after an acknowledged update. A failed update requires a new sync.
-            resident = _ALL_TAGS - self._offloaded
-            if resident:
-                await super().onload(sorted(resident))
-            self._replenish()
-        except BaseException:
-            self._ready = False
-            await self.async_shutdown()
-            raise
-
-    async def sync_weights(self, pause_mode: str | None = None) -> dict:
-        """Acknowledge the new version only after every TP writer finished."""
+    async def sync_weights(
+        self, pause_mode: str | None = None, *, version: int | None = None
+    ) -> dict:
+        """Invalidate before the first write and acknowledge after the TP barrier."""
         async with self._transition:
-            await self._ensure_active()
-            self._ready = False
+            await self._record(replace(self._state, ready=False))
             result = await super().sync_weights(pause_mode)
-            self._offloaded.discard("weights")
-            self._ready = True
+            if isinstance(result, dict) and "version" in result:
+                version = int(result["version"])
+            await self._record(
+                GMSState(
+                    ready=True,
+                    offloaded=self._state.offloaded - {"weights"},
+                    version=self.weight_version if version is None else version,
+                )
+            )
             return result
 
     async def offload(self, tags: list[str] | None = None) -> None:
-        """Invalidate released weights until the next actor synchronization."""
+        """Invalidate the checkpoint before releasing weight pages."""
         async with self._transition:
-            await self._ensure_active()
-            released = set(tags or _ALL_TAGS)
+            released = frozenset(tags or _ALL_TAGS)
             if "weights" in released:
-                self._ready = False
+                await self._record(replace(self._state, ready=False))
             await super().offload(tags)
-            self._offloaded.update(released)
+            await self._record(
+                replace(self._state, offloaded=self._state.offloaded | released)
+            )
 
     async def onload(self, tags: list[str] | None = None) -> None:
-        """Keep deferred KV and CUDA graph restore separate from weight sync."""
+        """Preserve the split restore order across a restart."""
         async with self._transition:
-            await self._ensure_active()
             await super().onload(tags)
-            self._offloaded.difference_update(tags or _ALL_TAGS)
+            await self._record(
+                replace(
+                    self._state,
+                    offloaded=self._state.offloaded.difference(tags or _ALL_TAGS),
+                )
+            )
 
     async def _generation_client(self) -> InferenceHTTPClient:
-        # Concurrent requests, including retries after a lost connection,
-        # share one promotion. Never hold the lock while the model generates.
         async with self._transition:
-            await self._ensure_active()
-            if not self._ready or self._offloaded:
+            if not self._state.ready or self._state.offloaded:
                 raise RuntimeError(
                     "Generation requires synchronized weights and resident KV and graphs"
                 )
+            if not self.is_server_process_alive():
+                raise RuntimeError("GMS SRT server exited")
             return self.http_client
-
-    def _close_services(self) -> None:
-        self._standby.close()
-        if self._services is not None:
-            self._services.close()
-            self._services = None
-
-    async def async_shutdown(self) -> None:
-        """Reap both SGLang process groups before stopping GMS."""
-        await self._standby.aclose()
-        try:
-            await super().async_shutdown()
-        finally:
-            self._close_services()
-
-    def shutdown(self) -> None:
-        try:
-            super().shutdown()
-        finally:
-            self._close_services()

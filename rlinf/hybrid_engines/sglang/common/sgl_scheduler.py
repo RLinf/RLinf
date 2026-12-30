@@ -214,7 +214,10 @@ class Scheduler(_Scheduler):
             if not isinstance(self.memory_saver_adapter, GMSMemorySaver):
                 raise RuntimeError("SGLang did not install the RLinf GMS adapter")
             self.gms = self.memory_saver_adapter
-            self.gms.seal(self.tp_worker.worker.model_runner.model)
+            if not self.gms.parameters or not self.gms.pools["kv_cache"].mappings:
+                raise RuntimeError(
+                    "Expected GMS weights and KV storage before scheduling"
+                )
 
         try:
             sglang_version = parse(version("sglang"))
@@ -599,12 +602,8 @@ class Scheduler(_Scheduler):
         placement: ModelParallelComponentPlacement = None,
         config: DictConfig = None,
         model_instance_id: int | None = None,
-        adopt_weights: bool | None = None,
+        restored: bool = False,
     ):
-        if adopt_weights is not None:
-            if self.gms is None or not self.gms.standby or not self.is_weight_offloaded:
-                raise RuntimeError("Expected a parked GMS standby before promotion")
-            self.gms.standby = adopt_weights
         # WARNNING(wyq): Is world_size == tp_size when we enable EP in MoE?
         tp_size, tp_rank = self._tp_world()
         self._rlinf_worker = Worker(
@@ -666,7 +665,7 @@ class Scheduler(_Scheduler):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            if validate_weight_first_sync and adopt_weights is None:
+            if validate_weight_first_sync and not restored:
                 self.weight_norm_dict = {"target": validate_weight_init(model)}
                 if self._sync_draft_model is not None:
                     self.weight_norm_dict["draft"] = validate_weight_init(

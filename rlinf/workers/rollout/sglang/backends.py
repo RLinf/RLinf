@@ -510,7 +510,7 @@ def make_backend(
             router access; otherwise use loopback (server backend only).
         apply_rlinf_patch: Inject RLinf scheduler/app hooks into the
             spawned server subprocess (server backend only).
-        standby: Park one SRT server for recovery with GMS.
+        standby: Use worker-level recovery for direct GMS requests.
         memory_backend: Use the default memory saver or a GMS-backed server.
 
     Returns:

@@ -148,13 +148,25 @@ class WorkerGroup(Generic[WorkerClsType]):
         unique_id: str | None = None
         generation: int | None = None
 
-    def __init__(self, worker_cls: type[Worker], args, kwargs):
+    def __init__(
+        self,
+        worker_cls: type[Worker],
+        args: tuple,
+        kwargs: dict,
+        *,
+        standby: bool = False,
+        max_restarts: int = 0,
+        max_func_retries: int = 0,
+    ):
         """Initialize the WorkerGroup with a worker class. Used as a decorator to create a worker group.
 
         Args:
             worker_cls (Type[Worker]): The worker class to be used in the group.
             args: The positional arguments of the class.
             kwargs: The keyword arguments of the class.
+            standby: Default standby setting when launching the group.
+            max_restarts: Default per-call rank restart limit.
+            max_func_retries: Default per-call retry limit.
 
         """
         self._worker_cls = worker_cls
@@ -186,8 +198,9 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._catch_system_failure = None
         self._max_concurrency = None
         self._disable_distributed_log = False
-        self._max_restarts = 0
-        self._max_func_retries = 0
+        self._standby = standby
+        self._max_restarts = max_restarts
+        self._max_func_retries = max_func_retries
         self._failover = True
         self._is_owner = True
         self._inflight_results_lock = threading.RLock()
@@ -905,11 +918,11 @@ class WorkerGroup(Generic[WorkerClsType]):
         isolate_gpu: bool = True,
         catch_system_failure: Optional[bool] = None,
         disable_distributed_log: bool = False,
-        max_restarts: int = 0,
-        max_func_retries: int = 0,
+        max_restarts: int | None = None,
+        max_func_retries: int | None = None,
         failover: bool = True,
         restart_group_on_failure: bool = False,
-        standby: bool = False,
+        standby: bool | None = None,
     ) -> "WorkerGroup[WorkerClsType] | WorkerClsType":
         """Create a worker group with the specified cluster and options.
 
@@ -948,10 +961,13 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._catch_system_failure = catch_system_failure
         self._max_concurrency = max_concurrency
         self._restart_group_on_failure = restart_group_on_failure
-        self._standby = standby
+        if standby is not None:
+            self._standby = standby
         self._disable_distributed_log = disable_distributed_log
-        self._max_restarts = max_restarts
-        self._max_func_retries = max_func_retries
+        if max_restarts is not None:
+            self._max_restarts = max_restarts
+        if max_func_retries is not None:
+            self._max_func_retries = max_func_retries
         self._failover = failover
         if self._max_restarts < -1:
             raise ValueError("max_restarts must be greater than or equal to -1.")

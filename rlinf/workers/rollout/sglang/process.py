@@ -375,9 +375,6 @@ class SGLangServerProcess:
     def start(self, *, wait_for_health: bool = True) -> None:
         """Spawn the sglang server subprocess and establish readiness.
 
-        With ``wait_for_health=False``, the caller owns the HTTP readiness
-        check and cleanup so a standby can warm up in the background.
-
         Node rank 0 waits for ``/health`` (its readiness covers the whole
         model instance, since the entry node's health wait covers every
         node's schedulers). Non-zero node ranks only verify the child
@@ -468,32 +465,8 @@ class SGLangServerProcess:
                 self._advertise_host = ray.util.get_node_ip_address()
 
             if self._node_rank == 0:
-                if not wait_for_health:
-                    return
-                try:
-                    # Readiness is probed from this process; loopback is
-                    # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
-                    _wait_for_http_health(
-                        host="127.0.0.1",
-                        port=http_port,
-                        is_alive=lambda: self._server_proc.is_alive(),
-                    )
-                except RuntimeError as e:
-                    # If the child exited, include the error it wrote to the
-                    # pipe (launch_server level only; scheduler tracebacks are
-                    # in this log).
-                    child_failure = self.poll_child_failure()
-                    self._log_error(f"sglang server failed to become healthy: {e!r}")
-                    self.terminate()
-                    if child_failure is not None:
-                        exitcode, child_error = child_failure
-                        raise RuntimeError(
-                            f"{e} Child process exited with code {exitcode}: "
-                            f"{child_error or '<no exception captured>'}. See the "
-                            f"worker log for the child's full traceback."
-                        ) from e
-                    raise
-                self._log_info(f"sglang server ready at {self.get_server_url()}")
+                if wait_for_health:
+                    self.wait_for_health()
                 return
 
             # Non-entry: launch_server never returns here and readiness is the
@@ -514,6 +487,34 @@ class SGLangServerProcess:
         except BaseException:
             self.terminate()
             raise
+
+    def wait_for_health(self) -> None:
+        """Wait for SRT after spawning it or releasing a standby's graph barrier."""
+        assert self._server_port is not None
+        try:
+            # Readiness is probed from this process; loopback is
+            # reachable for both bind hosts (0.0.0.0 / 127.0.0.1).
+            _wait_for_http_health(
+                host="127.0.0.1",
+                port=self._server_port,
+                is_alive=self.is_child_alive,
+            )
+        except RuntimeError as e:
+            # If the child exited, include the error it wrote to the
+            # pipe (launch_server level only; scheduler tracebacks are
+            # in this log).
+            child_failure = self.poll_child_failure()
+            self._log_error(f"sglang server failed to become healthy: {e!r}")
+            self.terminate()
+            if child_failure is not None:
+                exitcode, child_error = child_failure
+                raise RuntimeError(
+                    f"{e} Child process exited with code {exitcode}: "
+                    f"{child_error or '<no exception captured>'}. See the "
+                    f"worker log for the child's full traceback."
+                ) from e
+            raise
+        self._log_info(f"sglang server ready at {self.get_server_url()}")
 
     def is_child_alive(self) -> bool:
         """Whether the sglang server subprocess is still running."""

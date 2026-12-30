@@ -4904,6 +4904,7 @@ def sglang_args_worker(monkeypatch):
     from omegaconf import OmegaConf
 
     from rlinf.config import validate_megatron_cfg, validate_rollout_cfg
+    from rlinf.scheduler.worker.lock import PortLock
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
     # ServerArgs initialization probes hardware and reads the checkpoint.
@@ -4922,8 +4923,7 @@ def sglang_args_worker(monkeypatch):
         worker._logger = logging.getLogger("sglang-args-test")
         worker._stacklevel = 1
         worker._rank = 1
-        # The port-lock service normally lives in the scheduler process.
-        worker._port_lock = SimpleNamespace(acquire=lambda port: True)
+        worker._port_lock = PortLock()
         worker._placement = SimpleNamespace(
             is_collocated=is_collocated,
             is_auto=is_auto,
@@ -5493,10 +5493,9 @@ class TestMegatronSGLangWeightSync:
 
         from sglang.srt.server_args import ServerArgs
 
-        from rlinf.workers.rollout.sglang import sglang_worker
-        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
+        from rlinf.workers.rollout.sglang import server_args
 
-        all_fields = get_server_args_fields(ServerArgs)
+        all_fields = server_args.get_server_args_fields(ServerArgs)
         mamba_strategy_key = (
             "mamba_radix_cache_strategy"
             if "mamba_radix_cache_strategy" in all_fields
@@ -5538,7 +5537,7 @@ class TestMegatronSGLangWeightSync:
             dropped_fields.sort()
             reduced_fields = set(all_fields) - set(dropped_fields)
             monkeypatch.setattr(
-                sglang_worker,
+                server_args,
                 "get_server_args_fields",
                 lambda _cls: reduced_fields,
             )
@@ -5843,19 +5842,16 @@ class TestMegatronSGLangWeightSync:
     ):
         from sglang.srt.server_args import ServerArgs
 
-        from rlinf.workers.rollout.sglang import sglang_worker
-        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
+        from rlinf.workers.rollout.sglang import server_args
 
-        fields = set(get_server_args_fields(ServerArgs)) | {
+        fields = set(server_args.get_server_args_fields(ServerArgs)) | {
             "enable_draft_weights_cpu_backup",
         }
         if has_draft_load_format:
             fields.add("speculative_draft_load_format")
         else:
             fields.discard("speculative_draft_load_format")
-        monkeypatch.setattr(
-            sglang_worker, "get_server_args_fields", lambda _cls: fields
-        )
+        monkeypatch.setattr(server_args, "get_server_args_fields", lambda _cls: fields)
 
         worker = sglang_args_worker(
             model_type=model_type,

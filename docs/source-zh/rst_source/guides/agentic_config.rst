@@ -173,7 +173,9 @@ rollout
    * - ``rollout.sglang.memory_backend``
      - 默认值为 ``torch_memory_saver``。使用 ``gms`` 需安装 SGLang 0.5.22 和 ``requirements/agentic/sglang_gms.txt``。每个 SRT 实例须在单机以 server 模式运行，使用 actor 同步权重和 CUDA Graph。支持 TP，需关闭 CPU 权重备份、推测解码、DP 和 PP。
    * - ``rollout.sglang.standby``
-     - 使用 ``memory_backend: gms`` 且直接请求 SRT、不经过路由器时，可设置为 ``true``。若 SRT 服务在生成过程中退出，rollout worker 会在备用进程上重试中断的请求，沿用最后一次同步成功的权重并重建 KV 缓存。每次接管后，worker 都会在后台预热新的备用进程。若预热期间再次发生故障，请求会等待备用进程就绪。请保持 rollout worker 和 GMS 服务运行。预热期间，每张 GPU 需要为额外一份权重分片、临时 KV 缓存和 CUDA Graph 捕获预留显存。备用进程就绪后会释放这些临时分配。若权重同步中断，需重新同步后再生成。
+     - 使用 ``memory_backend: gms`` 且请求直达 SRT、不经过路由器时，可设为 ``true``。每个备用 worker 会启动 SRT 和 TP 进程，初始化模型、KV 缓存和注意力后端，在捕获 CUDA Graph 前待命。预热和待命期间都需要预留显存。
+
+       调用 worker 失败后，调度器会启用备用 worker。若备用 worker 仍在预热，调度器会启动新的 worker。各 rank 的 GMS 服务独立运行，worker 退出后仍保留上次确认的权重。接管的 worker 从 GMS 映射这些权重，重新分配 KV 缓存，再捕获 CUDA Graph。随后调度器重试失败的调用。若权重同步中断，需重新同步后再生成。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``

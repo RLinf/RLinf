@@ -14,6 +14,7 @@
 
 import asyncio
 import copy
+import json
 import sys
 import traceback
 from collections.abc import Iterable, Mapping
@@ -21,10 +22,16 @@ from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
+from rlinf.config import EMBODIED_SESSION_TASK_TYPES
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
-from rlinf.scheduler import Channel, ComponentPlacement, Worker
+from rlinf.scheduler import (
+    Channel,
+    ComponentPlacement,
+    Worker,
+    WorkerGroup,
+    WorkerRestartInfo,
+)
 from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
 from rlinf.workers.dynamic_scheduler.utils import (
     get_scheduler_channel,
@@ -38,8 +45,7 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     wait_for_rollout_finished,
 )
 from rlinf.workers.rollout.sglang.server_args import (
-    build_server_args,
-    get_server_args_fields,
+    build_srt_server_args,
     resolve_extra_env,
 )
 from rlinf.workers.rollout.utils import (
@@ -58,6 +64,96 @@ class SGLangWorker(Worker):
     tasks, data-plane observation handling and adapter HTTP dispatch live in
     :class:`SessionServerWorker`.
     """
+
+    standby_initializers = ("rlinf.workers.rollout.sglang.gms_backend:prepare_standby",)
+
+    @classmethod
+    def create_group(
+        cls,
+        config: DictConfig,
+        placement: ComponentPlacement,
+        weight_reload: Literal["sync", "cpu", None] = "sync",
+        config_rollout: DictConfig | None = None,
+        *args,
+        **kwargs,
+    ) -> WorkerGroup:
+        """Use the scheduler's normal standby and retry policy for GMS recovery."""
+        rollout = config.rollout if config_rollout is None else config_rollout
+        sglang = rollout.get("sglang") or {}
+        worker_args = (config, placement, weight_reload, config_rollout, *args)
+        if sglang.get("memory_backend") == "gms_shadow" or (
+            sglang.get("memory_backend") == "gms" and sglang.get("standby")
+        ):
+            return WorkerGroup(
+                cls,
+                worker_args,
+                kwargs,
+                standby=True,
+                max_restarts=3,
+                max_func_retries=3,
+            )
+        return super().create_group(*worker_args, **kwargs)
+
+    @classmethod
+    def standby_environment(
+        cls,
+        config: DictConfig,
+        placement: ComponentPlacement,
+        weight_reload: Literal["sync", "cpu", None] = "sync",
+        config_rollout: DictConfig | None = None,
+        *args,
+        **kwargs,
+    ) -> dict[str, str]:
+        """Pass only SRT startup inputs to the unregistered standby interpreter."""
+        rollout = config.rollout if config_rollout is None else config_rollout
+        if OmegaConf.select(rollout, "sglang.memory_backend") not in (
+            "gms",
+            "gms_shadow",
+        ):
+            return {}
+        if weight_reload != "sync" or OmegaConf.select(
+            config, "session_server.enable", default=False
+        ):
+            raise ValueError(
+                "GMS standby requires direct SRT requests and actor weight sync"
+            )
+        inputs = {
+            "rollout": {
+                "sglang": OmegaConf.to_container(
+                    rollout.sglang, resolve=True, enum_to_str=True
+                ),
+                "model": {
+                    "model_path": rollout.model.model_path,
+                    "precision": rollout.model.precision,
+                    "trust_remote_code": rollout.model.trust_remote_code,
+                },
+                "enforce_eager": rollout.enforce_eager,
+                "validate_weight": rollout.validate_weight,
+                "validate_weight_first_sync": rollout.get(
+                    "validate_weight_first_sync", False
+                ),
+                "tensor_parallel_size": rollout.tensor_parallel_size,
+                "gpu_memory_utilization": rollout.gpu_memory_utilization,
+                "max_running_requests": rollout.max_running_requests,
+                "cuda_graph_max_bs": rollout.cuda_graph_max_bs,
+                "detokenize": rollout.detokenize,
+                "sync_mtp": rollout.get("sync_mtp", False),
+            },
+            "resume": config.runner.resume_dir is not None,
+            "will_offload": placement.is_collocated or placement.is_auto,
+        }
+        return {"RLINF_GMS_STARTUP": json.dumps(inputs)}
+
+    async def on_restart(self, info: WorkerRestartInfo) -> None:
+        """Reconnect GMS and finish SRT startup before replaying interrupted calls."""
+        if OmegaConf.select(self._cfg_rollout, "sglang.memory_backend") not in (
+            "gms",
+            "gms_shadow",
+        ):
+            return
+        if any(call.func_name == "init_worker" for call in info.pending_calls):
+            return
+        await self.init_worker()
 
     def __init__(
         self,
@@ -259,64 +355,6 @@ class SGLangWorker(Worker):
         Returns a plain dictionary so Engine and Server backends each
         instantiate ``ServerArgs`` only once at startup.
         """
-        from sglang.srt.server_args import ServerArgs
-
-        server_args_fields = get_server_args_fields(ServerArgs)
-        use_cudagraph = not self._cfg_rollout.enforce_eager
-
-        load_format = "dummy"  # dummy means randomize init weight
-        if self.weight_reload == "sync":
-            validate_weight_first_sync = self._cfg_rollout.get(
-                "validate_weight_first_sync", False
-            )
-            if self._cfg.runner.resume_dir is not None:
-                # validate_weight_first_sync compare hf weights with megatron weights,
-                # and if resume_dir is enabled, hf weights can't equal to megatron's.
-                validate_weight_first_sync = False
-            if self._cfg_rollout.validate_weight or validate_weight_first_sync:
-                load_format = "auto"
-        else:
-            load_format = "auto"
-
-        sglang_cfg = self._cfg_rollout.sglang
-        graph_batch_arg = (
-            "cuda_graph_max_bs"
-            if "cuda_graph_max_bs" in server_args_fields
-            else "cuda_graph_max_bs_decode"
-        )
-        derived_args: dict[str, Any] = {
-            "model_path": self._cfg_rollout.model.model_path,
-            "trust_remote_code": self._cfg_rollout.model.trust_remote_code,
-            "dtype": torch_dtype_from_precision(self._cfg_rollout.model.precision),
-            "tp_size": self._cfg_rollout.tensor_parallel_size,
-            "mem_fraction_static": self._cfg_rollout.gpu_memory_utilization,
-            "max_running_requests": self._cfg_rollout.max_running_requests,
-            "disable_cuda_graph": not use_cudagraph,
-            "enable_memory_saver": use_cudagraph,
-            graph_batch_arg: min(
-                self._cfg_rollout.cuda_graph_max_bs,
-                self._cfg_rollout.max_running_requests,
-            ),
-            "enable_torch_compile": sglang_cfg.use_torch_compile,
-            "torch_compile_max_bs": min(
-                sglang_cfg.torch_compile_max_bs,
-                self._cfg_rollout.max_running_requests,
-            ),
-            "load_format": load_format,
-            # sglang will only return text/output_ids when skip_tokenizer_init=False/True
-            # text is not needed in RL training, so set to True can save time.
-            "skip_tokenizer_init": not self._cfg_rollout.detokenize,
-            "dist_init_addr": f"127.0.0.1:{self.acquire_free_port()}",
-        }
-        # Pure EP default when enable_ep_moe is set without an explicit ep_size.
-        if sglang_cfg.get("ep_size") is None and sglang_cfg.get("enable_ep_moe", False):
-            derived_args["ep_size"] = self._cfg_rollout.tensor_parallel_size
-        if sglang_cfg.get("backend_type", "engine") == "server":
-            # Skip sglang's HTTP warmup: the Engine backend never runs it,
-            # and the cache state it leaves makes Server outputs differ from
-            # Engine. Readiness is checked via /health.
-            derived_args["skip_server_warmup"] = True
-
         session_cfg = self._cfg.get("session_server", None)
         auto_trust_mm_hashes = (
             session_cfg is not None
@@ -324,22 +362,16 @@ class SGLangWorker(Worker):
             and bool(session_cfg.get("use_media_urls", True))
         )
 
-        server_args = build_server_args(
-            derived_args=derived_args,
-            sglang_cfg=sglang_cfg,
-            valid_fields=server_args_fields,
-            sync_mtp=bool(self._cfg_rollout.get("sync_mtp", False)),
-            is_rl_weight_sync=self.weight_reload == "sync",
-            will_offload=(
-                (self._placement.is_collocated or self._placement.is_auto)
-                and self.weight_reload in ("sync", "cpu")
-            ),
+        return build_srt_server_args(
+            self._cfg_rollout,
+            self.weight_reload,
+            resume=self._cfg.runner.resume_dir is not None,
+            will_offload=(self._placement.is_collocated or self._placement.is_auto)
+            and self.weight_reload in ("sync", "cpu"),
             auto_trust_mm_hashes=auto_trust_mm_hashes,
+            dist_port=self.acquire_free_port(),
             log_info=self.log_on_first_rank,
         )
-
-        self.log_on_first_rank(f"{server_args=}")
-        return server_args
 
     def _prepare_embodied_server(
         self,
@@ -604,14 +636,22 @@ class SGLangWorker(Worker):
             await self._initialize_multi_node_server_backend()
         else:
             await self._backend.initialize()
+        from .gms_backend import GMSServerBackend
+
+        restored = (
+            isinstance(self._backend, GMSServerBackend) and self._backend.restored
+        )
+        if restored:
+            self._weight_version = self._backend.weight_version
         self.log_info(f"SGLang worker {self._rank} initialized.")
         try:
             if self._server_type == "srt":
                 if self.weight_reload == "sync":
-                    if self._cfg_rollout.validate_weight:
-                        await self._validate_weight_at_first()
-                    if self._placement.is_collocated:
-                        await self.offload_engine()
+                    if not restored:
+                        if self._cfg_rollout.validate_weight:
+                            await self._validate_weight_at_first()
+                        if self._placement.is_collocated:
+                            await self.offload_engine()
                     if self._use_auto_scheduler:
                         asyncio.create_task(self._scheduler.main_loop())
                 elif self.weight_reload == "cpu":
@@ -802,7 +842,14 @@ class SGLangWorker(Worker):
         defer_embodied_resume = self._server_type == "embodied"
         if not defer_embodied_resume and (self.enable_offload or self._is_offloaded):
             await self.reload_model()
-        result = await self._backend.sync_weights(pause_mode=self._pause_mode)
+        from .gms_backend import GMSServerBackend
+
+        if isinstance(self._backend, GMSServerBackend):
+            result = await self._backend.sync_weights(
+                pause_mode=self._pause_mode, version=version
+            )
+        else:
+            result = await self._backend.sync_weights(pause_mode=self._pause_mode)
         if defer_embodied_resume:
             self._is_offloaded = False
             self._fully_offloaded = False

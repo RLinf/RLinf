@@ -615,3 +615,87 @@ def build_server_args(
     )
 
     return merged_args
+
+
+def build_srt_server_args(
+    rollout: DictConfig,
+    weight_reload: str | None,
+    *,
+    resume: bool,
+    will_offload: bool,
+    auto_trust_mm_hashes: bool,
+    dist_port: int,
+    log_info: Callable[[str], None],
+) -> dict:
+    """Build identical SRT runtime options in a worker or a preloaded interpreter."""
+    from sglang.srt.server_args import ServerArgs
+
+    from rlinf.config import torch_dtype_from_precision
+
+    server_args_fields = get_server_args_fields(ServerArgs)
+    use_cudagraph = not rollout.enforce_eager
+
+    load_format = "dummy"  # dummy means randomize init weight
+    if weight_reload == "sync":
+        validate_weight_first_sync = rollout.get("validate_weight_first_sync", False)
+        if resume:
+            # validate_weight_first_sync compare hf weights with megatron weights,
+            # and if resume_dir is enabled, hf weights can't equal to megatron's.
+            validate_weight_first_sync = False
+        if rollout.validate_weight or validate_weight_first_sync:
+            load_format = "auto"
+    else:
+        load_format = "auto"
+
+    sglang_cfg = rollout.sglang
+    graph_batch_arg = (
+        "cuda_graph_max_bs"
+        if "cuda_graph_max_bs" in server_args_fields
+        else "cuda_graph_max_bs_decode"
+    )
+    derived_args: dict[str, Any] = {
+        "model_path": rollout.model.model_path,
+        "trust_remote_code": rollout.model.trust_remote_code,
+        "dtype": torch_dtype_from_precision(rollout.model.precision),
+        "tp_size": rollout.tensor_parallel_size,
+        "mem_fraction_static": rollout.gpu_memory_utilization,
+        "max_running_requests": rollout.max_running_requests,
+        "disable_cuda_graph": not use_cudagraph,
+        "enable_memory_saver": use_cudagraph,
+        graph_batch_arg: min(
+            rollout.cuda_graph_max_bs,
+            rollout.max_running_requests,
+        ),
+        "enable_torch_compile": sglang_cfg.use_torch_compile,
+        "torch_compile_max_bs": min(
+            sglang_cfg.torch_compile_max_bs,
+            rollout.max_running_requests,
+        ),
+        "load_format": load_format,
+        # sglang will only return text/output_ids when skip_tokenizer_init=False/True
+        # text is not needed in RL training, so set to True can save time.
+        "skip_tokenizer_init": not rollout.detokenize,
+        "dist_init_addr": f"127.0.0.1:{dist_port}",
+    }
+    # Pure EP default when enable_ep_moe is set without an explicit ep_size.
+    if sglang_cfg.get("ep_size") is None and sglang_cfg.get("enable_ep_moe", False):
+        derived_args["ep_size"] = rollout.tensor_parallel_size
+    if sglang_cfg.get("backend_type", "engine") == "server":
+        # Skip sglang's HTTP warmup: the Engine backend never runs it,
+        # and the cache state it leaves makes Server outputs differ from
+        # Engine. Readiness is checked via /health.
+        derived_args["skip_server_warmup"] = True
+
+    server_args = build_server_args(
+        derived_args=derived_args,
+        sglang_cfg=sglang_cfg,
+        valid_fields=server_args_fields,
+        sync_mtp=bool(rollout.get("sync_mtp", False)),
+        is_rl_weight_sync=weight_reload == "sync",
+        will_offload=will_offload,
+        auto_trust_mm_hashes=auto_trust_mm_hashes,
+        log_info=log_info,
+    )
+
+    log_info(f"{server_args=}")
+    return server_args

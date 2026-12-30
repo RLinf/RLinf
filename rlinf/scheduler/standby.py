@@ -149,11 +149,12 @@ class StandbyProcess:
         started: Future[subprocess.Popen] = Future()
         # Linux parent-death signals follow the creating thread. Keep that
         # thread alive until the child exits, even when the caller is transient.
-        threading.Thread(
+        self._supervisor = threading.Thread(
             target=self._supervise,
             args=(started, python_executable, environment, cwd),
             daemon=True,
-        ).start()
+        )
+        self._supervisor.start()
         self._process = started.result()
 
     @property
@@ -177,7 +178,8 @@ class StandbyProcess:
         while not self.ready:
             if (self._directory / "active").exists():
                 raise RuntimeError("Standby process has already been activated")
-            if self._closed or self._process.poll() is not None:
+            # The supervisor collects the import error after the child exits.
+            if self._closed or not self._supervisor.is_alive():
                 raise RuntimeError(
                     f"Standby process exited before becoming ready. {self._failure}"
                 )
