@@ -11412,3 +11412,41 @@ def test_fp32_head_4hook_peft_non_dot_model_and_config_validation():
         validate_fsdp_cfg(_actor_cfg("fsdp", True))
     validated = validate_fsdp_cfg(_actor_cfg("fsdp2", True))
     assert validated.use_fp32_head is True
+
+
+@pytest.mark.cpu_only
+def test_wrap_fp32_disable_autocast_resolves_active_device_and_meta(monkeypatch):
+    from rlinf.hybrid_engines.fsdp.utils import _wrap_fp32_disable_autocast
+    from rlinf.scheduler import Worker
+
+    # On GPU hosts (Worker.torch_device_type == "cuda"), CPU inputs under CPU
+    # BF16 autocast must still disable CPU autocast and preserve FP32 output.
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    lin = nn.Linear(4, 4, dtype=torch.float32)
+    _wrap_fp32_disable_autocast(lin)
+    x_fp32 = torch.randn(2, 4, dtype=torch.float32)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        out = lin(x_fp32)
+        assert out.dtype == torch.float32
+
+    # Keyword-argument tensor inputs resolve device_type identically.
+    class _KwModule(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(4, 4, dtype=torch.float32)
+
+        def forward(self, *, x: torch.Tensor) -> torch.Tensor:
+            return self.lin(x)
+
+    kw_mod = _KwModule()
+    _wrap_fp32_disable_autocast(kw_mod)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        out_kw = kw_mod(x=x_fp32)
+        assert out_kw.dtype == torch.float32
+
+    # Meta tensors / meta modules must use nullcontext() instead of crashing in autocast("meta").
+    monkeypatch.setattr(Worker, "torch_device_type", None)
+    meta_lin = nn.Linear(4, 4, device="meta", dtype=torch.float32)
+    _wrap_fp32_disable_autocast(meta_lin)
+    meta_out = meta_lin(torch.empty(2, 4, device="meta", dtype=torch.float32))
+    assert meta_out.device.type == "meta" and meta_out.dtype == torch.float32

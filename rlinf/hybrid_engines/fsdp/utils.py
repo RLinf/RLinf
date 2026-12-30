@@ -30,6 +30,7 @@ import copy
 import functools
 import math
 import warnings
+from contextlib import nullcontext
 from enum import Enum
 from typing import Any, ContextManager, Iterable, Optional, Union
 
@@ -510,6 +511,23 @@ def _resolve_fp32_residual_backbone(module: torch.nn.Module) -> torch.nn.Module:
     return cur
 
 
+def _find_first_tensor_device(obj: Any) -> Optional[torch.device]:
+    """Return the device of the first tensor inside nested args/kwargs."""
+    if torch.is_tensor(obj):
+        return obj.device
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            dev = _find_first_tensor_device(item)
+            if dev is not None:
+                return dev
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            dev = _find_first_tensor_device(item)
+            if dev is not None:
+                return dev
+    return None
+
+
 def _wrap_fp32_disable_autocast(submodule: torch.nn.Module) -> None:
     """Run ``submodule.forward`` outside AMP autocast so FP32 modules stay FP32."""
     if getattr(submodule, "_rlinf_fp32_autocast_disabled", False):
@@ -518,11 +536,24 @@ def _wrap_fp32_disable_autocast(submodule: torch.nn.Module) -> None:
 
     @functools.wraps(orig_forward)
     def _fp32_forward(*args, **kwargs):
-        dev_type = Worker.torch_device_type
-        if dev_type is None:
+        dev = _find_first_tensor_device(args)
+        if dev is None:
+            dev = _find_first_tensor_device(kwargs)
+        if dev is not None:
+            dev_type = dev.type
+        else:
             first_param = next(submodule.parameters(), None)
-            dev_type = first_param.device.type if first_param is not None else "cpu"
-        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            dev_type = (
+                first_param.device.type
+                if first_param is not None
+                else (Worker.torch_device_type or "cpu")
+            )
+        ctx = (
+            nullcontext()
+            if dev_type == "meta"
+            else torch.amp.autocast(device_type=dev_type, enabled=False)
+        )
+        with ctx:
             return orig_forward(*args, **kwargs)
 
     submodule.forward = _fp32_forward
