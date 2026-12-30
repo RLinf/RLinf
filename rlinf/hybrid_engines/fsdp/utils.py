@@ -546,6 +546,7 @@ def _cast_output_dtype(output, dtype: torch.dtype):
 def install_fp32_residual_stream(
     module: torch.nn.Module,
     compute_dtype: torch.dtype = torch.bfloat16,
+    fp32_modules: Optional[Iterable[str]] = None,
 ) -> None:
     """Keep the residual stream in FP32 while running layer projections in ``compute_dtype``.
 
@@ -554,9 +555,16 @@ def install_fp32_residual_stream(
     ``param_dtype`` when FSDP2 sets ``cast_forward_inputs=False``, and attaches
     instance-scoped forward hooks to text ``rotary_emb`` modules so rotary
     ``(cos, sin)`` stay in ``compute_dtype`` without mutating module globals.
+    Submodules matching ``fp32_modules`` are skipped so FP32-sharded text
+    subtrees keep FP32 inputs and parameters.
     """
     if getattr(module, "_rlinf_fp32_residual_installed", False):
         return
+
+    fp32_targets = normalize_fp32_modules(
+        fp32_modules,
+        field_name="fsdp_config.mixed_precision.fp32_modules",
+    )
 
     inner = module
     if not hasattr(inner, "get_input_embeddings") and isinstance(
@@ -571,6 +579,20 @@ def install_fp32_residual_stream(
             "fp32_residual=True requires the model to expose get_input_embeddings()."
         )
 
+    mod_to_full_names: dict[torch.nn.Module, list[str]] = {}
+    if fp32_targets:
+        for full_name, sub in module.named_modules(remove_duplicate=False):
+            if full_name:
+                mod_to_full_names.setdefault(sub, []).append(full_name)
+
+    def _is_in_fp32_modules(sub: torch.nn.Module) -> bool:
+        if not fp32_targets:
+            return False
+        return any(
+            matches_fp32_module(full_name, fp32_targets)
+            for full_name in mod_to_full_names.get(sub, ())
+        )
+
     registered_handles: list[Any] = []
     tagged_norms: list[torch.nn.Module] = []
 
@@ -582,13 +604,16 @@ def install_fp32_residual_stream(
 
     if compute_dtype != torch.float32:
         text_backbone = _resolve_fp32_residual_backbone(inner)
-        hooked_layer_norms = 0
+        found_layer_norms = 0
         for submodule in text_backbone.modules():
             for norm_attr in _FP32_RESIDUAL_LAYER_NORM_ATTRS:
                 norm_mod = getattr(submodule, norm_attr, None)
-                if isinstance(norm_mod, torch.nn.Module) and not getattr(
-                    norm_mod, "_rlinf_fp32_residual_norm_hooked", False
-                ):
+                if not isinstance(norm_mod, torch.nn.Module):
+                    continue
+                found_layer_norms += 1
+                if _is_in_fp32_modules(norm_mod):
+                    continue
+                if not getattr(norm_mod, "_rlinf_fp32_residual_norm_hooked", False):
                     registered_handles.append(
                         norm_mod.register_forward_hook(
                             lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
@@ -598,20 +623,22 @@ def install_fp32_residual_stream(
                     )
                     norm_mod._rlinf_fp32_residual_norm_hooked = True
                     tagged_norms.append(norm_mod)
-                    hooked_layer_norms += 1
 
         # Cast the final language-model norm output back to compute_dtype so
         # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight.
-        hooked_final_norms = 0
+        found_final_norms = 0
         final_norm_parents = [text_backbone]
         if inner is not text_backbone:
             final_norm_parents.append(inner)
         for parent in final_norm_parents:
             for norm_attr in _FP32_RESIDUAL_FINAL_NORM_ATTRS:
                 final_norm = getattr(parent, norm_attr, None)
-                if isinstance(final_norm, torch.nn.Module) and not getattr(
-                    final_norm, "_rlinf_fp32_residual_norm_hooked", False
-                ):
+                if not isinstance(final_norm, torch.nn.Module):
+                    continue
+                found_final_norms += 1
+                if _is_in_fp32_modules(final_norm):
+                    continue
+                if not getattr(final_norm, "_rlinf_fp32_residual_norm_hooked", False):
                     registered_handles.append(
                         final_norm.register_forward_hook(
                             lambda _m, _args, out, dt=compute_dtype: _cast_output_dtype(
@@ -621,11 +648,10 @@ def install_fp32_residual_stream(
                     )
                     final_norm._rlinf_fp32_residual_norm_hooked = True
                     tagged_norms.append(final_norm)
-                    hooked_final_norms += 1
-            if hooked_final_norms > 0:
+            if found_final_norms > 0:
                 break
 
-        if hooked_layer_norms == 0 or hooked_final_norms == 0:
+        if found_layer_norms == 0 or found_final_norms == 0:
             for handle in registered_handles:
                 handle.remove()
             for norm_mod in tagged_norms:
@@ -633,8 +659,8 @@ def install_fp32_residual_stream(
             raise ValueError(
                 "fp32_residual=True is not supported for architecture "
                 f"{type(module).__name__} (backbone {type(text_backbone).__name__}): "
-                f"matched {hooked_layer_norms} layer norm(s) and "
-                f"{hooked_final_norms} final norm(s)."
+                f"matched {found_layer_norms} layer norm(s) and "
+                f"{found_final_norms} final norm(s)."
             )
 
         # Keep rotary (cos, sin) in compute_dtype via instance-scoped forward
@@ -642,8 +668,10 @@ def install_fp32_residual_stream(
         # hidden_states.dtype, which is FP32 on the residual stream).
         for name, submodule in text_backbone.named_modules():
             attr_name = name.rsplit(".", 1)[-1]
-            if attr_name in _FP32_RESIDUAL_ROTARY_ATTRS and not getattr(
-                submodule, "_rlinf_fp32_residual_rotary_hooked", False
+            if (
+                attr_name in _FP32_RESIDUAL_ROTARY_ATTRS
+                and not _is_in_fp32_modules(submodule)
+                and not getattr(submodule, "_rlinf_fp32_residual_rotary_hooked", False)
             ):
                 registered_handles.append(
                     submodule.register_forward_hook(

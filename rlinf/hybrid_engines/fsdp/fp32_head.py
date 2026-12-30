@@ -40,25 +40,34 @@ def _supports_fp32_out_dtype(tensor: torch.Tensor) -> bool:
     )
 
 
+def _disable_autocast(device: torch.device):
+    """Return a context manager disabling AMP autocast on ``device``."""
+    if device.type == "meta":
+        return nullcontext()
+    return torch.amp.autocast(device_type=device.type, enabled=False)
+
+
 def _fp32_mm(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     """``left @ right`` with the products summed in fp32."""
-    if _supports_fp32_out_dtype(left):
-        try:
-            return torch.mm(left, right, out_dtype=torch.float32)
-        except (TypeError, RuntimeError):
-            pass
-    return torch.mm(left.float(), right.float())
+    with _disable_autocast(left.device):
+        if _supports_fp32_out_dtype(left):
+            try:
+                return torch.mm(left, right, out_dtype=torch.float32)
+            except (TypeError, RuntimeError, NotImplementedError):
+                pass
+        return torch.mm(left.float(), right.float())
 
 
 def _fp32_addmm(total: torch.Tensor, left: torch.Tensor, right: torch.Tensor) -> None:
     """Add ``left @ right`` into ``total``, summing the products in fp32."""
-    if _supports_fp32_out_dtype(left):
-        try:
-            torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
-            return
-        except (TypeError, RuntimeError):
-            pass
-    total.addmm_(left.float(), right.float())
+    with _disable_autocast(left.device):
+        if _supports_fp32_out_dtype(left):
+            try:
+                torch.addmm(total, left, right, out_dtype=torch.float32, out=total)
+                return
+            except (TypeError, RuntimeError, NotImplementedError):
+                pass
+        total.addmm_(left.float(), right.float())
 
 
 class Fp32HeadLogProbs(torch.autograd.Function):
@@ -70,26 +79,29 @@ class Fp32HeadLogProbs(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden_states, weight, ids, temperature):
-        hidden_states = hidden_states.contiguous()
-        ids = ids.contiguous()
-        temperature = float(temperature)
-        count = hidden_states.shape[0]
-        log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
-        log_normalizers = hidden_states.new_empty(count, dtype=torch.float32)
-        entropy = hidden_states.new_empty(count, dtype=torch.float32)
+        with _disable_autocast(hidden_states.device):
+            hidden_states = hidden_states.contiguous()
+            ids = ids.contiguous()
+            temperature = float(temperature)
+            count = hidden_states.shape[0]
+            log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
+            log_normalizers = hidden_states.new_empty(count, dtype=torch.float32)
+            entropy = hidden_states.new_empty(count, dtype=torch.float32)
 
-        for rows in Fp32HeadLogProbs.chunks(count):
-            logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
-            log_normalizers[rows] = logits.logsumexp(-1)
-            log_probs[rows] = logits.gather(1, ids[rows]) - log_normalizers[rows, None]
-            log_p = logits.sub_(log_normalizers[rows, None])
-            entropy[rows] = -log_p.exp().mul_(log_p).sum(-1)
-            del logits
+            for rows in Fp32HeadLogProbs.chunks(count):
+                logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
+                log_normalizers[rows] = logits.logsumexp(-1)
+                log_probs[rows] = (
+                    logits.gather(1, ids[rows]) - log_normalizers[rows, None]
+                )
+                log_p = logits.sub_(log_normalizers[rows, None])
+                entropy[rows] = -log_p.exp().mul_(log_p).sum(-1)
+                del logits
 
-        ctx.save_for_backward(hidden_states, weight, ids, log_normalizers, entropy)
-        ctx.temperature = temperature
-        ctx.set_materialize_grads(False)
-        return log_probs, entropy
+            ctx.save_for_backward(hidden_states, weight, ids, log_normalizers, entropy)
+            ctx.temperature = temperature
+            ctx.set_materialize_grads(False)
+            return log_probs, entropy
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -100,61 +112,64 @@ class Fp32HeadLogProbs(torch.autograd.Function):
         if not need_h and not need_w:
             return None, None, None, None
         hidden_states, weight, ids, log_normalizers, entropy = ctx.saved_tensors
-        grad_hidden_states = torch.empty_like(hidden_states) if need_h else None
-        grad_weight = (
-            torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)
-            if need_w
-            else None
-        )
-        grad_log_probs_f32 = (
-            grad_log_probs.float() if grad_log_probs is not None else None
-        )
+        with _disable_autocast(hidden_states.device):
+            grad_hidden_states = torch.empty_like(hidden_states) if need_h else None
+            grad_weight = (
+                torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)
+                if need_w
+                else None
+            )
+            grad_log_probs_f32 = (
+                grad_log_probs.float() if grad_log_probs is not None else None
+            )
 
-        for rows in Fp32HeadLogProbs.chunks(hidden_states.shape[0]):
-            log_p = _fp32_mm(hidden_states[rows], weight.t()).div_(ctx.temperature)
-            log_p.sub_(log_normalizers[rows, None])
-            probs = log_p.exp()
-            if grad_log_probs_f32 is not None:
-                grad_logits = probs * -grad_log_probs_f32[rows].sum(-1, keepdim=True)
-            else:
-                grad_logits = torch.zeros_like(probs)
-            if grad_entropy is not None:
-                grad_logits = grad_logits - log_p.add_(entropy[rows, None]).mul_(
-                    probs
-                ).mul_(grad_entropy[rows, None])
-            if grad_log_probs_f32 is not None:
-                for column in range(ids.shape[1]):
-                    grad_logits.scatter_add_(
-                        1,
-                        ids[rows, column, None],
-                        grad_log_probs_f32[rows, column, None],
+            for rows in Fp32HeadLogProbs.chunks(hidden_states.shape[0]):
+                log_p = _fp32_mm(hidden_states[rows], weight.t()).div_(ctx.temperature)
+                log_p.sub_(log_normalizers[rows, None])
+                probs = log_p.exp()
+                if grad_log_probs_f32 is not None:
+                    grad_logits = probs * -grad_log_probs_f32[rows].sum(
+                        -1, keepdim=True
                     )
-            grad_logits = grad_logits.div_(ctx.temperature)
-            if hidden_states.dtype == weight.dtype:
-                grad_logits = grad_logits.to(hidden_states.dtype)
-                if need_h:
-                    grad_hidden_states[rows] = grad_logits @ weight
-                if need_w:
-                    _fp32_addmm(grad_weight, grad_logits.t(), hidden_states[rows])
-            else:
-                if need_h:
-                    grad_hidden_states[rows] = (
-                        grad_logits.to(weight.dtype) @ weight
-                    ).to(hidden_states.dtype)
-                if need_w:
-                    _fp32_addmm(
-                        grad_weight,
-                        grad_logits.to(hidden_states.dtype).t(),
-                        hidden_states[rows],
-                    )
-            del log_p, probs, grad_logits
+                else:
+                    grad_logits = torch.zeros_like(probs)
+                if grad_entropy is not None:
+                    grad_logits = grad_logits - log_p.add_(entropy[rows, None]).mul_(
+                        probs
+                    ).mul_(grad_entropy[rows, None])
+                if grad_log_probs_f32 is not None:
+                    for column in range(ids.shape[1]):
+                        grad_logits.scatter_add_(
+                            1,
+                            ids[rows, column, None],
+                            grad_log_probs_f32[rows, column, None],
+                        )
+                grad_logits = grad_logits.div_(ctx.temperature)
+                if hidden_states.dtype == weight.dtype:
+                    grad_logits = grad_logits.to(hidden_states.dtype)
+                    if need_h:
+                        grad_hidden_states[rows] = grad_logits @ weight
+                    if need_w:
+                        _fp32_addmm(grad_weight, grad_logits.t(), hidden_states[rows])
+                else:
+                    if need_h:
+                        grad_hidden_states[rows] = (
+                            grad_logits.to(weight.dtype) @ weight
+                        ).to(hidden_states.dtype)
+                    if need_w:
+                        _fp32_addmm(
+                            grad_weight,
+                            grad_logits.to(hidden_states.dtype).t(),
+                            hidden_states[rows],
+                        )
+                del log_p, probs, grad_logits
 
-        return (
-            grad_hidden_states,
-            grad_weight.to(dtype=weight.dtype) if grad_weight is not None else None,
-            None,
-            None,
-        )
+            return (
+                grad_hidden_states,
+                grad_weight.to(dtype=weight.dtype) if grad_weight is not None else None,
+                None,
+                None,
+            )
 
     @staticmethod
     def chunks(count: int):
@@ -169,19 +184,20 @@ def _chunked_fp32_logprobs_no_grad(
     temperature: float,
 ) -> torch.Tensor:
     """Compute FP32 target log-probs in chunks without autograd or entropy overhead."""
-    hidden_states = hidden_states.contiguous()
-    ids = ids.contiguous()
-    temperature = float(temperature)
-    count = hidden_states.shape[0]
-    log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
+    with _disable_autocast(hidden_states.device):
+        hidden_states = hidden_states.contiguous()
+        ids = ids.contiguous()
+        temperature = float(temperature)
+        count = hidden_states.shape[0]
+        log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
 
-    for rows in Fp32HeadLogProbs.chunks(count):
-        logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
-        log_z = logits.logsumexp(-1, keepdim=True)
-        log_probs[rows] = logits.gather(1, ids[rows]) - log_z
-        del logits, log_z
+        for rows in Fp32HeadLogProbs.chunks(count):
+            logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
+            log_z = logits.logsumexp(-1, keepdim=True)
+            log_probs[rows] = logits.gather(1, ids[rows]) - log_z
+            del logits, log_z
 
-    return log_probs
+        return log_probs
 
 
 def _extract_hidden_states(output: Any) -> torch.Tensor:
@@ -224,19 +240,16 @@ def validate_fp32_head_model(
     return backbone, lm_head
 
 
-def _unwrap_fp32_head_output(raw_out: Any) -> dict[str, torch.Tensor]:
-    """Locate the hooked FP32 head output dict returned through the root forward."""
-    if isinstance(raw_out, dict) and "_rlinf_fp32_head_lp" in raw_out:
+def _unwrap_fp32_head_output(raw_out: Any) -> torch.Tensor:
+    """Locate the packed FP32 head tensor returned through the root forward."""
+    if torch.is_tensor(raw_out):
         return raw_out
     logits_attr = getattr(raw_out, "logits", None)
-    if isinstance(logits_attr, dict) and "_rlinf_fp32_head_lp" in logits_attr:
+    if torch.is_tensor(logits_attr):
         return logits_attr
-    if (
-        isinstance(raw_out, (tuple, list))
-        and raw_out
-        and isinstance(raw_out[0], dict)
-        and "_rlinf_fp32_head_lp" in raw_out[0]
-    ):
+    if isinstance(raw_out, dict) and torch.is_tensor(raw_out.get("logits")):
+        return raw_out["logits"]
+    if isinstance(raw_out, (tuple, list)) and raw_out and torch.is_tensor(raw_out[0]):
         return raw_out[0]
     raise RuntimeError(
         "actor.use_fp32_head=True failed to receive chunked FP32 head outputs "
@@ -298,6 +311,7 @@ def forward_chunked_fp32_head(
     call_inputs["use_cache"] = False
 
     captured_hidden: list[torch.Tensor] = []
+    head_hook_ran = False
 
     def _capture_backbone(_module, _args, output):
         captured_hidden.append(_extract_hidden_states(output))
@@ -312,6 +326,8 @@ def forward_chunked_fp32_head(
         return None
 
     def _chunked_head_hook(_module, _args, _output):
+        nonlocal head_hook_ran
+        head_hook_ran = True
         if not captured_hidden:
             raise RuntimeError(
                 "actor.use_fp32_head=True did not capture backbone hidden states "
@@ -321,74 +337,78 @@ def forward_chunked_fp32_head(
         lm_weight = lm_head.weight
         dev = hidden.device
 
-        if batch_indices.numel() == 0:
-            sel_lp = hidden.new_zeros((0,), dtype=torch.float32)
-            if torch.is_grad_enabled() and (
-                hidden.requires_grad or lm_weight.requires_grad
-            ):
-                # Keep both backbone hidden states and lm_head.weight in the
-                # autograd graph so all-masked / DP-padded rows still run
-                # backward() with exact zero grads and trigger FSDP2 hooks.
-                zero_anchor = hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
-                sel_lp = sel_lp + zero_anchor
-            out: dict[str, torch.Tensor] = {"_rlinf_fp32_head_lp": sel_lp}
-            if calculate_entropy:
-                out["_rlinf_fp32_head_ent"] = hidden.new_zeros(
-                    (0,), dtype=torch.float32
+        # Pack [sel_lp, (sel_ent), (sel_topk...)] into a single contiguous FP32
+        # tensor so both FSDP2 post-forward hooks and HF model forwards that
+        # call ``logits = logits.float()`` on lm_head outputs work seamlessly.
+        with _disable_autocast(dev):
+            if batch_indices.numel() == 0:
+                k = (
+                    int(head_ids.shape[-1])
+                    if (head_ids is not None and head_ids.ndim == 2)
+                    else 0
                 )
+                cols = 1 + int(calculate_entropy) + (k if head_ids is not None else 0)
+                packed = hidden.new_zeros((0, cols), dtype=torch.float32)
+                if torch.is_grad_enabled() and (
+                    hidden.requires_grad or lm_weight.requires_grad
+                ):
+                    # Keep both backbone hidden states and lm_head.weight in the
+                    # autograd graph so all-masked / DP-padded rows still run
+                    # backward() with exact zero grads and trigger FSDP2 hooks.
+                    zero_anchor = (
+                        hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
+                    )
+                    packed = packed + zero_anchor
+                return packed
+
+            b_idx = batch_indices.to(device=dev, dtype=torch.long)
+            p_idx = predict_positions.to(device=dev, dtype=torch.long)
+            tgt = target_ids.to(device=dev, dtype=torch.long).unsqueeze(-1)
+            selected_hidden = hidden[b_idx, p_idx].to(dtype=lm_weight.dtype)
             if head_ids is not None:
-                k = int(head_ids.shape[-1]) if head_ids.ndim == 2 else 0
-                out["_rlinf_fp32_head_topk"] = hidden.new_zeros(
-                    (0, k), dtype=torch.float32
+                combined_ids = torch.cat(
+                    [tgt, head_ids.to(device=dev, dtype=torch.long)], dim=-1
                 )
-            return out
+            else:
+                combined_ids = tgt
 
-        b_idx = batch_indices.to(device=dev, dtype=torch.long)
-        p_idx = predict_positions.to(device=dev, dtype=torch.long)
-        tgt = target_ids.to(device=dev, dtype=torch.long).unsqueeze(-1)
-        selected_hidden = hidden[b_idx, p_idx].to(dtype=lm_weight.dtype)
-        if head_ids is not None:
-            combined_ids = torch.cat(
-                [tgt, head_ids.to(device=dev, dtype=torch.long)], dim=-1
-            )
-        else:
-            combined_ids = tgt
+            if not torch.is_grad_enabled() and not calculate_entropy:
+                combined_lp = _chunked_fp32_logprobs_no_grad(
+                    selected_hidden, lm_weight, combined_ids, float(temperature)
+                )
+                sel_ent = None
+            else:
+                combined_lp, sel_ent = Fp32HeadLogProbs.apply(
+                    selected_hidden, lm_weight, combined_ids, float(temperature)
+                )
 
-        if not torch.is_grad_enabled() and not calculate_entropy:
-            combined_lp = _chunked_fp32_logprobs_no_grad(
-                selected_hidden, lm_weight, combined_ids, float(temperature)
-            )
-            sel_ent = None
-        else:
-            combined_lp, sel_ent = Fp32HeadLogProbs.apply(
-                selected_hidden, lm_weight, combined_ids, float(temperature)
-            )
+            sel_lp = combined_lp[:, 0]
+            if (
+                dummy_hidden_slice is not None
+                and torch.is_grad_enabled()
+                and hidden.requires_grad
+            ):
+                dummy_anchor = (
+                    hidden[dummy_hidden_slice[0], dummy_hidden_slice[1], :]
+                    .float()
+                    .sum()
+                    * 0.0
+                )
+                sel_lp = sel_lp + dummy_anchor
 
-        # Clone sliced outputs so FSDP2 root post-forward never registers
-        # pre-backward hooks on view tensors.
-        sel_lp = combined_lp[:, 0].clone()
-        if (
-            dummy_hidden_slice is not None
-            and torch.is_grad_enabled()
-            and hidden.requires_grad
-        ):
-            dummy_anchor = (
-                hidden[dummy_hidden_slice[0], dummy_hidden_slice[1], :].float().sum()
-                * 0.0
-            )
-            sel_lp = sel_lp + dummy_anchor
-
-        out = {"_rlinf_fp32_head_lp": sel_lp}
-        if calculate_entropy:
-            assert sel_ent is not None
-            out["_rlinf_fp32_head_ent"] = sel_ent
-        if head_ids is not None:
-            out["_rlinf_fp32_head_topk"] = combined_lp[:, 1:].clone()
-        return out
+            parts: list[torch.Tensor] = [sel_lp.unsqueeze(-1)]
+            if calculate_entropy:
+                assert sel_ent is not None
+                parts.append(sel_ent.unsqueeze(-1))
+            if head_ids is not None:
+                parts.append(combined_lp[:, 1:])
+            # torch.cat allocates a fresh non-view FP32 tensor so FSDP2
+            # post-forward hooks never register on view tensors.
+            return torch.cat(parts, dim=-1)
 
     # Call the root module so FSDP2 unshards root-level parameters (final
     # norm and lm_head) and attaches pre-/post-backward hooks to the returned
-    # chunked logprob tensors, while never allocating [B, S, V] logits.
+    # chunked logprob tensor, while never allocating [B, S, V] logits.
     # Register _chunked_head_hook with prepend=True so it runs before FSDP2's
     # _post_forward when lm_head is itself an FSDPModule (keeping lm_head.weight
     # unsharded and letting FSDP2 attach backward hooks to the chunked outputs).
@@ -408,9 +428,18 @@ def forward_chunked_fp32_head(
         head_pre_hook.remove()
         head_hook.remove()
 
-    head_dict = _unwrap_fp32_head_output(raw_out)
-    return (
-        head_dict["_rlinf_fp32_head_lp"],
-        head_dict.get("_rlinf_fp32_head_ent"),
-        head_dict.get("_rlinf_fp32_head_topk"),
-    )
+    if not head_hook_ran:
+        raise RuntimeError(
+            "actor.use_fp32_head=True did not trigger lm_head during model forward."
+        )
+    packed = _unwrap_fp32_head_output(raw_out)
+    sel_lp = packed[:, 0]
+    col = 1
+    sel_ent: Optional[torch.Tensor] = None
+    if calculate_entropy:
+        sel_ent = packed[:, col]
+        col += 1
+    sel_topk: Optional[torch.Tensor] = None
+    if head_ids is not None:
+        sel_topk = packed[:, col:]
+    return sel_lp, sel_ent, sel_topk

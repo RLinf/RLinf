@@ -10442,9 +10442,7 @@ def test_fp32_residual_instance_scoped_rotary_and_validation(monkeypatch):
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-        strat_default = FSDP2Strategy.__new__(FSDP2Strategy)
-        strat_default._logger = logging.getLogger("test_fsdp2_tf32")
-        strat_default.cfg = OmegaConf.create(
+        strat_cfg = OmegaConf.create(
             {
                 "fsdp_config": {
                     "mixed_precision": {
@@ -10458,14 +10456,23 @@ def test_fp32_residual_instance_scoped_rotary_and_validation(monkeypatch):
                 }
             }
         )
+        strat_default = FSDP2Strategy(
+            cfg=strat_cfg,
+            world_size=1,
+            logger=logging.getLogger("test_fsdp2_tf32"),
+        )
         strat_default.wrap_model(model_b, device_mesh=None)
         assert torch.backends.cuda.matmul.allow_tf32 is True
         assert torch.backends.cudnn.allow_tf32 is True
 
-        strat_default.cfg.fsdp_config.mixed_precision.fp32_modules_tf32 = False
+        strat_cfg.fsdp_config.mixed_precision.fp32_modules_tf32 = False
         strat_default.wrap_model(model_b, device_mesh=None)
         assert torch.backends.cuda.matmul.allow_tf32 is False
         assert torch.backends.cudnn.allow_tf32 is False
+
+        # Also works when FSDP2Strategy has logger=None (the default).
+        strat_no_logger = FSDP2Strategy(cfg=strat_cfg, world_size=1, logger=None)
+        strat_no_logger.wrap_model(model_b, device_mesh=None)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = orig_matmul_tf32
         torch.backends.cudnn.allow_tf32 = orig_cudnn_tf32
@@ -10674,20 +10681,38 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
         install_fp32_residual_stream,
     )
 
+    class _ToyRotary(nn.Module):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            cos = torch.ones_like(x)
+            sin = torch.zeros_like(x)
+            return cos, sin
+
     class _ToyBlock(nn.Module):
         def __init__(self, hidden: int, norm_cls: type[nn.Module]) -> None:
             super().__init__()
             self.input_layernorm = norm_cls(hidden)
+            self.rotary_emb = _ToyRotary()
             self.proj = nn.Linear(hidden, hidden, bias=False)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return x + self.proj(self.input_layernorm(x)).to(dtype=x.dtype)
+            h = self.input_layernorm(x)
+            cos, _sin = self.rotary_emb(h)
+            assert cos.dtype == h.dtype, f"rotary {cos.dtype} != norm {h.dtype}"
+            return x + self.proj(h * cos).to(dtype=x.dtype)
 
     class _ToyBackbone(nn.Module):
-        def __init__(self, vocab: int, hidden: int, norm_cls: type[nn.Module]) -> None:
+        def __init__(
+            self,
+            vocab: int,
+            hidden: int,
+            norm_cls: type[nn.Module],
+            num_layers: int = 1,
+        ) -> None:
             super().__init__()
             self.embed_tokens = nn.Embedding(vocab, hidden)
-            self.layers = nn.ModuleList([_ToyBlock(hidden, norm_cls)])
+            self.layers = nn.ModuleList(
+                [_ToyBlock(hidden, norm_cls) for _ in range(num_layers)]
+            )
             self.norm = norm_cls(hidden)
 
         def get_input_embeddings(self):
@@ -10701,10 +10726,14 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
 
     class _ToyFSDP2LM(nn.Module):
         def __init__(
-            self, norm_cls: type[nn.Module], vocab: int = 16, hidden: int = 8
+            self,
+            norm_cls: type[nn.Module],
+            vocab: int = 16,
+            hidden: int = 8,
+            num_layers: int = 1,
         ) -> None:
             super().__init__()
-            self.model = _ToyBackbone(vocab, hidden, norm_cls)
+            self.model = _ToyBackbone(vocab, hidden, norm_cls, num_layers=num_layers)
             self.lm_head = nn.Linear(hidden, vocab, bias=False)
 
         def get_input_embeddings(self):
@@ -10816,6 +10845,85 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
             assert torch.isfinite(
                 m_res.model.layers[0].input_layernorm.weight.grad.to_local()
             ).all()
+
+        # Case 3 (F9): fp32_residual=True combined with text-backbone fp32_modules
+        # skips compute_dtype downcast hooks on norms/rotary inside matched subtrees
+        # so FP32 layers and BF16 layers coexist cleanly under FSDP2.
+        from rlinf.hybrid_engines.fsdp.utils import _FP32_RESIDUAL_FP32_PARAM_NORMS
+
+        torch.manual_seed(29)
+        m_mix = _ToyFSDP2LM(nn.RMSNorm, num_layers=2)
+        install_fp32_residual_stream(
+            m_mix,
+            compute_dtype=torch.bfloat16,
+            fp32_modules=("layers.0",),
+        )
+        assert not getattr(
+            m_mix.model.layers[0].input_layernorm,
+            "_rlinf_fp32_residual_norm_hooked",
+            False,
+        )
+        assert not getattr(
+            m_mix.model.layers[0].rotary_emb,
+            "_rlinf_fp32_residual_rotary_hooked",
+            False,
+        )
+        assert getattr(
+            m_mix.model.layers[1].input_layernorm,
+            "_rlinf_fp32_residual_norm_hooked",
+            False,
+        )
+        assert m_mix.model.layers[
+            0
+        ].input_layernorm not in _FP32_RESIDUAL_FP32_PARAM_NORMS.get(m_mix, set())
+        assert m_mix.model.layers[
+            1
+        ].input_layernorm in _FP32_RESIDUAL_FP32_PARAM_NORMS.get(m_mix, set())
+        mp_res = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            cast_forward_inputs=False,
+        )
+        apply_fsdp2_to_model(
+            module=m_mix,
+            config={"wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyBlock"]}},
+            device_mesh=mesh,
+            mp_policy=mp_res,
+            offload_policy=OffloadPolicy(),
+            reshard_after_forward=True,
+            fp32_modules=("layers.0",),
+            fp32_mp_policy=mp_fp32,
+        )
+        lp_mix, ent_mix, _ = forward_chunked_fp32_head(
+            m_mix,
+            {"input_ids": input_ids},
+            batch_indices=b_idx,
+            predict_positions=p_idx,
+            target_ids=tgt,
+            temperature=1.0,
+            amp_context=torch.amp.autocast("cpu", dtype=torch.bfloat16),
+            calculate_entropy=True,
+        )
+        assert lp_mix.dtype == torch.float32 and ent_mix is not None
+        (lp_mix.sum() + ent_mix.sum()).backward()
+        for layer_idx in (0, 1):
+            grad = m_mix.model.layers[layer_idx].proj.weight.grad
+            assert grad is not None
+            assert torch.isfinite(grad.to_local()).all()
+
+        # Skipping all layers via fp32_modules=("layers",) should not falsely
+        # report an unsupported architecture.
+        m_all_fp32 = _ToyFSDP2LM(nn.LayerNorm, num_layers=1)
+        install_fp32_residual_stream(
+            m_all_fp32,
+            compute_dtype=torch.bfloat16,
+            fp32_modules=("layers",),
+        )
+        assert not getattr(
+            m_all_fp32.model.layers[0].input_layernorm,
+            "_rlinf_fp32_residual_norm_hooked",
+            False,
+        )
     finally:
         torch.distributed.destroy_process_group()
 
@@ -10829,3 +10937,202 @@ def test_fsdp2_2rank_sharded_lm_head_and_fp32_residual_builtin_norms(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_disables_autocast_and_handles_not_implemented_out_dtype(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp import fp32_head as fp32_head_mod
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
+        Fp32HeadLogProbs,
+        _chunked_fp32_logprobs_no_grad,
+        _fp32_addmm,
+        _fp32_mm,
+        forward_chunked_fp32_head,
+    )
+
+    torch.manual_seed(3)
+    h = torch.randn(8, 32, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(256, 32, dtype=torch.bfloat16, requires_grad=True)
+    ids = torch.randint(0, 256, (8, 1), dtype=torch.long)
+
+    ref_h = h.detach().clone().requires_grad_(True)
+    ref_w = w.detach().clone().requires_grad_(True)
+    ref_logits = ref_h.float() @ ref_w.float().t()
+    ref_log_p = torch.log_softmax(ref_logits, dim=-1)
+    ref_lp = ref_log_p.gather(1, ids)
+    ref_ent = -(ref_log_p.exp() * ref_log_p).sum(-1)
+    (ref_lp.sum() + 0.5 * ref_ent.sum()).backward()
+
+    # Under active CPU BF16 autocast, fallback GEMMs must stay FP32 in both
+    # forward (grad & no_grad) and backward.
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        mm_out = _fp32_mm(h.detach(), w.detach().t())
+        assert mm_out.dtype == torch.float32
+        assert torch.allclose(mm_out, ref_logits, atol=1e-5, rtol=1e-5)
+
+        acc = torch.zeros(256, 32, dtype=torch.float32)
+        _fp32_addmm(acc, torch.ones(256, 8, dtype=torch.bfloat16), h.detach())
+        assert acc.dtype == torch.float32
+
+        lp, ent = Fp32HeadLogProbs.apply(h, w, ids, 1.0)
+        assert lp.dtype == torch.float32 and ent.dtype == torch.float32
+        assert torch.allclose(lp, ref_lp, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(ent, ref_ent, atol=1e-5, rtol=1e-5)
+        (lp.sum() + 0.5 * ent.sum()).backward()
+
+        lp_ng = _chunked_fp32_logprobs_no_grad(h.detach(), w.detach(), ids, 1.0)
+        assert lp_ng.dtype == torch.float32
+        assert torch.allclose(lp_ng, ref_lp, atol=1e-5, rtol=1e-5)
+
+    assert h.grad is not None and w.grad is not None
+    assert torch.allclose(h.grad.float(), ref_h.grad.float(), atol=2e-2, rtol=2e-2)
+    assert torch.allclose(w.grad.float(), ref_w.grad.float(), atol=2e-2, rtol=2e-2)
+
+    # Also verify forward_chunked_fp32_head stays FP32 with an active autocast amp_context.
+    class _MiniLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Embedding(256, 32)
+            self.lm_head = nn.Linear(32, 256, bias=False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(self, input_ids, use_cache=False):
+            # Mirror HF CausalLM forwards (e.g. Qwen2/Llama) that call .float() on lm_head output.
+            return SimpleNamespace(logits=self.lm_head(self.model(input_ids)).float())
+
+    torch.manual_seed(5)
+    mini = _MiniLM().float()
+    inp = torch.randint(0, 256, (2, 6), dtype=torch.long)
+    b_idx = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    p_idx = torch.tensor([0, 2, 1, 4], dtype=torch.long)
+    tgt = torch.tensor([3, 7, 11, 15], dtype=torch.long)
+    with torch.no_grad():
+        ref_mini_h = mini.model(inp)[b_idx, p_idx].float()
+        ref_mini_logits = ref_mini_h @ mini.lm_head.weight.float().t()
+        ref_mini_lp = (
+            torch.log_softmax(ref_mini_logits, dim=-1)
+            .gather(1, tgt.unsqueeze(-1))
+            .squeeze(-1)
+        )
+        ref_mini_ent = -(
+            torch.softmax(ref_mini_logits, dim=-1)
+            * torch.log_softmax(ref_mini_logits, dim=-1)
+        ).sum(-1)
+
+    sel_lp, sel_ent, _ = forward_chunked_fp32_head(
+        mini,
+        {"input_ids": inp},
+        batch_indices=b_idx,
+        predict_positions=p_idx,
+        target_ids=tgt,
+        temperature=1.0,
+        amp_context=torch.amp.autocast("cpu", dtype=torch.bfloat16),
+        calculate_entropy=True,
+    )
+    assert sel_ent is not None
+    assert torch.allclose(sel_lp, ref_mini_lp, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(sel_ent, ref_mini_ent, atol=1e-5, rtol=1e-5)
+
+    # Verify NotImplementedError from out_dtype kernels triggers the FP32 fallback cleanly.
+    orig_mm = torch.mm
+    orig_addmm = torch.addmm
+
+    def _raise_ni_mm(*args, **kwargs):
+        if "out_dtype" in kwargs:
+            raise NotImplementedError("aten::mm.dtype unsupported")
+        return orig_mm(*args, **kwargs)
+
+    def _raise_ni_addmm(*args, **kwargs):
+        if "out_dtype" in kwargs:
+            raise NotImplementedError("aten::addmm.dtype unsupported")
+        return orig_addmm(*args, **kwargs)
+
+    monkeypatch.setattr(fp32_head_mod, "_supports_fp32_out_dtype", lambda _t: True)
+    monkeypatch.setattr(torch, "mm", _raise_ni_mm)
+    monkeypatch.setattr(torch, "addmm", _raise_ni_addmm)
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        fb_mm = _fp32_mm(h.detach(), w.detach().t())
+        assert fb_mm.dtype == torch.float32
+        assert torch.allclose(fb_mm, ref_logits, atol=1e-5, rtol=1e-5)
+        fb_acc = torch.zeros(256, 32, dtype=torch.float32)
+        _fp32_addmm(fb_acc, torch.ones(256, 8, dtype=torch.bfloat16), h.detach())
+        assert fb_acc.dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_send_hf_weights_and_bucketing_match_pre_rename_vlm_fp32_keys():
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    sent_buffers: list[dict[str, object]] = []
+
+    class _RecordingManager(FSDPModelManager):
+        def __init__(self, bucket_capacity: int) -> None:
+            self.bucket_capacity = bucket_capacity
+            self.device = torch.device("cpu")
+
+        def send(self, buffer, dst_group_name, dst_rank, async_op=True):
+            sent_buffers.append(buffer)
+
+            class _Handle:
+                def wait(self) -> None:
+                    return None
+
+            return _Handle()
+
+    sd = {
+        "model.visual.patch_embed.weight": torch.randn(4, 4, dtype=torch.float32),
+        "model.language_model.layers.0.linear_attn.A_log": torch.randn(
+            16, dtype=torch.float32
+        ),
+        "model.language_model.layers.1.linear_attn.dt_bias": torch.randn(
+            16, dtype=torch.float32
+        ),
+        "model.language_model.layers.0.mlp.weight": torch.randn(
+            4, 4, dtype=torch.float32
+        ),
+    }
+    fp32_modules = (
+        "model.visual",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.layers.1.linear_attn.dt_bias",
+    )
+
+    mgr = _RecordingManager(bucket_capacity=1024 * 1024)
+    mgr.send_hf_weights(
+        sd,
+        dst_group_name="rollout",
+        dst_ranks=[(0, 0)],
+        dtype=torch.bfloat16,
+        rename_vlm_keys=True,
+        fp32_modules=fp32_modules,
+    )
+    assert len(sent_buffers) == 1
+    buf = sent_buffers[0]
+    assert buf["model.visual.patch_embed.weight"].dtype == torch.float32
+    assert buf["model.layers.0.linear_attn.A_log"].dtype == torch.float32
+    assert buf["model.layers.1.linear_attn.dt_bias"].dtype == torch.float32
+    assert buf["model.layers.0.mlp.weight"].dtype == torch.bfloat16
+
+    # Bucket sizing must also account for FP32 (4 bytes/elem) on pre-rename keys:
+    # A_log (16 * 4 = 64B) + dt_bias (16 * 4 = 64B) > 96B -> must split into separate buckets,
+    # whereas bf16 sizing (32B + 32B = 64B <= 96B) would have merged them into one.
+    small_mgr = _RecordingManager(bucket_capacity=96)
+    buckets = small_mgr.divide_model_to_bucket(
+        {
+            "model.visual.dummy": torch.zeros(1, dtype=torch.float32),
+            "model.language_model.layers.0.linear_attn.A_log": torch.zeros(
+                16, dtype=torch.float32
+            ),
+            "model.language_model.layers.1.linear_attn.dt_bias": torch.zeros(
+                16, dtype=torch.float32
+            ),
+        },
+        agent_and_has_visual=True,
+        dtype=torch.bfloat16,
+        fp32_modules=fp32_modules,
+    )
+    assert len(buckets) >= 2

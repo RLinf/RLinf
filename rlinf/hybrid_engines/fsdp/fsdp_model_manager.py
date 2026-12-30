@@ -1056,6 +1056,13 @@ class FSDPModelManager:
             model=model, is_last_micro_batch=is_last_micro_batch
         )
 
+    @staticmethod
+    def _rename_sync_key(key: str, agent_and_has_visual: bool) -> str:
+        """Map HF VLM language-model keys to the SGLang naming scheme when needed."""
+        if agent_and_has_visual and key.startswith("model.language_model."):
+            return "model." + key[21:]
+        return key
+
     def send_hf_weights(
         self,
         state_dict: dict,
@@ -1075,6 +1082,16 @@ class FSDPModelManager:
         The first bucket carries its count and an optional policy version.
         """
         has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
+        fp32_names: set[str] = set()
+        if fp32_modules:
+            for orig_key in state_dict:
+                if "_extra_state" in orig_key:
+                    continue
+                renamed_key = self._rename_sync_key(orig_key, has_visual)
+                if matches_fp32_module(
+                    renamed_key, fp32_modules
+                ) or matches_fp32_module(orig_key, fp32_modules):
+                    fp32_names.add(renamed_key)
         buckets = self.divide_model_to_bucket(
             state_dict, has_visual, dtype=dtype, fp32_modules=fp32_modules
         )
@@ -1087,8 +1104,7 @@ class FSDPModelManager:
             names = list(bucket.keys())
             if fp32_modules:
                 target_dtypes: list[torch.dtype | None] | None = [
-                    torch.float32 if matches_fp32_module(name, fp32_modules) else dtype
-                    for name in names
+                    torch.float32 if name in fp32_names else dtype for name in names
                 ]
             elif dtype is not None:
                 target_dtypes = [dtype] * len(names)
@@ -1135,18 +1151,18 @@ class FSDPModelManager:
         current_capacity = 0
         model_bucket = {}
         for key, val in state_dict.items():
-            name = key
-            if "_extra_state" in name:
+            if "_extra_state" in key:
                 continue
-            if agent_and_has_visual:
-                # for agent, we use sglang backend so the name mapping is needed
-                if name.startswith("model.language_model."):
-                    name = "model." + name[21:]
+            # for agent, we use sglang backend so the name mapping is needed
+            name = self._rename_sync_key(key, agent_and_has_visual)
 
             if (
                 fp32_modules
                 and val.is_floating_point()
-                and matches_fp32_module(name, fp32_modules)
+                and (
+                    matches_fp32_module(name, fp32_modules)
+                    or matches_fp32_module(key, fp32_modules)
+                )
             ):
                 elem_size = torch.float32.itemsize
             elif dtype is not None and val.is_floating_point():

@@ -78,22 +78,24 @@ class FSDP2Strategy(FSDPStrategyBase):
             if fp32_residual
             else mixed_precision_config.get("cast_forward_inputs", True)
         )
-        if fp32_residual:
-            install_fp32_residual_stream(
-                model,
-                compute_dtype=param_dtype or torch.bfloat16,
-            )
         fp32_modules = normalize_fp32_modules(
             mixed_precision_config.get("fp32_modules", None),
             field_name="fsdp_config.mixed_precision.fp32_modules",
         )
+        if fp32_residual:
+            install_fp32_residual_stream(
+                model,
+                compute_dtype=param_dtype or torch.bfloat16,
+                fp32_modules=fp32_modules,
+            )
         fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
         if fp32_modules and fp32_modules_tf32 is not None:
             allow_tf32 = bool(fp32_modules_tf32)
-            self._logger.info(
-                f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
-                "from fsdp_config.mixed_precision.fp32_modules_tf32."
-            )
+            if self.logger is not None:
+                self.logger.info(
+                    f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
+                    "from fsdp_config.mixed_precision.fp32_modules_tf32."
+                )
             if hasattr(torch.backends, "cuda") and hasattr(
                 torch.backends.cuda, "matmul"
             ):
