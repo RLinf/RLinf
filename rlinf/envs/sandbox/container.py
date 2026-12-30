@@ -71,6 +71,36 @@ def _normalize_str_sequence(
     return tuple(normalized)
 
 
+def _normalize_volume_spec(volume: str) -> str:
+    """Resolve relative or tilde host bind-mount sources to absolute paths.
+
+    Docker/Podman reject relative ``-v ./foo:/bar`` sources on older releases
+    and interpret them relative to the daemon/CLI working directory. Docker
+    named volumes (``my_vol:/data``) contain no path separators and are
+    preserved verbatim.
+    """
+    if ":" not in volume:
+        return volume
+    src, rest = volume.split(":", 1)
+    if not src or src.startswith("/"):
+        return volume
+    if (
+        src in {".", ".."}
+        or src.startswith(("~", "./", "../"))
+        or "/" in src
+        or (os.sep != "/" and os.sep in src)
+    ):
+        return f"{os.path.abspath(os.path.expanduser(src))}:{rest}"
+    return volume
+
+
+def _normalize_volumes(values: Sequence[str] | None) -> tuple[str, ...]:
+    return tuple(
+        _normalize_volume_spec(item)
+        for item in _normalize_str_sequence(values, field_name="volumes")
+    )
+
+
 def _validate_positive_float(value: Any, *, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
         raise ValueError(f"Expected positive number for {field_name}, got {value!r}.")
@@ -323,9 +353,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self.devices: tuple[str, ...] = _normalize_str_sequence(
             devices, field_name="devices"
         )
-        self.volumes: tuple[str, ...] = _normalize_str_sequence(
-            volumes, field_name="volumes"
-        )
+        self.volumes: tuple[str, ...] = _normalize_volumes(volumes)
         self.tmpfs: tuple[str, ...] = _normalize_str_sequence(tmpfs, field_name="tmpfs")
         self.cap_add: tuple[str, ...] = _normalize_str_sequence(
             cap_add, field_name="cap_add"

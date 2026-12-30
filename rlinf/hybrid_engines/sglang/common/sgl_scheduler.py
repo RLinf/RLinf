@@ -102,11 +102,20 @@ def patch_sglang_presharded_weights(model: torch.nn.Module) -> None:
     from sglang.srt.model_loader.weight_utils import default_weight_loader
     from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
 
+    def _module_tp_size(module) -> int:
+        # SGLang <= 0.5.12 stored `module.tp_size`; SGLang >= 0.5.22 stores `module.tp_group`.
+        tp_size = getattr(module, "tp_size", None)
+        if tp_size is not None:
+            return tp_size
+        tp_group = getattr(module, "tp_group", None)
+        return 1 if tp_group is None else tp_group.world_size
+
     def packed_loader(module, original):
         @wraps(original)
         def load(param, weight, shard_id=None):
             if module.use_presharded_weights and isinstance(shard_id, tuple):
-                sizes = [module.output_sizes[i] // module.tp_size for i in shard_id]
+                tp_size = _module_tp_size(module)
+                sizes = [module.output_sizes[i] // tp_size for i in shard_id]
                 dim = param.output_dim
                 for index, chunk in zip(
                     shard_id, weight.split(sizes, dim), strict=True
