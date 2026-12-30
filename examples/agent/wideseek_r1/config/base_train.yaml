@@ -131,20 +131,25 @@ agentloop:
   llm_port: xx
   llm_type: Qwen3-30b-a3b
   use_local_judge: False
-
-
-# Tools configuration for AgentLoop
-tools:
-  online: False  # Set to True to use online search (Serper API), False for local search
-  search:
-    server_addr: "127.0.0.1:8000"  # Used only for local search
-    topk: 3
   use_access_summary: True
-  # Online search cache settings (only used when online: True)
-  enable_cache: True
-  cache_size: 10000
-  cache_file: './webpage_cache.json'
-  use_jina: True  # Set to True to enable Jina API for webpage access
+
+
+env:
+  train:
+    env_type: wideseek_r1
+    online: False  # Set to True to use online search (Serper API), False for local retrieval
+    topk: 3
+    corpus_dir: ./Wiki-2018-Corpus
+    retriever_model: ./e5-base-v2
+    encoder_device: null
+    qdrant_url: null
+    dummy_mode: False
+    endpoint: null  # Set to a running 'rlinf env serve' URL to reuse a resident server
+    # Online search cache settings (only used when online: True)
+    enable_cache: True
+    cache_size: 10000
+    cache_file: './webpage_cache.json'
+    use_jina: True  # Set to True to enable Jina API for webpage access
 
 
 rollout:

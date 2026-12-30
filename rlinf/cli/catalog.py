@@ -1444,7 +1444,7 @@ class RecipeCatalog:
                     else False
                 )
                 if RecipeMode.EVAL in r_spec.entries and (
-                    task_type == "embodied_eval"
+                    task_type in ("embodied_eval", "reasoning_eval")
                     or only_eval is True
                     or (
                         r_spec.name == "embodied"

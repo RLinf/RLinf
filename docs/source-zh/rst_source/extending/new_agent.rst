@@ -188,14 +188,14 @@
 
 4. **退出清理：** 训练结束时，Runner 调用 ``stop_server()`` 停止后台任务。
 
-HTTP 工具与带会话状态的工具可分别参考 ``rlinf/agents/searchr1/search_tool_worker.py`` 与 ``rlinf/agents/rstar2/rstar2_agent_loop.py``。
+检索和沙箱代码执行这两个内置示例使用 ``AgentEnv`` 实现，见 ``rlinf/envs/agent/searchr1/env.py``、``rlinf/envs/agent/rstar2/env.py`` 与 ``rlinf/agents/rstar2/rstar2_agent_loop.py``。
 
 3. 实现 AgentLoopWorker
 -----------------------
 
 .. note::
 
-   开启动态批次（``is_dynamic_rollout_batch: True``）或异步训练时，改继承 ``MultiAgentLoopWorker``\ （参考 ``rlinf/agents/searchr1/searchr1_agent_loop.py``）。
+   开启动态批次（``is_dynamic_rollout_batch: True``）或异步训练时，改为继承 ``MultiAgentLoopWorker``\ （参考 ``rlinf/agents/searchr1/searchr1_agent_loop.py``）。
 
 需要实现的接口
 ~~~~~~~~~~~~~~

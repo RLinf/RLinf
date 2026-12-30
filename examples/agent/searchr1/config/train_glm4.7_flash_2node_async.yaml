@@ -147,11 +147,16 @@ rollout_buffer:
   max_dropped_groups_per_step: null
 
 
-# Tools configuration for AgentLoop
-tools:
-  search:
-    server_addr: 0.0.0.0:8000
+env:
+  train:
+    env_type: searchr1
     topk: 3
+    corpus_dir: ./Wiki-2018-Corpus
+    retriever_model: ./e5-base-v2
+    encoder_device: null
+    qdrant_url: null
+    dummy_mode: False
+    endpoint: null  # Multi-node: start 'rlinf env serve' on node 0 and pass env.train.endpoint=http://<head_ip>:8000
 
 
 rollout:

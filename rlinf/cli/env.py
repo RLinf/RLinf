@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 from typing import TextIO
 
-from .catalog import RecipeCatalog
+from .catalog import RecipeCatalog, RecipeMode
 from .launcher import VenvResolver
 
 
@@ -167,7 +167,7 @@ class EnvCLI:
         p_serve.add_argument(
             "--config",
             default=None,
-            help="Path to a training YAML or standalone env YAML.",
+            help="Path to a training/env YAML or catalog recipe name (e.g. searchr1/train_qwen2.5).",
         )
         p_serve.add_argument(
             "--backends",
@@ -181,9 +181,9 @@ class EnvCLI:
         p_serve.add_argument(
             "--split",
             dest="split",
-            default="train",
+            default=None,
             choices=("train", "eval"),
-            help="Config slice under env.* to serve (default: train).",
+            help="Config slice under env.* to serve (defaults to 'eval' for eval recipes, else 'train').",
         )
         p_serve.add_argument(
             "--env-name",
@@ -395,6 +395,7 @@ class EnvCLI:
             return cls._dispatch(
                 args,
                 raw_env_args=raw_env_args,
+                repo_root=repo_root,
                 stream=stream,
                 err_stream=err_stream,
             )
@@ -415,10 +416,45 @@ class EnvCLI:
             return 1
 
     @staticmethod
+    def _resolve_serve_config(
+        raw_config: str,
+        *,
+        explicit_split: str | None,
+        repo_root: Path | None,
+    ) -> tuple[str | Path, str]:
+        """Resolve ``--config`` as a YAML path or a catalog recipe name."""
+        candidate = Path(raw_config).expanduser()
+        if candidate.is_file():
+            resolved = candidate.resolve()
+            if explicit_split is not None:
+                return resolved, explicit_split
+            try:
+                root = RecipeCatalog.find_repo_root(repo_root)
+                spec = RecipeCatalog(root).resolve_any_mode(str(resolved))
+                return resolved, ("eval" if spec.mode is RecipeMode.EVAL else "train")
+            except (FileNotFoundError, ValueError):
+                return resolved, "train"
+
+        if candidate.suffix.lower() in {".yaml", ".yml"}:
+            return raw_config, explicit_split or "train"
+
+        try:
+            root = RecipeCatalog.find_repo_root(repo_root)
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                f"YAML config not found: {candidate.resolve()}"
+            ) from None
+        spec = RecipeCatalog(root).resolve_any_mode(raw_config)
+        split = explicit_split or ("eval" if spec.mode is RecipeMode.EVAL else "train")
+        return spec.config_file.resolve(), split
+
+    @classmethod
     def _dispatch(
+        cls,
         args: argparse.Namespace,
         *,
         raw_env_args: list[str],
+        repo_root: Path | None,
         stream: TextIO,
         err_stream: TextIO,
     ) -> int:
@@ -544,9 +580,14 @@ class EnvCLI:
 
                     cluster_obj = Cluster()
 
-                server = EnvServer.from_yaml(
+                config_path, resolved_split = cls._resolve_serve_config(
                     args.config,
-                    split=args.split,
+                    explicit_split=args.split,
+                    repo_root=repo_root,
+                )
+                server = EnvServer.from_yaml(
+                    config_path,
+                    split=resolved_split,
                     env_name=args.env_name,
                     host=args.host,
                     port=args.port,

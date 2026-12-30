@@ -197,7 +197,13 @@ class EnvMeta(ABCMeta):
         param_name: str | None = env_cls._sandbox_init_param
         if param_name is not None:
             sandbox_param = inspect.Parameter(
-                param_name, inspect.Parameter.KEYWORD_ONLY
+                param_name,
+                inspect.Parameter.KEYWORD_ONLY,
+                default=(
+                    None
+                    if env_cls._sandbox_param_optional()
+                    else inspect.Parameter.empty
+                ),
             )
             var_kw = [p for p in params if p.kind is inspect.Parameter.VAR_KEYWORD]
             rest = [p for p in params if p.kind is not inspect.Parameter.VAR_KEYWORD]
@@ -222,16 +228,40 @@ class Env(ABC, metaclass=EnvMeta):
     ``ProcessSandbox``) and retires the instance when its allocation ends
     (calling ``request_stop()`` if implemented and waiting for active calls to
     exit before :meth:`close`) rather than keeping it warm for another client.
+    Set ``max_clients = None`` on shared concurrent environments (such as
+    retrieval or code-execution services) so :class:`EnvServer` initializes
+    them eagerly and lets multiple clients share each hosted instance;
+    single-client exclusive ownership is the special case ``max_clients = 1``.
     """
 
     physical: ClassVar[bool] = False
+    max_clients: ClassVar[int | None] = 1
     supports_state_offload: ClassVar[bool] = True
     sandbox_mode: ClassVar[SandboxMode] = SandboxMode.HOST
     _sandbox_init_param: ClassVar[str | None] = None
     _sandboxes: dict[str, Sandbox]
 
+    @classmethod
+    def _sandbox_param_optional(cls) -> bool:
+        """Whether the injected sandbox constructor kwarg defaults to ``None``."""
+        return False
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        if cls.max_clients is not None and (
+            isinstance(cls.max_clients, bool)
+            or not isinstance(cls.max_clients, int)
+            or cls.max_clients <= 0
+        ):
+            raise ValueError(
+                f"Expected {cls.__name__}.max_clients to be None or a positive int, "
+                f"got {cls.max_clients!r}."
+            )
+        if cls.physical and cls.max_clients != 1:
+            raise ValueError(
+                f"Physical environment {cls.__name__} requires max_clients = 1, "
+                f"got {cls.max_clients!r}."
+            )
         init_fn = cls.__dict__.get("__init__")
         param_name = cls._sandbox_init_param
         if param_name is not None and callable(init_fn):

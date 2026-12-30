@@ -3,7 +3,7 @@
 WideSeek-R1
 ===========
 
-Train and evaluate WideSeek-R1, a lead-agent and parallel-subagent framework for broad information seeking trained with multi-agent reinforcement learning (MARL) on a shared LLM. On WideSearch, WideSeek-R1-4B reaches ``40.0%`` item F1 — matching single-agent DeepSeek-R1-671B while scaling with parallel subagents (:doc:`publication </rst_source/resources/publications/wideseek_r1>`, `project page <https://wideseek-r1.github.io>`__, `arXiv <https://arxiv.org/abs/2602.04634>`__, `code <https://github.com/RLinf/RLinf/tree/main/examples/agent/wideseek_r1>`__).
+Train and evaluate WideSeek-R1, a lead-agent and parallel-subagent framework for broad information seeking trained with multi-agent reinforcement learning (MARL) on a shared LLM. On WideSearch, WideSeek-R1-4B reaches **40.0%** item F1 — matching single-agent DeepSeek-R1-671B while scaling with parallel subagents (:doc:`publication </rst_source/resources/publications/wideseek_r1>`, `project page <https://wideseek-r1.github.io>`__, `arXiv <https://arxiv.org/abs/2602.04634>`__, `code <https://github.com/RLinf/RLinf/tree/main/examples/agent/wideseek_r1>`__).
 
 Overview
 --------
@@ -24,14 +24,14 @@ Overview
    .. grid-item-card:: Tools
       :text-align: center
 
-      Offline Qdrant · Online Serper / Jina
+      Built-in search env (Qdrant · Serper / Jina)
 
    .. grid-item-card:: Hardware
       :text-align: center
 
       8×H100 + 8×H100 judge (or single-node local judge)
 
-| **What you'll do:** configure search tools & LLM judge → launch hybrid MARL training → evaluate on WideSearch or standard QA.
+| **What you'll do:** prepare search backend & LLM judge → launch hybrid MARL training → evaluate on WideSearch or standard QA.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · :doc:`Multi-node guide </rst_source/guides/multi_node>` (optional scaling).
 
 .. _wideseek-r1-setup:
@@ -40,7 +40,7 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images (including FA4 builds for Hopper+) are on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__; ``rlinf install agentic`` auto-selects FA2 on pre-Hopper GPUs and FA4 on Hopper+.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images (including FA4 builds for Hopper+) are on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
 
 .. tab-set::
 
@@ -54,19 +54,31 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
+         uv pip install qdrant-client==1.16.2
 
       **2. Search Backend**
 
       Training and standard QA use **offline Qdrant** retrieval; WideSearch evaluation uses **online Serper + Jina** search.
 
-      **Offline Qdrant:** reuse the prebuilt Wiki-2018 server from :doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>` (install ``qdrant-client==1.16.2``, download ``RLinf/Wiki-2018-Corpus`` and ``intfloat/e5-base-v2``, run Qdrant, then launch ``examples/agent/tools/search_local_server_qdrant/launch_local_server.sh`` on port 8000).
-
-      **Online Serper / Jina:** export API keys from `Serper <https://serper.dev>`__ and `Jina AI <https://jina.ai>`__ before launching:
+      **Offline Qdrant:** Download the Wiki-2018 corpus and E5 encoder (single-node runs launch Qdrant automatically from these paths; see :doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>` for FAISS and custom index options):
 
       .. code-block:: bash
 
-         export SERPER_API_KEY=your_serper_api_key
-         export JINA_API_KEY=your_jina_api_key
+         hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
+
+      To share one resident retrieval server across jobs or nodes, start it on port ``8000``:
+
+      .. code-block:: bash
+
+         rlinf env serve --config wideseek_r1/train_qwen3_hybrid --port 8000
+
+      **Online Serper / Jina:** Export API keys from `Serper <https://serper.dev>`__ and `Jina AI <https://jina.ai>`__ before launching:
+
+      .. code-block:: bash
+
+         export SERPER_API_KEY=<serper_api_key>
+         export JINA_API_KEY=<jina_api_key>
 
       **3. LLM Judge**
 
@@ -80,27 +92,25 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **4. Quick Check**
 
-      Verify the search backend (``--is_online true`` or ``false``) and external judge server (replace ``127.0.0.1`` with your judge host IP from ``hostname -I``):
+      Verify the external judge server and, if started, the resident retrieval server (replace ``127.0.0.1`` with your host IP from ``hostname -I``):
 
       .. code-block:: bash
 
-         python rlinf/agents/wideseek_r1/tools.py --is_online false
          curl -fsS http://127.0.0.1:30000/health
+         curl -fsS http://127.0.0.1:8000/health  # optional: only if running rlinf env serve
 
-      .. dropdown:: Online/offline YAML keys, built-in local judge, and multi-node notes
+      .. dropdown:: Endpoint overrides and built-in local judge
 
-         **Online YAML** (``examples/agent/wideseek_r1/config/``): set ``tools.online: True``, ``tools.use_jina: True``, ``tools.enable_cache: True``, and ``tools.cache_file: "./webpage_cache.json"``.
+         **Resident retrieval server:** Pass ``env.train.endpoint=http://127.0.0.1:8000`` for training (or ``env.eval.endpoint`` for QA evaluation) to reuse a shared server.
 
-         **Offline YAML:** set ``tools.online: False``; if Qdrant runs remotely, set ``tools.search.server_addr: "HOST:8000"`` (default ``localhost:8000``).
+         **Custom paths:** Override ``env.train.corpus_dir``, ``env.train.retriever_model``, or ``env.eval.cache_file`` when your assets live elsewhere.
 
-         **Built-in local judge:** set ``agentloop.use_local_judge: true`` and configure ``rollout_judge`` (see ``examples/agent/wideseek_r1/config/train_qwen3_hybrid_local_judge.yaml`` and ``examples/agent/wideseek_r1/config/eval_qwen3_widesearch_local_judge.yaml``). No separate judge server is needed.
-
-         **Multi-node scaling:** multi-agent generation scales across multiple 8-GPU nodes; see :doc:`Multi-node guide </rst_source/guides/multi_node>`.
+         **Built-in local judge:** Set ``agentloop.use_local_judge: true`` and configure ``rollout_judge`` (see ``train_qwen3_hybrid_local_judge.yaml`` and ``eval_qwen3_widesearch_local_judge.yaml`` under ``examples/agent/wideseek_r1/config/``).
 
    .. tab-item:: 2. Train
       :sync: wideseek-train
 
-      Ensure offline Qdrant retrieval and the LLM judge are running (or switch to ``train_qwen3_hybrid_local_judge`` on a single 8-GPU host).
+      Download ``./Wiki-2018-Corpus`` and ``./e5-base-v2`` (Tab 1) and start the LLM judge (or switch to ``train_qwen3_hybrid_local_judge`` on a single 8-GPU host).
 
       **1. Download**
 
@@ -113,7 +123,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       **2. Launch**
 
-      Launch hybrid MARL training with ``examples/agent/wideseek_r1/config/train_qwen3_hybrid.yaml`` (replace ``127.0.0.1`` with your judge IP):
+      Launch hybrid MARL training with ``examples/agent/wideseek_r1/config/train_qwen3_hybrid.yaml`` (replace ``127.0.0.1`` with your judge IP; append ``env.train.endpoint=http://127.0.0.1:8000`` if using a resident retrieval server):
 
       .. code-block:: bash
 
@@ -151,13 +161,13 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. code-block:: bash
 
-         # WideSearch (online Serper/Jina tools, data.is_markdown=True)
+         # WideSearch (online Serper/Jina env, data.is_markdown=True)
          rlinf eval wideseek_r1/eval_qwen3_widesearch \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./WideSeek-R1-test-data \
            agentloop.llm_ip=127.0.0.1
 
-         # Standard QA (offline Qdrant tools, data.is_markdown=False)
+         # Standard QA (offline Qdrant env, data.is_markdown=False)
          rlinf eval wideseek_r1/eval_qwen3_qa \
            rollout.model.model_path=./WideSeek-R1-4b \
            data.val_data_paths=./ASearcher-test-data \

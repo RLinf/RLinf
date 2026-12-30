@@ -9,8 +9,8 @@
 #   rollout (sglang) : tp=8 (engine world size), dp_size=2 (attn_dp),
 #                      ep_size=8, moe_dense_tp_size=1, enable_dp_attention
 #
-# Run: bash examples/agent/searchr1/run_train.sh train_glm4.7_flash
-# (needs a retrieval server at tools.search.server_addr)
+# Run: rlinf train searchr1/train_glm4.7_flash
+# (starts the local Wiki-2018 retriever automatically, or set env.train.endpoint)
 
 defaults:
   - override hydra/job_logging: stdout
@@ -128,11 +128,16 @@ agentloop:
   is_dynamic_rollout_batch: True
 
 
-# Tools configuration for AgentLoop
-tools:
-  search:
-    server_addr: 0.0.0.0:8000
+env:
+  train:
+    env_type: searchr1
     topk: 3
+    corpus_dir: ./Wiki-2018-Corpus
+    retriever_model: ./e5-base-v2
+    encoder_device: null
+    qdrant_url: null
+    dummy_mode: False
+    endpoint: null
 
 
 rollout:

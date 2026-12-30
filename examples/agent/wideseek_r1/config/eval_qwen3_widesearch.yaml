@@ -27,8 +27,9 @@ rollout:
   model:
     model_path: /PATH/TO/MODEL # TODO:(USER) Replace with the actual path to the model checkpoint
 
-tools:
-  online: True
+env:
+  eval:
+    online: True
 
 data:
   type: wideseek_r1

@@ -57,25 +57,22 @@ Startup config validation for agentic tasks requires:
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
 
-``examples/agent/searchr1/config/train_qwen2.5_async_session_server.yaml`` inherits ``train_qwen2.5_async.yaml`` (Megatron actor on node 0, 8 TP1 SGLang rollout instances on node 1) and enables the Session Server with ``rollout.router.policy: manual``.
-
-Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>`), then launch from the head node with your local paths:
+For a 2-node run (Megatron actor on node 0, 8 TP1 SGLang rollout instances on node 1), start a 2-node Ray cluster (:doc:`Multi-node guide <multi_node>`) and a resident retrieval server on node 0 (:doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>`), then launch ``examples/agent/searchr1/config/train_qwen2.5_async_session_server.yaml`` from the head node (replace ``127.0.0.1`` with node 0's IP from ``hostname -I``):
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=0.0.0.0:8000
+     env.train.endpoint=http://127.0.0.1:8000
 
-For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7):
+For a single-node 8-GPU run (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7), use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``. It starts the local Wiki-2018 retriever automatically from ``./Wiki-2018-Corpus`` and ``./e5-base-v2``:
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-     rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=localhost:8000
+     rollout.model.model_path=./Qwen2.5-3B-Instruct
 
 How It Works
 ------------

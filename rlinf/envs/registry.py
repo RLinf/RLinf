@@ -31,7 +31,7 @@ from typing import Any, ClassVar, TypeVar
 
 from rlinf.utils.ext_module import load_user_extension_module
 
-from .env import EnvConfigPolicy
+from .env import Env, EnvConfigPolicy
 from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 logger = logging.getLogger(__name__)
@@ -286,6 +286,9 @@ class EnvRegistry:
         return sorted(names)
 
 
+_UNSET: Any = object()
+
+
 def register_env(
     name: str,
     *,
@@ -293,6 +296,7 @@ def register_env(
     lazy: bool = False,
     sandbox: str | Mapping[str, str] | None = None,
     physical: bool = False,
+    max_clients: int | None = _UNSET,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
     deps: tuple[str, ...] = (),
@@ -338,12 +342,19 @@ def register_env(
                 and getattr(target_cls, "physical", False)
             )
         )
+        if max_clients is not _UNSET:
+            resolved_max_clients: int | None = max_clients
+        elif not lazy and isinstance(target_cls, type) and issubclass(target_cls, Env):
+            resolved_max_clients = target_cls.max_clients
+        else:
+            resolved_max_clients = 1
         manifest = EnvManifest(
             name=name,
             batched=resolved_batched,
             sandbox=dict(sandbox) if isinstance(sandbox, Mapping) else sandbox,
             loader=loader,
             physical=resolved_physical,
+            max_clients=resolved_max_clients,
             image=image,
             deps=tuple(deps),
             env_vars=dict(env_vars or {}),

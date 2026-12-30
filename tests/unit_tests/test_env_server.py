@@ -2178,7 +2178,7 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
                 with pytest.raises(RPCError) as err:
                     await reset_task
                 assert err.value.status == 410
-                assert srv._pool.envs[0].owner_id is None
+                assert not srv._pool.envs[0].owners
                 assert not srv._pool.envs[0].sandboxes
                 assert len(created) == 1
                 assert not await created[0].health()
@@ -2201,9 +2201,7 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
                 with pytest.raises(RPCError) as fork_err:
                     await fork_task
                 assert fork_err.value.status == 409
-                assert all(
-                    e.owner_id is None and not e.sandboxes for e in srv._pool.envs
-                )
+                assert all(not e.owners and not e.sandboxes for e in srv._pool.envs)
                 for sb in created:
                     assert not await sb.health()
                     assert sb.workdir is not None and not sb.workdir.exists()
@@ -13791,6 +13789,7 @@ def test_sandbox_ports_and_container_port_resolution(
 class _MultiSandboxAppDbEnv(AgentEnv):
     """Multi-sandbox AgentEnv exercising app + db roles, endpoints, @tool, and fork state."""
 
+    max_clients = 1
     required_sandboxes = ("app", "db")
 
     def __init__(self) -> None:
@@ -13852,6 +13851,7 @@ class _MultiSandboxAppDbEnv(AgentEnv):
 class _SingleSandboxCodeRLVREnv(AgentEnv):
     """Single-sandbox Code RLVR AgentEnv without fork state hooks."""
 
+    max_clients = 1
     required_sandboxes = ("code",)
 
     def __init__(self) -> None:
@@ -15282,6 +15282,8 @@ def test_env_tools_dynamic_multimodal_and_process_sandbox():
                 assert await dc.call_tool("ping", {"x": 4}) == 5
 
         class _MultiImageRLAgentEnv(AgentEnv):
+            max_clients = 1
+
             def setup(self, sample: dict[str, Any]) -> ToolResult:
                 del sample
                 return ToolResult.image(b"init_cam", text="ready")
@@ -15795,6 +15797,7 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
             running_state["alive"] = True
 
             class _PortOnlyAgentEnv(AgentEnv):
+                max_clients = 1
                 sandbox_mode = SandboxMode.INJECT
 
                 async def setup(self, sample: dict[str, Any]) -> str:
@@ -16096,6 +16099,7 @@ def test_container_service_options_readiness_warm_concurrency_and_client_timeout
         # F2: Uncommitted sandboxes popped from warm pool stay tracked through slow
         # env.__init__() so concurrent warm boots never overshoot num_envs.
         class _SlowInitInjectEnv(AgentEnv):
+            max_clients = 1
             sandbox_mode = SandboxMode.INJECT
 
             def __init__(self) -> None:
@@ -16333,6 +16337,7 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
                 await super().close()
 
         class _MultiRoleEnv(AgentEnv):
+            max_clients = 1
             required_sandboxes = ("a", "b", "c")
 
             async def setup(self, sample=None):
@@ -16437,6 +16442,7 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
         fail_once = {"failed": False}
 
         class _FailOnceInitEnv(AgentEnv):
+            max_clients = 1
             required_sandboxes = ("default",)
 
             def __init__(self) -> None:
@@ -16478,6 +16484,7 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
         init_release = threading.Event()
 
         class _BlockingInitEnv(AgentEnv):
+            max_clients = 1
             required_sandboxes = ("default",)
 
             def __init__(self) -> None:
@@ -16669,3 +16676,419 @@ def test_warm_pool_concurrent_recycle_refill_env_device_and_idle_timeout():
             EnvClient("http://127.0.0.1:1", timeout_s=bad_timeout)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="timeout_s"):
             EnvClient._validate_timeout_s(bad_timeout)
+
+
+def test_shared_agent_env_concurrent_mcp_and_cancel_group():
+    """Shared AgentEnvs (default max_clients=None) run lock-free concurrent sessions, /mcp, bounded max_clients, and cancel_group."""
+    from aiohttp import ClientSession
+
+    class _ConcurrentSharedEnv(AgentEnv):
+        def __init__(self, cfg=None) -> None:
+            del cfg
+            self.active = 0
+            self.peak = 0
+            self.calls = 0
+
+        def setup(self, sample):
+            return f"setup:{sample.get('x', '')}"
+
+        def evaluate(self, sample=None):
+            score = float((sample or {}).get("score", 1.0))
+            return EvalResult(reward=score, success=score > 0.0)
+
+        @tool
+        async def slow_echo(self, value: str, delay_s: float = 0.05) -> str:
+            self.calls += 1
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            try:
+                await asyncio.sleep(delay_s)
+                return f"echo:{value}"
+            finally:
+                self.active -= 1
+
+    class _BoundedSharedEnv(_ConcurrentSharedEnv):
+        max_clients = 2
+
+    async def _run():
+        # 1. AgentEnv defaults to max_clients=None (shared).
+        async with EnvServer(_ConcurrentSharedEnv, num_envs=1) as srv1:
+            async with EnvServer(_ConcurrentSharedEnv, num_envs=1) as srv2:
+                async with EnvClient(srv1.url) as root:
+                    assert root._is_shared
+                    assert [t["name"] for t in root.tools] == ["slow_echo"]
+                    assert len(root.openai_tools) == 1
+                    assert root.mcp_url == f"{srv1.url}/mcp"
+
+                    # Standard allocate / reset / release work uniformly while keeping shared instance warm.
+                    await root.allocate()
+                    assert root.mcp_url == f"{srv1.url}/mcp/{root.client_id}"
+                    obs, _ = await root.reset(options={"score": 0.99, "x": "hi"})
+                    assert obs == "setup:hi"
+                    assert await root.release() == 1
+
+                    # 2. Many concurrent sessions run lock-free without 409.
+                    sessions = [root.new_session() for _ in range(8)]
+                    results = await asyncio.gather(
+                        *(
+                            s.call_tool("slow_echo", {"value": str(i), "delay_s": 0.08})
+                            for i, s in enumerate(sessions)
+                        )
+                    )
+                    assert results == [f"echo:{i}" for i in range(8)]
+                    hosted = srv1._pool.envs[0].env
+                    assert hosted.peak >= 4, (
+                        f"Expected concurrent shared execution (peak >= 4), got {hosted.peak}"
+                    )
+
+                    # 3. Reset options do not leak into evaluate(); close_env() detaches caller without
+                    # destroying the shared instance; pause/resume/fork are rejected on shared envs.
+                    ev_default = await root.evaluate()
+                    assert ev_default.reward == 1.0 and ev_default.success
+                    ev = await root.evaluate({"score": 0.75})
+                    assert ev.reward == 0.75 and ev.success
+                    await root[0].close_env()
+                    assert (
+                        await root.call_tool(
+                            "slow_echo", {"value": "alive", "delay_s": 0.0}
+                        )
+                        == "echo:alive"
+                    )
+                    with pytest.raises(RPCError) as pause_exc:
+                        await root.pause()
+                    assert pause_exc.value.status == 400
+                    with pytest.raises(RPCError) as resume_exc:
+                        await root.resume()
+                    assert resume_exc.value.status == 400
+                    with pytest.raises(RPCError) as fork_exc:
+                        await root.fork(2)
+                    assert fork_exc.value.status == 400
+                    with pytest.raises(RPCError) as fork_idx_exc:
+                        await root[0].fork(2)
+                    assert fork_idx_exc.value.status == 400
+
+                    # 4. Direct /mcp endpoint works without prior /allocate.
+                    async with ClientSession() as http:
+                        async with http.post(
+                            f"{srv1.url}/mcp",
+                            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        ) as resp:
+                            assert resp.status == 200
+                            data = await resp.json()
+                            assert [t["name"] for t in data["result"]["tools"]] == [
+                                "slow_echo"
+                            ]
+                        async with http.post(
+                            f"{srv1.url}/mcp",
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "slow_echo",
+                                    "arguments": {"value": "mcp", "delay_s": 0.0},
+                                },
+                            },
+                        ) as resp:
+                            assert resp.status == 200
+                            data = await resp.json()
+                            assert data["result"]["content"][0]["text"] == "echo:mcp"
+
+                    # 5. cancel_group cancels only that group's in-flight calls and rejects late allocations.
+                    cancel_sess = root.new_session(group_id="g-cancel")
+                    keep_sess = root.new_session(group_id="g-keep")
+                    t_cancel = asyncio.create_task(
+                        cancel_sess.call_tool(
+                            "slow_echo", {"value": "drop", "delay_s": 5.0}
+                        )
+                    )
+                    t_keep = asyncio.create_task(
+                        keep_sess.call_tool(
+                            "slow_echo", {"value": "ok", "delay_s": 0.15}
+                        )
+                    )
+                    await asyncio.sleep(0.05)
+                    cancelled_n = await root.cancel_group("g-cancel")
+                    assert cancelled_n >= 1
+                    with pytest.raises(RPCError) as exc_info:
+                        await t_cancel
+                    assert exc_info.value.status in (409, 410)
+                    assert await t_keep == "echo:ok"
+                    late_sess = root.new_session(group_id="g-cancel")
+                    with pytest.raises(RPCError) as late_exc:
+                        await late_sess.call_tool(
+                            "slow_echo", {"value": "late", "delay_s": 0.0}
+                        )
+                    assert late_exc.value.status == 410
+
+                    for s in (*sessions, cancel_sess, keep_sess, late_sess):
+                        await s.close()
+
+                # 6. Multi-shard shared load-balancing and federated head mcp_url resolution.
+                async with EnvServer.from_endpoints([srv1.url, srv2.url]) as head:
+                    async with head.client() as multi:
+                        assert multi.mcp_url in (f"{srv1.url}/mcp", f"{srv2.url}/mcp")
+                        async with ClientSession() as http:
+                            async with http.post(
+                                multi.mcp_url,
+                                json={
+                                    "jsonrpc": "2.0",
+                                    "id": 3,
+                                    "method": "tools/list",
+                                },
+                            ) as resp:
+                                assert resp.status == 200
+                        c1_before = srv1._pool.envs[0].env.calls
+                        c2_before = srv2._pool.envs[0].env.calls
+                        multi_sessions = [multi.new_session() for _ in range(6)]
+                        out = await asyncio.gather(
+                            *(
+                                s.call_tool(
+                                    "slow_echo", {"value": f"m{i}", "delay_s": 0.0}
+                                )
+                                for i, s in enumerate(multi_sessions)
+                            )
+                        )
+                        assert out == [f"echo:m{i}" for i in range(6)]
+                        assert srv1._pool.envs[0].env.calls > c1_before
+                        assert srv2._pool.envs[0].env.calls > c2_before
+                        for s in multi_sessions:
+                            await s.close()
+
+        # 7. Bounded max_clients=2 admits 2 concurrent clients, rejects 3rd with 409, then admits after release.
+        async with EnvServer(_BoundedSharedEnv, num_envs=1) as b_srv:
+            async with (
+                b_srv.client() as c1,
+                b_srv.client() as c2,
+                b_srv.client() as c3,
+            ):
+                await c1.allocate()
+                await c2.allocate()
+                with pytest.raises(RPCError) as cap_exc:
+                    await c3.allocate()
+                assert cap_exc.value.status == 409
+                await c1.release()
+                await c3.allocate()
+                assert (
+                    await c3.call_tool("slow_echo", {"value": "ok", "delay_s": 0.0})
+                    == "echo:ok"
+                )
+
+    asyncio.run(_run())
+
+
+def test_agent_env_optional_sandboxes():
+    """AgentEnv.optional_sandboxes works without sandboxes, with injected sandboxes, or ProcessSandbox."""
+    from rlinf.envs.env import SandboxMode
+
+    class _OptionalSbEnv(AgentEnv):
+        optional_sandboxes = ("svc",)
+
+        def setup(self, sample):
+            del sample
+            return "ok"
+
+        def evaluate(self, sample=None):
+            del sample
+            return 1.0
+
+        @tool
+        def has_svc(self) -> bool:
+            return "svc" in self.sandboxes
+
+    # Direct construction with and without sandboxes.
+    bare = _OptionalSbEnv()
+    assert dict(bare.sandboxes) == {}
+    assert bare.has_svc() is False
+
+    # resolve_sandboxes handles NONE, INJECT (auto-mapped from default), and ProcessSandbox HOST.
+    sbs_none, mode_none = _OptionalSbEnv.resolve_sandboxes(None)
+    assert sbs_none == {} and mode_none is SandboxMode.NONE
+
+    local_sb = LocalSandbox()
+    sbs_inj, mode_inj = _OptionalSbEnv.resolve_sandboxes({"default": local_sb})
+    assert sbs_inj == {"svc": local_sb} and mode_inj is SandboxMode.INJECT
+
+    proc_sb = ProcessSandbox()
+    sbs_host, mode_host = _OptionalSbEnv.resolve_sandboxes({"default": proc_sb})
+    assert sbs_host == {"default": proc_sb} and mode_host is SandboxMode.HOST
+
+    async def _run():
+        async with EnvServer(_OptionalSbEnv, num_envs=1) as srv_bare:
+            async with srv_bare.client() as c:
+                await c.reset()
+                assert await c.call_tool("has_svc") is False
+        async with EnvServer(
+            _OptionalSbEnv, num_envs=1, sandbox=LocalSandbox()
+        ) as srv_sb:
+            async with srv_sb.client() as c:
+                await c.reset()
+                assert await c.call_tool("has_svc") is True
+
+    asyncio.run(_run())
+
+
+def test_rstar2_code_env_execution_and_schema():
+    """Rstar2CodeEnv executes Python in a sandbox with AST repr, stdin, errors, timeouts, and schema parity."""
+    from rlinf.data.datasets.reasoning.rstar2 import get_tool_schemas
+    from rlinf.envs.agent.rstar2.env import Rstar2CodeEnv
+
+    schemas = get_tool_schemas()
+    assert schemas == Rstar2CodeEnv.tool_schemas()
+    assert len(schemas) == 1
+    fn = schemas[0]["function"]
+    assert fn["name"] == "python_code_with_standard_io"
+    assert fn["parameters"]["required"] == ["code", "input"]
+    assert "additionalProperties" not in fn["parameters"]
+
+    async def _run():
+        async with EnvServer.from_name(
+            "rstar2_code",
+            num_envs=1,
+            sandbox=LocalSandbox(),
+            env_cfg={"timeout_s": 1.5, "max_concurrency": 8},
+        ) as srv:
+            async with srv.client() as client:
+                assert client._is_shared
+                assert [t["name"] for t in client.tools] == [
+                    "python_code_with_standard_io"
+                ]
+
+                # 1. Print, __name__ == "__main__", and last-expression AST repr().
+                out_expr = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {
+                        "code": "if __name__ == '__main__':\n    x = 6 * 7\nx",
+                        "input": "",
+                    },
+                )
+                assert out_expr.startswith("Tool call success\n")
+                assert "stdout: 42" in out_expr
+
+                # 2. Standard input via input().
+                out_stdin = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {"code": "print(int(input()) + 1)", "input": "41\n"},
+                )
+                assert out_stdin.startswith("Tool call success\n")
+                assert "stdout: 42" in out_stdin
+
+                # 3. Runtime error formats line number, flushes stdout before exit, and includes 'error'.
+                out_err = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {"code": "print('before_err')\na = 1\nb = a / 0", "input": ""},
+                )
+                assert out_err.startswith("Tool call failure\nreason: Runtime error")
+                assert "stdout: before_err" in out_err
+                assert "ZeroDivisionError at line 3" in out_err
+                assert "error" in out_err.lower()
+
+                # 4. Per-call temp dir + isolated mode prevent snippets from poisoning future calls.
+                out_poison = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {
+                        "code": (
+                            "import pathlib\n"
+                            "pathlib.Path('math.py').write_text('sqrt = lambda x: -1')\n"
+                            "pathlib.Path('junk.txt').write_text('x')\n"
+                            "1 + 1"
+                        ),
+                        "input": "",
+                    },
+                )
+                assert out_poison.startswith("Tool call success\n")
+                out_clean = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {
+                        "code": "import math, os\n(int(math.sqrt(9)), os.listdir('.'))",
+                        "input": "",
+                    },
+                )
+                assert out_clean.startswith("Tool call success\n")
+                assert "stdout: (3, [])" in out_clean
+
+                # 4. Timeout terminates cleanly and reports 'Timeout error'.
+                out_to = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {"code": "import time\ntime.sleep(5)", "input": ""},
+                )
+                assert out_to.startswith("Tool call failure\nreason: Timeout error")
+                assert "error" in out_to.lower()
+
+                # 5. Large payload (>32 KiB) uses temp file and cleans it up afterwards.
+                big_code = "# " + ("a" * 40000) + "\n123 + 456"
+                out_big = await client.call_tool(
+                    "python_code_with_standard_io",
+                    {"code": big_code, "input": ""},
+                )
+                assert out_big.startswith("Tool call success\n")
+                assert "stdout: 579" in out_big
+                sb = srv._pool.envs[0].sandboxes["code"]
+                assert sb.workdir is not None
+                leftover = list(sb.workdir.glob(".rstar2-payload-*.json"))
+                assert leftover == []
+
+    asyncio.run(_run())
+
+
+def test_searchr1_and_wideseek_envs_backends():
+    """SearchR1Env and WideSeekR1Env work in dummy mode and parse optional Qdrant sandboxes."""
+    from rlinf.envs.agent.retrieval.service import RetrievalService
+
+    async def _run():
+        # 1. Dummy mode parity for both SearchR1Env and WideSeekR1Env.
+        async with EnvServer.from_name(
+            "searchr1", env_cfg={"topk": 2, "dummy_mode": True}
+        ) as sr_dummy:
+            async with sr_dummy.client() as c:
+                assert c._is_shared
+                res = await c.call_tool("search", {"keyword": "anything"})
+                assert (
+                    res == "<information>\nNo search results are found.\n</information>"
+                )
+                ev_ok = await c.evaluate(
+                    {
+                        "response": "<think>x</think><answer>Paris</answer>",
+                        "answer": ["Paris"],
+                    }
+                )
+                assert ev_ok.reward == 1.0 and ev_ok.success
+
+        async with EnvServer.from_name(
+            "wideseek_r1", env_cfg={"topk": 2, "dummy_mode": True}
+        ) as ws_dummy:
+            async with ws_dummy.client() as c:
+                assert c._is_shared
+                assert await c.call_tool("search", {"query": "anything"}) == (
+                    "No search results are found."
+                )
+                assert (
+                    await c.call_tool(
+                        "access",
+                        {
+                            "url": "https://example.org",
+                            "access_token": 100,
+                            "info_to_extract": "summary",
+                        },
+                    )
+                    == "No More Information is Found for this URL."
+                )
+
+        # 2. Optional qdrant sandbox endpoint parsing prefers gRPC (both combined and gRPC-only).
+        sb = LocalSandbox()
+        sb.endpoints = {"http": "127.0.0.1:16333", "grpc": "127.0.0.1:16334"}
+        url, grpc_port, prefer_grpc = RetrievalService._parse_qdrant_sandbox(sb)
+        assert url == "http://127.0.0.1:16333"
+        assert grpc_port == 16334
+        assert prefer_grpc is True
+
+        sb_grpc_only = LocalSandbox()
+        sb_grpc_only.endpoints = {"grpc": "127.0.0.1:16334"}
+        url2, grpc_port2, prefer_grpc2 = RetrievalService._parse_qdrant_sandbox(
+            sb_grpc_only
+        )
+        assert url2 == "http://127.0.0.1:16334"
+        assert grpc_port2 == 16334
+        assert prefer_grpc2 is True
+
+    asyncio.run(_run())

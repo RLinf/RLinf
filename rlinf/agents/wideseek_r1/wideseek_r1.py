@@ -18,10 +18,7 @@ from typing import Optional
 
 from omegaconf import DictConfig
 
-from rlinf.agents.tool_call.schema import (
-    ToolRequest,
-    ToolResponse,
-)
+from rlinf.agents.tool_call.schema import ToolRequest
 from rlinf.agents.wideseek_r1.utils.metrics import _compute_rollout_metrics
 from rlinf.agents.wideseek_r1.utils.prompt_utils import (
     get_access_summary_messages,
@@ -87,7 +84,9 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         self.max_prompt_len = int(self.cfg.data.max_prompt_length)
         self.max_total_len = int(self.cfg.runner.seq_length)
 
-        self.use_access_summary = self.cfg.tools.get("use_access_summary", False)
+        self.use_access_summary = bool(
+            self.cfg.agentloop.get("use_access_summary", False)
+        )
         self.use_llm_judge = self.cfg.agentloop.get("use_llm_judge", True)
 
         self.placement = placement
@@ -579,33 +578,31 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
                 )
 
             else:
-                # Worker/single executes search/access tools in parallel.
-                for tool_request in tool_requests:
-                    tasks.append(self.tool_call(tool_request))
-                tool_responses: list[ToolResponse] = await asyncio.gather(*tasks)
+                # Worker/single executes search/access tools in parallel via EnvServer.
+                async with self.open_env() as env:
+                    raw_tool_messages = await self.call_env_tools(env, tool_requests)
 
                 tool_messages_text = []
                 access_summary_jobs = []
-                for idx, (tool_request, tool_response) in enumerate(
-                    zip(tool_requests, tool_responses)
+                for idx, (tool_request, tool_msg) in enumerate(
+                    zip(tool_requests, raw_tool_messages)
                 ):
-                    # Include the original request and the result
+                    result_text = str(tool_msg.get("content", ""))
                     if tool_request.name == "search":
                         query = tool_request.arguments["query"]
                         tool_messages_text.append(
                             get_search_tool_message(
                                 query=query,
-                                search_result=tool_response.text,
+                                search_result=result_text,
                                 language=language,
                             )
                         )
                     elif tool_request.name == "access":
                         url = tool_request.arguments["url"]
                         info_to_extract = tool_request.arguments["info_to_extract"]
-                        page_content = tool_response.text
                         if self.use_access_summary:
                             tool_messages_text.append(None)
-                            coro = self.access_sumamry(info_to_extract, page_content)
+                            coro = self.access_sumamry(info_to_extract, result_text)
                             access_summary_jobs.append(
                                 (idx, url, info_to_extract, coro)
                             )
@@ -613,7 +610,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
                             tool_messages_text.append(
                                 get_access_tool_message(
                                     url=url,
-                                    page_content=page_content,
+                                    page_content=result_text,
                                     language=language,
                                 )
                             )

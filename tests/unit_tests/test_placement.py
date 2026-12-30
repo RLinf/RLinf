@@ -2526,3 +2526,42 @@ class TestSearchr1AsyncAdmissionCfg:
             for r in caplog.records
             if r.name == "root"
         )
+
+
+def test_multi_agent_placement_ignores_env_and_node_components():
+    """MultiAgentModelParallelComponentPlacement skips env/env_* and NodePlacementStrategy in coverage checks."""
+    from types import SimpleNamespace
+
+    from rlinf.scheduler.placement.node import NodePlacementStrategy
+    from rlinf.utils.placement import MultiAgentModelParallelComponentPlacement
+
+    placement = MultiAgentModelParallelComponentPlacement.__new__(
+        MultiAgentModelParallelComponentPlacement
+    )
+    placement._cluster_num_gpus = 4
+    placement._component_rank_map = {
+        "actor": {(0, 1, 2, 3): [0, 1, 2, 3]},
+        "rollout": {(0, 1): [0, 1]},
+        "rollout_judge": {(2, 3): [0, 1]},
+        "reward": {(0, 1, 2, 3): [0, 1, 2, 3]},
+        "env": {(0,): [0]},
+        "env_search": {(0, 1): [0, 1]},
+        "cpu_helper": {(0,): [0]},
+    }
+    placement._placements = {
+        "actor": SimpleNamespace(),
+        "rollout": SimpleNamespace(),
+        "rollout_judge": SimpleNamespace(),
+        "reward": SimpleNamespace(),
+        "env": NodePlacementStrategy([0]),
+        "env_search": SimpleNamespace(),
+        "cpu_helper": NodePlacementStrategy([0]),
+    }
+    # Must pass without GPU conflict errors or calling torch.cuda.device_count().
+    placement._validate_resource_coverage()
+
+    # Conflicting exclusive GPU components must still fail loudly.
+    placement._component_rank_map["rollout_extra"] = {(2,): [0]}
+    placement._placements["rollout_extra"] = SimpleNamespace()
+    with pytest.raises(ValueError, match="Resource Conflict"):
+        placement._validate_resource_coverage()

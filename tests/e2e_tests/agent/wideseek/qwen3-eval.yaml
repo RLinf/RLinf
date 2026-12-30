@@ -105,21 +105,15 @@ agentloop:
   llm_ip: xx.xx.xx.xx
   llm_port: xx
   llm_type: Qwen3-30b-a3b
-
-
-# Tools configuration for AgentLoop
-tools:
-  online: False  # Set to True to use online search (Serper API), False for local search
-  search:
-    dummy_mode: True
-    server_addr: "127.0.0.1:8001"  # Used only for local search
-    topk: 3
   use_access_summary: True
-  # Online search cache settings (only used when online: True)
-  enable_cache: True 
-  cache_size: 50000
-  cache_file: './webpage_cache.json'
-  use_jina: True  # Set to True to enable Jina API for webpage access
+
+
+env:
+  eval:
+    env_type: wideseek_r1
+    online: False
+    topk: 3
+    dummy_mode: True
 
 
 rollout:

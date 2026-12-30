@@ -1490,11 +1490,12 @@ class EnvRuntimeManager:
         env_index: int | None,
         fn: Callable[[_EnvOpSnapshot], Awaitable[_ResultT]],
     ) -> _ResultT:
-        """Validate existing allocation, serialize per-env ops on ``op_lock``, and run tracked."""
+        """Validate existing allocation, serialize exclusive ops on ``op_lock``, and run tracked."""
         async with self.pool.lock:
             alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
 
-        async with entry.op_lock:
+        lock_ctx = entry.op_lock if self.pool.is_exclusive else contextlib.nullcontext()
+        async with lock_ctx:
             async with self.pool.lock:
                 if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
@@ -1557,9 +1558,12 @@ class EnvRuntimeManager:
                     return reset_fn(**call_kw)
 
                 res = await entry.call(_do_reset)
-            entry.step_count = 0
-            entry.paused = False
-            entry.last_options = dict(options) if isinstance(options, Mapping) else None
+            if self.pool.is_exclusive:
+                entry.step_count = 0
+                entry.paused = False
+                entry.last_options = (
+                    dict(options) if isinstance(options, Mapping) else None
+                )
             if isinstance(res, tuple) and len(res) == 2:
                 return res[0], res[1]
             return res, {}
@@ -1582,8 +1586,9 @@ class EnvRuntimeManager:
                 f"Environment index {entry.env_index} is not initialized; call reset() first.",
             )
         res = await entry.call(env_obj.step, action)
-        entry.step_count += 1
-        entry.paused = False
+        if self.pool.is_exclusive:
+            entry.step_count += 1
+            entry.paused = False
         return res
 
     def effective_env_cfg(
@@ -1653,6 +1658,39 @@ class EnvRuntimeManager:
             alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
             if gid_str is not None:
                 alloc.group_id = gid_str
+
+        if self.pool.is_shared:
+
+            async def _do_shared_reset() -> tuple[Any, dict[str, Any], dict[str, Any]]:
+                obs, info = await self.call_env_reset(
+                    entry,
+                    seed=seed,
+                    options=options,
+                    env_ids=env_ids,
+                    is_start=is_start,
+                    extra_kwargs=extra_kwargs,
+                )
+                async with self.pool.lock:
+                    if not self.pool.is_allocation_live_locked(alloc, entry):
+                        raise RPCError(
+                            410,
+                            f"Allocation for client {client_id!r} was cancelled or expired during reset.",
+                        )
+                    alloc.last_heartbeat = time.monotonic()
+                    runtime_info = (
+                        build_runtime_payload(entry, client_id)
+                        if build_runtime_payload is not None
+                        else {}
+                    )
+                return obs, info, runtime_info
+
+            obs, info, runtime_info = await self.pool.await_tracked_op(
+                entry,
+                _do_shared_reset(),
+                client_id=client_id,
+                cancelled_status=410,
+            )
+            return entry, obs, info, runtime_info
 
         req_task = task_dict or {}
 
@@ -2243,6 +2281,9 @@ class EnvRuntimeManager:
         self, client_id: str, env_index: int | None, *, paused: bool
     ) -> dict[str, Any]:
         """Pause/offload or resume/onload the targeted hosted environment instances."""
+        if self.pool.is_shared:
+            action = "pause" if paused else "resume"
+            raise RPCError(400, f"Cannot {action} shared environment {self.name!r}.")
         async with self.pool.lock:
             if env_index is not None or client_id:
                 candidates = self.pool.select_controlled_envs_locked(
@@ -2259,13 +2300,13 @@ class EnvRuntimeManager:
                 async with self.pool.lock:
                     if entry.is_releasing:
                         continue
-                    if env_index is None and client_id and entry.owner_id != client_id:
-                        continue
                     if (
-                        entry.owner_id is not None
+                        env_index is None
                         and client_id
-                        and entry.owner_id != client_id
+                        and client_id not in entry.owners
                     ):
+                        continue
+                    if entry.owners and client_id and client_id not in entry.owners:
                         continue
                     env_obj = entry.env
                     env_layers = entry.env_layers

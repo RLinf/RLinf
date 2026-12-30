@@ -23,6 +23,7 @@ from rlinf.scheduler import (
     Cluster,
     ComponentPlacement,
     FlexiblePlacementStrategy,
+    NodePlacementStrategy,
     PackedPlacementStrategy,
 )
 from rlinf.scheduler.cluster import NodeGroupInfo
@@ -1328,24 +1329,17 @@ class MultiAgentModelParallelComponentPlacement(ModelParallelComponentPlacement)
         return
 
     def _validate_resource_coverage(self):
-        """
-        Validates that components are correctly placed across available GPUs.
-        Ensures shared components cover all GPUs and exclusive components do not overlap.
-        """
-        import torch
-        import torch.distributed as dist
-
-        if dist.is_initialized():
-            total_world_size = dist.get_world_size()
-        else:
-            total_world_size = torch.cuda.device_count()
-
-        total_gpus = set(range(total_world_size))
-
+        """Validate that GPU components cover available accelerators without exclusive overlaps."""
+        total_gpus = set(range(self._cluster_num_gpus))
         exclusive_gpu_usage = set()
         shared_names = {"actor", "rollout", "reward", "inference"}
-        print(self._component_rank_map)
         for comp_name, node_map in self._component_rank_map.items():
+            if (
+                comp_name == "env"
+                or comp_name.startswith("env_")
+                or isinstance(self._placements.get(comp_name), NodePlacementStrategy)
+            ):
+                continue
             component_gpus = set()
             for nodes in node_map.keys():
                 component_gpus.update(nodes)

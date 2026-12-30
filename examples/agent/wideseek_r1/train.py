@@ -19,7 +19,6 @@ import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
-from rlinf.agents.wideseek_r1.tools import WideSeekR1ToolWorker
 from rlinf.agents.wideseek_r1.wideseek_r1 import WideSeekR1AgentLoopWorker
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
@@ -32,7 +31,6 @@ from rlinf.utils.placement import (
 )
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
-from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
 
 """Script to start GRPO training"""
@@ -114,23 +112,6 @@ def main(cfg) -> None:
     tokenizer = hf_tokenizer(cfg.actor.tokenizer.tokenizer_model)
     train_ds, val_ds = create_reasoning_datasets(cfg, tokenizer)
 
-    # Tool workers group
-    num_tool_worker_per_node = 32
-    tool_placement = [
-        node_id
-        for node_id in range(cfg.cluster.num_nodes)
-        for _ in range(num_tool_worker_per_node)
-    ]
-    singleton_tool_placement = NodePlacementStrategy(tool_placement)
-    tool_workers = {
-        WideSeekR1ToolWorker.create_group(cfg).launch(
-            cluster, name="search", placement_strategy=singleton_tool_placement
-        ): ToolWorkerInfo(tool_names=["search"], has_session=False),
-        WideSeekR1ToolWorker.create_group(cfg).launch(
-            cluster, name="access", placement_strategy=singleton_tool_placement
-        ): ToolWorkerInfo(tool_names=["access"], has_session=False),
-    }
-
     runner = AgentRunner(
         cfg=cfg,
         placement=component_placement,
@@ -139,7 +120,6 @@ def main(cfg) -> None:
         rollout=rollout_group,
         actor=actor_group,
         agent_loop=agentloop_group,
-        tool_workers=tool_workers,
         solid_rollouts=solid_rollouts,
         inference=None,
         reward=None,

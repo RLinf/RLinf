@@ -188,7 +188,7 @@ Call Flow
 
 4. **Shutdown:** When training finishes, the runner calls ``stop_server()`` to cancel the loop cleanly.
 
-For HTTP and stateful-session examples, see ``rlinf/agents/searchr1/search_tool_worker.py`` and ``rlinf/agents/rstar2/rstar2_agent_loop.py``.
+For retrieval and sandboxed code-execution examples using ``AgentEnv``, see ``rlinf/envs/agent/searchr1/env.py``, ``rlinf/envs/agent/rstar2/env.py``, and ``rlinf/agents/rstar2/rstar2_agent_loop.py``.
 
 3. Implement AgentLoopWorker
 ----------------------------

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Qdrant embeddings and spawned retrieval workers, without downloaded weights."""
+"""Qdrant/FAISS retrieval encoder, batching, and EnvServer retrieval tests."""
 
 import asyncio
 import importlib
@@ -104,50 +104,132 @@ def test_embeddings_preserve_query_and_passage_contract(
     assert not np.allclose(query_embeddings, passage_embeddings)
 
 
-def test_spawned_encoder_preserves_batch_and_query_mode(
-    encoder_module, model_path, device
-):
-    pytest.importorskip("qdrant_client")
-    pytest.importorskip("fastapi")
-    pytest.importorskip("uvicorn")
-    server = importlib.import_module("local_retrieval_server")
-    expected_encoder = encoder_module.Encoder(
-        "e5", model_path, "mean", 32, False, device
-    )
-    queries = ["mars", "mars planet"]
-    expected = expected_encoder.encode(queries, is_query=False)
-    pool = server.AsyncEncoderPool("e5", model_path, "mean", 32, False, [device])
-    try:
-        actual = asyncio.run(pool.encode(queries, is_query=False))
-        np.testing.assert_allclose(actual, expected, atol=1e-5)
-        single = asyncio.run(pool.encode("mars"))
-        np.testing.assert_allclose(single, expected_encoder.encode("mars"), atol=1e-5)
-    finally:
-        pool.encoders.shutdown(wait=True)
-
-
 def test_no_visible_device_fails_before_loading_model(encoder_module, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     with pytest.raises(RuntimeError, match="No cuda devices"):
         encoder_module.get_devices("cuda")
 
 
-def test_index_and_http_retrieval(model_path, device, tmp_path):
+def test_batch_encoder_coalesces_concurrent_queries_and_preserves_order(model_path):
+    """Busy-gated _BatchEncoder coalesces arrivals during active encode into one batch."""
+    import threading
+    import time
+
+    from rlinf.envs.agent.retrieval.service import _BatchEncoder
+
+    encoder = _BatchEncoder(
+        model_name="e5",
+        model_path=model_path,
+        pooling_method="mean",
+        max_length=32,
+        use_fp16=False,
+        devices=["cpu"],
+        max_batch_size=8,
+    )
+    batch_sizes: list[int] = []
+    thread_ids: set[int] = set()
+    orig_encode = encoder._encoders[0].encode
+
+    def _recording_encode(queries, is_query=True):
+        batch_sizes.append(len(queries))
+        thread_ids.add(threading.get_ident())
+        time.sleep(0.03)
+        return orig_encode(queries, is_query=is_query)
+
+    encoder._encoders[0].encode = _recording_encode  # type: ignore[method-assign]
+
+    async def _run():
+        try:
+            # First query kicks off immediately; concurrent arrivals while busy coalesce.
+            first = asyncio.create_task(encoder.encode_one("mars"))
+            await asyncio.sleep(0.005)
+            rest = [
+                asyncio.create_task(encoder.encode_one(q))
+                for q in ("mars planet", "planet", "mars", "mars planet")
+            ]
+            results = await asyncio.gather(first, *rest)
+            return results
+        finally:
+            await encoder.close()
+
+    results = asyncio.run(_run())
+    expected = orig_encode(["mars", "mars planet", "planet", "mars", "mars planet"])
+    for idx, vec in enumerate(results):
+        np.testing.assert_allclose(vec, expected[idx], atol=1e-5)
+    assert batch_sizes == [1, 4], (
+        f"Expected coalesced batches [1, 4], got {batch_sizes}"
+    )
+    assert len(thread_ids) == 1, (
+        f"Expected single encoder worker thread, got {thread_ids}"
+    )
+
+
+def test_faiss_retrieval_and_page_access_via_env_server(model_path, tmp_path):
+    """SearchR1Env and WideSeekR1Env serve a real FAISS index + webpage store over EnvServer."""
+    import json
+
+    faiss = pytest.importorskip("faiss")
+
+    from rlinf.envs import EnvServer
+    from rlinf.envs.agent.retrieval.encoder import DenseEncoder
+
+    corpus = [
+        {"contents": "Mars is a planet in the Solar System.", "url": "https://ex/mars"},
+        {"contents": "Red Bull is an energy drink.", "url": "https://ex/redbull"},
+    ]
+    corpus_path = tmp_path / "wiki_corpus.jsonl"
+    corpus_path.write_text("".join(json.dumps(row) + "\n" for row in corpus))
+    pages_path = tmp_path / "wiki_webpages.jsonl"
+    pages_path.write_text(
+        json.dumps({"url": "https://ex/mars", "contents": "FULL-MARS-PAGE"}) + "\n"
+    )
+    enc = DenseEncoder("e5", model_path, "mean", 32, use_fp16=False, device="cpu")
+    vecs = enc.encode([row["contents"] for row in corpus], is_query=False)
+    index = faiss.IndexFlatIP(vecs.shape[1])
+    index.add(vecs)
+    faiss.write_index(index, str(tmp_path / "e5_Flat.index"))
+
+    env_cfg = {
+        "topk": 2,
+        "corpus_dir": str(tmp_path),
+        "retriever_model": model_path,
+        "encoder_device": "cpu",
+        "use_fp16": False,
+    }
+
+    async def _run():
+        async with EnvServer.from_name("searchr1", env_cfg=env_cfg) as sr_srv:
+            async with sr_srv.client() as c:
+                out = await c.call_tool("search", {"keyword": "mars planet"})
+                assert out.startswith("\n\n<information>\n")
+                assert "[Doc 1](" in out and "[Doc 2](" in out
+                assert out.endswith("\n</information>\n<think>\n")
+
+        async with EnvServer.from_name("wideseek_r1", env_cfg=env_cfg) as ws_srv:
+            async with ws_srv.client() as c:
+                s_out = await c.call_tool("search", {"query": "mars", "topk": 1})
+                assert s_out.startswith("[Doc 1](")
+                a_out = await c.call_tool(
+                    "access", {"url": "https://ex/mars", "access_token": 9}
+                )
+                assert a_out == "FULL-MARS"
+
+    asyncio.run(_run())
+
+
+def test_index_and_env_server_retrieval(model_path, device, tmp_path):
     """Opt in with QDRANT_TEST_URL; each run owns a separate collection."""
     import json
     import os
-    import signal
-    import socket
     import subprocess
-    import time
-    import urllib.error
-    import urllib.request
     import uuid
 
     url = os.environ.get("QDRANT_TEST_URL")
     if not url or device == "cpu":
         pytest.skip("Set QDRANT_TEST_URL and provide CUDA or NPU hardware")
     qdrant = pytest.importorskip("qdrant_client")
+    from rlinf.envs import EnvServer
+
     client = qdrant.QdrantClient(url=url)
     collection = "rlinf_retriever_test_" + uuid.uuid4().hex
     model = os.environ.get("QDRANT_TEST_MODEL", model_path)
@@ -164,26 +246,19 @@ def test_index_and_http_retrieval(model_path, device, tmp_path):
     ]
     corpus_path = tmp_path / "corpus.jsonl"
     corpus_path.write_text("".join(json.dumps(row) + "\n" for row in corpus))
-    common = [
-        "--device_type",
-        device.split(":")[0],
-        "--retriever_model",
-        model,
-        "--qdrant_url",
-        url,
-        "--qdrant_collection_name",
-        collection,
-    ]
-    with socket.socket() as port_socket:
-        port_socket.bind(("127.0.0.1", 0))
-        port = port_socket.getsockname()[1]
-    process = None
     try:
         built = subprocess.run(
             [
                 sys.executable,
                 str(RETRIEVER_DIR / "build_index.py"),
-                *common,
+                "--device_type",
+                device.split(":")[0],
+                "--retriever_model",
+                model,
+                "--qdrant_url",
+                url,
+                "--qdrant_collection_name",
+                collection,
                 "--corpus_path",
                 str(corpus_path),
                 "--hnsw_config",
@@ -199,63 +274,26 @@ def test_index_and_http_retrieval(model_path, device, tmp_path):
         )
         assert built.returncode == 0, built.stdout + built.stderr
         assert client.count(collection_name=collection, exact=True).count == len(corpus)
-        with (tmp_path / "server.log").open("w+") as log:
-            process = subprocess.Popen(
-                [
-                    sys.executable,
-                    str(RETRIEVER_DIR / "local_retrieval_server.py"),
-                    *common,
-                    "--pages_path",
-                    str(corpus_path),
-                    "--port",
-                    str(port),
-                ],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            endpoint = f"http://127.0.0.1:{port}"
-            deadline = time.monotonic() + 180
-            while True:
-                try:
-                    with urllib.request.urlopen(endpoint + "/openapi.json", timeout=2):
-                        break
-                except (urllib.error.URLError, TimeoutError):
-                    if process.poll() is not None or time.monotonic() > deadline:
-                        log.seek(0)
-                        pytest.fail(log.read())
-                    time.sleep(1)
 
-            def post(path, body):
-                request = urllib.request.Request(
-                    endpoint + path,
-                    data=json.dumps(body).encode(),
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(request, timeout=60) as response:
-                    return json.load(response)["result"]
+        async def _verify():
+            env_cfg = {
+                "topk": 2,
+                "qdrant_url": url,
+                "qdrant_collection_name": collection,
+                "retriever_model": model,
+                "encoder_device": device,
+                "pages_path": str(corpus_path),
+            }
+            async with EnvServer.from_name("wideseek_r1", env_cfg=env_cfg) as srv:
+                async with srv.client() as env:
+                    out = await env.call_tool("search", {"query": "Mars", "topk": 2})
+                    assert "[Doc 1](" in out and "[Doc 2](" in out
+                    page = await env.call_tool("access", {"url": corpus[0]["url"]})
+                    assert page == corpus[0]["contents"]
+                    missing = await env.call_tool("access", {"url": "missing"})
+                    assert missing == "No More Information is Found for this URL."
 
-            default = post("/retrieve", {"queries": ["Mars", "Mercury"]})
-            assert [len(items) for items in default] == [3, 3]
-            scored = post(
-                "/retrieve", {"queries": ["Mars"], "topk": 2, "return_scores": True}
-            )
-            assert len(scored[0]) == 2
-            assert all(
-                np.isfinite(item["score"]) and item["document"] in corpus
-                for item in scored[0]
-            )
-            assert post("/access", {"urls": [corpus[0]["url"], "missing"]}) == [
-                corpus[0],
-                None,
-            ]
+        asyncio.run(_verify())
     finally:
-        if process is not None:
-            process.terminate()
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
         client.delete_collection(collection_name=collection)
         client.close()

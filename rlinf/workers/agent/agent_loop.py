@@ -21,7 +21,7 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 from uuid import uuid4
 
 from omegaconf import DictConfig
@@ -422,6 +422,7 @@ class AgentLoopWorker(Worker):
         tool_requests: Sequence[Union[ToolRequest, ToolResponse, Mapping[str, Any]]],
         *,
         max_response_chars: Optional[int] = None,
+        truncate_side: Literal["left", "right", "middle"] = "left",
         timeout_s: Optional[float] = None,
         parallel: bool = True,
     ) -> list[dict[str, Any]]:
@@ -429,10 +430,12 @@ class AgentLoopWorker(Worker):
 
         Accepts :class:`ToolRequest`, :class:`ToolResponse` (pass-through parse
         errors), or OpenAI-style tool-call dicts. Pass ``parallel=False`` for
-        stateful sequential tools (such as physical robot actions). Argument
-        validation and tool-body exceptions are returned as text tool messages
-        so the LLM can recover, while infrastructure and cancellation errors
-        still propagate.
+        stateful sequential tools (such as physical robot actions), and
+        ``truncate_side`` (``"left"`` keeps prefix, ``"right"`` keeps suffix,
+        ``"middle"`` keeps both ends) to control how responses exceeding
+        ``max_response_chars`` are trimmed. Argument validation and tool-body
+        exceptions are returned as text tool messages so the LLM can recover,
+        while infrastructure and cancellation errors still propagate.
         """
         from rlinf.envs.agent_env import ToolResult
 
@@ -444,14 +447,29 @@ class AgentLoopWorker(Worker):
             raise ValueError(
                 f"Expected positive int max_response_chars or None, got {max_response_chars!r}."
             )
+        if truncate_side not in ("left", "right", "middle"):
+            raise ValueError(
+                f"Expected truncate_side in ('left', 'right', 'middle'), got {truncate_side!r}."
+            )
+
+        def _trim_text(text: str, limit: int) -> str:
+            if len(text) <= limit:
+                return text
+            if truncate_side == "left":
+                return text[:limit] + "...(truncated)"
+            if truncate_side == "right":
+                return "(truncated)..." + text[-limit:]
+            half = limit // 2
+            if half <= 0:
+                return text[:limit] + "...(truncated)"
+            return text[:half] + "...(truncated)..." + text[-half:]
 
         def _truncate(msg: dict[str, Any]) -> dict[str, Any]:
             if max_response_chars is None:
                 return msg
             content = msg.get("content")
             if isinstance(content, str):
-                if len(content) > max_response_chars:
-                    msg["content"] = content[:max_response_chars] + "...(truncated)"
+                msg["content"] = _trim_text(content, max_response_chars)
             elif isinstance(content, list):
                 remaining = max_response_chars
                 for part in content:
@@ -461,7 +479,7 @@ class AgentLoopWorker(Worker):
                     if remaining <= 0:
                         part["text"] = ""
                     elif len(text) > remaining:
-                        part["text"] = text[:remaining] + "...(truncated)"
+                        part["text"] = _trim_text(text, remaining)
                         remaining = 0
                     else:
                         remaining -= len(text)

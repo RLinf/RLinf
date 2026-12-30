@@ -1,7 +1,7 @@
 Search-R1 RL Training
 =====================
 
-Reproduce `Search-R1 <https://arxiv.org/abs/2503.09516>`__ in RLinf, training LLMs with multi-turn reinforcement learning to answer questions by calling a local Wiki-2018 search tool. RLinf runs Qwen2.5-3B 55% faster than the original implementation on 8×H100 and cuts GLM-4.7-Flash step time in half with 2-node asynchronous training.
+Reproduce `Search-R1 <https://arxiv.org/abs/2503.09516>`__ in RLinf, training LLMs with multi-turn reinforcement learning to answer questions using a built-in Wiki-2018 retrieval environment. RLinf runs Qwen2.5-3B 55% faster than the original implementation on 8×H100 and cuts GLM-4.7-Flash step time in half with 2-node asynchronous training.
 
 Overview
 --------
@@ -22,14 +22,14 @@ Overview
    .. grid-item-card:: Tools
       :text-align: center
 
-      Qdrant or FAISS local Wiki-2018 server
+      Built-in Wiki-2018 env (Qdrant / FAISS)
 
    .. grid-item-card:: Hardware
       :text-align: center
 
       8×H100 · 8×A100 · 2×8 A100
 
-| **What you'll do:** start the local Wiki-2018 retriever → install & download → launch ``rlinf train`` → monitor reward and step time.
+| **What you'll do:** install & download the Wiki-2018 corpus → download model & dataset → launch ``rlinf train`` → monitor reward and step time.
 | **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · :doc:`Multi-node guide </rst_source/guides/multi_node>` (2-node runs) · :doc:`Async Agentic RL </rst_source/guides/async_agentic>` (async tuning).
 
 .. _searchr1-setup:
@@ -40,70 +40,14 @@ Overview
 Setup and Run
 -------------
 
-In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__. Start the local retriever (Tab 1) before launching any training or evaluation run.
+In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__. Start with Tab 1 to install dependencies and download the Wiki-2018 corpus before launching any run.
 
 .. tab-set::
 
-   .. tab-item:: 1. Local Wiki Retriever
+   .. tab-item:: 1. Install & Wiki-2018 Retriever
       :sync: searchr1-retriever
 
-      Both backends expose ``POST /retrieve`` and ``POST /access`` on port ``8000`` using `intfloat/e5-base-v2 <https://huggingface.co/intfloat/e5-base-v2>`__. The prebuilt Qdrant index is recommended. Qdrant stores and searches vectors on CPU; the E5 encoder runs on NVIDIA GPUs or Ascend NPUs.
-
-      **1. Install & Download (Qdrant, recommended)**
-
-      .. code-block:: bash
-
-         uv pip install qdrant-client==1.16.2 datasets transformers fastapi uvicorn
-         hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
-         hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
-
-      **2. Start Qdrant & Retrieval Server**
-
-      Start Qdrant in tmux (``cd ./Wiki-2018-Corpus/qdrant && ./qdrant``). In ``examples/agent/tools/search_local_server_qdrant/launch_local_server.sh``, set ``WIKI2018_DIR`` to the downloaded corpus directory and ``retriever_path`` to the E5 model directory.
-
-      Set ``qdrant_url`` to the server URL. For the prebuilt index, use ``qdrant_collection_name=wiki_collection_m32_cef512`` and ``qdrant_search_param='{"hnsw_ef":256}'``.
-
-      .. note::
-
-         For Ascend, install compatible PyTorch, torch-npu, and CANN versions and load the CANN environment. Set ``device_type=npu`` in the launch script and, when building an index, in the build script. Use ``ASCEND_RT_VISIBLE_DEVICES`` to select the NPUs before launching; a single NPU is sufficient.
-
-      Start the retrieval service and wait for ``Server is ready at port 8000`` before sending requests:
-
-      .. code-block:: bash
-
-         bash examples/agent/tools/search_local_server_qdrant/launch_local_server.sh
-
-      Run the retriever on the training host when possible; if remote, find its IP with ``hostname -I`` and pass ``tools.search.server_addr=<server_ip>:8000``.
-
-      .. dropdown:: Custom Qdrant index and FAISS GPU (ASearcher) option
-
-         **Custom Qdrant index:** download a binary from `Qdrant Releases <https://github.com/qdrant/qdrant/releases>`__ and start Qdrant from its directory. In ``examples/agent/tools/search_local_server_qdrant/build_index.sh``, set ``WIKI2018_DIR`` to the directory containing ``wiki_corpus.jsonl`` and ``retriever_path`` to the E5 model directory.
-
-         Set ``qdrant_url`` and ``qdrant_collection_name`` to the same values in the build and launch scripts, then build the index:
-
-         .. code-block:: bash
-
-            bash examples/agent/tools/search_local_server_qdrant/build_index.sh
-
-         .. warning::
-
-            Building an index replaces the selected Qdrant collection. Choose a new collection name in both scripts to preserve an existing index.
-
-         Start the retrieval service after the build completes. See the `Qdrant optimization guide <https://qdrant.tech/documentation/guides/optimize/>`__ for HNSW tuning.
-
-         **FAISS GPU (ASearcher):** create a ``retriever`` conda environment with PyTorch 2.4.0, ``faiss-gpu=1.8.0``, transformers, datasets, pyserini, uvicorn, and fastapi. Set paths in both scripts under ``examples/agent/tools/search_local_server_faiss/``, then download, index, and serve:
-
-         .. code-block:: bash
-
-            python examples/agent/searchr1/download.py --save_path ./wiki2018
-            hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
-            bash examples/agent/tools/search_local_server_faiss/build_index.sh
-            bash examples/agent/tools/search_local_server_faiss/launch_local_server.sh
-
-         References: `Search-R1 <https://github.com/PeterGriffinJin/Search-R1>`__, `ASearcher <https://github.com/inclusionAI/ASearcher>`__.
-
-   .. tab-item:: 2. Qwen2.5-3B (GRPO / PPO / FSDP)
-      :sync: searchr1-qwen
+      RLinf ships a built-in retrieval environment supporting Qdrant (recommended) and FAISS with `intfloat/e5-base-v2 <https://huggingface.co/intfloat/e5-base-v2>`__. Qdrant runs on CPU, and the E5 encoder defaults to CPU so training GPUs stay free.
 
       **1. Install**
 
@@ -112,8 +56,53 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install agentic && source .venv/bin/activate
+         uv pip install qdrant-client==1.16.2
 
-      **2. Download**
+      **2. Download Corpus & Encoder (Qdrant, recommended)**
+
+      .. code-block:: bash
+
+         hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
+
+      Single-node ``rlinf train`` and ``rlinf eval`` launch Qdrant and the E5 encoder automatically from ``./Wiki-2018-Corpus`` and ``./e5-base-v2``, and stop them on exit.
+
+      **3. Resident Server (optional; required for 2-node runs)**
+
+      To keep the retriever loaded across runs or share it across nodes, start one resident server on port ``8000``:
+
+      .. code-block:: bash
+
+         rlinf env serve --config searchr1/train_qwen2.5 --port 8000
+
+      Wait until ``curl -fsS http://127.0.0.1:8000/health`` succeeds, then attach any job with ``env.train.endpoint=http://127.0.0.1:8000`` (replace ``127.0.0.1`` with the server IP from ``hostname -I`` for remote nodes).
+
+      .. dropdown:: Custom paths, accelerator encoding, Qdrant container, and FAISS backend
+
+         **Custom paths & accelerator encoding:** Override ``env.train.corpus_dir`` and ``env.train.retriever_model`` if your files live elsewhere. To encode queries on a GPU or Ascend NPU, pass ``env.train.encoder_device=cuda:0`` or ``env.train.encoder_device=npu:0``.
+
+         **Containerized or external Qdrant:** Attach a ``qdrant`` container sandbox in YAML (see :doc:`Serve and Isolate Environments </rst_source/guides/env_server>`) or pass ``env.train.qdrant_url=http://127.0.0.1:6333`` to connect to an existing Qdrant service.
+
+         **FAISS backend:** Install ``faiss-cpu`` (or ``faiss-gpu``) and point ``env.train.corpus_dir`` at a directory containing your FAISS ``.index`` file and ``wiki_corpus.jsonl`` to select FAISS automatically.
+
+         **Custom index build:** Edit paths in ``examples/agent/tools/search_local_server_qdrant/build_index.sh`` (or the FAISS sibling under ``search_local_server_faiss/``) and run it:
+
+         .. code-block:: bash
+
+            bash examples/agent/tools/search_local_server_qdrant/build_index.sh
+
+         .. warning::
+
+            Building a Qdrant index replaces the selected collection. Choose a new collection name to preserve an existing index.
+
+         References: `Search-R1 <https://github.com/PeterGriffinJin/Search-R1>`__, `ASearcher <https://github.com/inclusionAI/ASearcher>`__, `Qdrant optimization guide <https://qdrant.tech/documentation/guides/optimize/>`__.
+
+   .. tab-item:: 2. Qwen2.5-3B (GRPO / PPO / FSDP)
+      :sync: searchr1-qwen
+
+      Complete Tab 1 first.
+
+      **1. Download**
 
       Download `Qwen2.5-3B-Instruct <https://huggingface.co/Qwen/Qwen2.5-3B-Instruct>`__ and `RLinf/Search-R1-Data <https://huggingface.co/datasets/RLinf/Search-R1-Data>`__:
 
@@ -122,9 +111,9 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          hf download Qwen/Qwen2.5-3B-Instruct --local-dir ./Qwen2.5-3B-Instruct
          hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
 
-      **3. Launch (Megatron GRPO)**
+      **2. Launch (Megatron GRPO)**
 
-      Launch ``examples/agent/searchr1/config/train_qwen2.5.yaml`` (set ``rollout.detokenize=True`` when using ``sampling_params.stop``, and keep ``rollout.return_logprobs`` equal to ``not algorithm.recompute_logprobs``):
+      Launch ``examples/agent/searchr1/config/train_qwen2.5.yaml`` (append ``env.train.endpoint=http://127.0.0.1:8000`` to reuse a resident server):
 
       .. code-block:: bash
 
@@ -136,7 +125,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          **Megatron PPO** (``examples/agent/searchr1/config/train_qwen2.5_ppo.yaml``): saves both ``actor`` and ``critic`` under each ``global_step_xxx``; set ``runner.resume_dir`` to resume both.
 
-         **FSDP GRPO** (``examples/agent/searchr1/config/train_qwen2.5_fsdp.yaml``): enables dynamic rollout batches with ``actor.training_backend: fsdp`` and ``actor.pack_traj: True`` to pack compatible turns from the same trajectory and avoid recomputing shared prefixes.
+         **FSDP GRPO** (``examples/agent/searchr1/config/train_qwen2.5_fsdp.yaml``): uses dynamic rollout batches and trajectory packing to avoid recomputing shared prefixes across turns.
 
          .. code-block:: bash
 
@@ -145,99 +134,87 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
             rlinf train searchr1/train_qwen2.5_fsdp \
               rollout.model.model_path=./Qwen2.5-3B-Instruct 'data.train_data_paths=["./Search-R1-Data/train.jsonl"]'
 
-         **Export checkpoints to Hugging Face and evaluate** (uses ``examples/agent/searchr1/config/eval_qwen2.5.yaml``):
+         **Export checkpoints to Hugging Face:** Replace ``<megatron_ckpt_dir>``, ``<middle_file_dir>``, and ``<hf_output_dir>`` with your actor checkpoint, temporary middle-file, and output directories (for Megatron, copy tokenizer JSON files from the base model afterward):
 
          .. code-block:: bash
 
-            # Megatron (export actor dir; copy tokenizer JSONs from base model afterward)
+            # Megatron
             python -m rlinf.utils.ckpt_convertor.megatron_convertor.convert_mg_to_middle_file \
-              --load-path "${CKPT_PATH_MG}" --save-path "${CKPT_PATH_MF}" --model qwen_2.5_3b \
+              --load-path "<megatron_ckpt_dir>" --save-path "<middle_file_dir>" --model qwen_2.5_3b \
               --tp-size 1 --ep-size 1 --pp-size 1 --te-ln-linear-qkv true --te-ln-linear-mlp_fc1 true \
               --te-extra-state-check-none true --use-gpu-num 0 --process-num 16
             python -m rlinf.utils.ckpt_convertor.megatron_convertor.convert_middle_file_to_hf \
-              --load-path "${CKPT_PATH_MF}" --save-path "${CKPT_PATH_HF}" --model qwen_2.5_3b --use-gpu-num 0 --process-num 16
+              --load-path "<middle_file_dir>" --save-path "<hf_output_dir>" --model qwen_2.5_3b --use-gpu-num 0 --process-num 16
+
+         .. code-block:: bash
+
             # FSDP
             python -m rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf \
               convertor.train_config_path=./examples/agent/searchr1/config/train_qwen2.5_fsdp.yaml \
               convertor.ckpt_path=./logs/checkpoints/global_step_xxx/actor/model_state_dict/full_weights.pt \
               convertor.save_path=./hf_model
-            # Standalone evaluation
+
+         **Standalone evaluation** (uses ``examples/agent/searchr1/config/eval_qwen2.5.yaml``):
+
+         .. code-block:: bash
+
             rlinf eval searchr1/eval_qwen2.5 \
               rollout.model.model_path=./hf_model 'data.val_data_paths=["./Search-R1-Data/eval.jsonl"]'
 
    .. tab-item:: 3. GLM-4.7-Flash
       :sync: searchr1-glm
 
-      GLM-4.7-Flash (MoE, ~3B active parameters) renders ``prompt`` message lists with GLM's chat template (``data.apply_chat_template: True``). Convert Search-R1-Data prompts from Qwen strings into ``[{"role": "system", ...}, {"role": "user", ...}]`` lists first (keep ``solutions`` unchanged; drop the ``<think>`` instruction when thinking is disabled).
+      Complete Tab 1 first. GLM-4.7-Flash (MoE, ~3B active parameters) renders chat-message prompts with GLM's template. Convert Search-R1-Data prompts from Qwen strings into ``[{"role": "system", ...}, {"role": "user", ...}]`` lists and save the result to ``./Search-R1-Data/searchr1_train_glm.jsonl`` (keep ``solutions`` unchanged; drop the ``<think>`` instruction when thinking is disabled).
 
-      **1. Install**
-
-      .. code-block:: bash
-
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         pip install rlinf-cli
-         rlinf install agentic && source .venv/bin/activate
-
-      **2. Download**
+      **1. Download**
 
       .. code-block:: bash
 
          hf download zai-org/GLM-4.7-Flash --local-dir ./GLM-4.7-Flash
          hf download --repo-type dataset RLinf/Search-R1-Data --local-dir ./Search-R1-Data
 
-      **3. Launch (Single-Node 8×A100-80G)**
+      **2. Launch (Single-Node 8×A100-80G)**
 
-      Launch ``examples/agent/searchr1/config/train_glm4.7_flash.yaml`` (loads Hugging Face weights directly via ``actor.megatron.mbridge: True``):
+      Launch ``examples/agent/searchr1/config/train_glm4.7_flash.yaml`` (loads Hugging Face weights directly):
 
       .. code-block:: bash
 
          rlinf train searchr1/train_glm4.7_flash \
            rollout.model.model_path=./GLM-4.7-Flash \
-           'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
-           tools.search.server_addr=localhost:8000
+           'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]'
 
       .. dropdown:: 2-node server mode (2×8 A100) and parallelism notes
 
-         Set up a 2-node Ray cluster (:doc:`Multi-node guide </rst_source/guides/multi_node>`, unique ``RLINF_NODE_RANK`` per node), then run ``examples/agent/searchr1/config/train_glm4.7_flash_2node_server.yaml`` (``cluster.num_nodes: 2``; search tool runs on node 0) from the head node:
+         Set up a 2-node Ray cluster (:doc:`Multi-node guide </rst_source/guides/multi_node>`, unique ``RLINF_NODE_RANK`` per node) and start a resident retrieval server on node 0 (Tab 1). Launch ``examples/agent/searchr1/config/train_glm4.7_flash_2node_server.yaml`` (``cluster.num_nodes: 2``) from the head node, replacing ``127.0.0.1`` with node 0's IP from ``hostname -I``:
 
          .. code-block:: bash
 
             rlinf train searchr1/train_glm4.7_flash_2node_server \
               rollout.model.model_path=./GLM-4.7-Flash \
               'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
-              tools.search.server_addr=localhost:8000
+              env.train.endpoint=http://127.0.0.1:8000
 
-         **Tokenizer & parser:** ``agentloop.agentic_tokenizer: "glm47"`` must match ``rollout.sglang.tool_call_parser: glm47``.
+         **Tokenizer & parser:** Keep ``agentloop.agentic_tokenizer`` aligned with ``rollout.sglang.tool_call_parser`` (both ``glm47``).
 
-         **Single-node parallelism:** Megatron actor uses TP4 / EP8 / DP2 and SGLang rollout uses ADP2 / EP8; keep ``rollout.cuda_graph_max_bs`` (256) at least as large as per-rank ``max_running_requests`` (512 / 2).
-
-         **2-node parallelism:** cross-node rollout requires ``rollout.sglang.backend_type: server``, equal rollout GPUs per node with ``tp×pp`` divisible by per-node count, and ``enable_dp_attention: True`` when ``dp_size > 1`` (DP4 / EP16 rollout; TP4 / EP8 / DP4 actor with intra-node EP). Restrict ``NCCL_IB_HCA`` if RoCE/IB NICs span subnets.
+         **Parallelism constraints:** Keep ``rollout.cuda_graph_max_bs`` at least as large as per-rank ``max_running_requests``. For 2-node runs, assign equal rollout GPUs per node with TP×PP dividing the per-node count, enable ``enable_dp_attention: True`` when DP > 1, and restrict ``NCCL_IB_HCA`` if cross-node RoCE/IB spans subnets.
 
    .. tab-item:: 4. Async Training
       :sync: searchr1-async
 
-      Overlap rollout and training across **2 nodes of 8×A100-80G** (``cluster.num_nodes: 2``): Megatron actor on node 0, SGLang server rollout on node 1, and rule-based rewards computed in the agent loop. Complete Install and Download from the **GLM-4.7-Flash** tab on both nodes, start the Qdrant retriever on node 0, and set up the 2-node Ray cluster (:doc:`Multi-node guide </rst_source/guides/multi_node>`).
+      Overlap rollout and training across **2 nodes of 8×A100-80G** (``cluster.num_nodes: 2``): Megatron actor on node 0 and SGLang server rollout on node 1. Complete Tab 1 and the **GLM-4.7-Flash** download on both nodes, start the resident retrieval server on node 0 (Tab 1), and set up the 2-node Ray cluster (:doc:`Multi-node guide </rst_source/guides/multi_node>`).
 
       **Launch (2×8 A100 Async)**
 
-      Launch ``examples/agent/searchr1/config/train_glm4.7_flash_2node_async.yaml`` from the head node (enables ``runner.async_mode: True``, ``rollout.sglang.backend_type: server``, and ``agentloop.task_name``):
+      Launch ``examples/agent/searchr1/config/train_glm4.7_flash_2node_async.yaml`` from the head node, replacing ``127.0.0.1`` with node 0's IP from ``hostname -I``:
 
       .. code-block:: bash
 
          rlinf train searchr1/train_glm4.7_flash_2node_async \
            rollout.model.model_path=./GLM-4.7-Flash \
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
-           tools.search.server_addr=localhost:8000
+           env.train.endpoint=http://127.0.0.1:8000
 
-      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server—including a single-node 8-GPU FSDP2 example—see :doc:`Session Server </rst_source/guides/session_server>`.
-
-      .. dropdown:: Async metrics, resume, and limitations
-
-         **Metrics:** watch ``rollout/buffer/inflight_groups``, ``rollout/buffer/size``, ``rollout/buffer/admission_wait_*`` (inflight limit vs buffer full), ``rollout/data_staleness/mean``, and ``rollout/buffer/dropped_groups``.
-
-         **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
-
-         **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for buffer, staleness, pause-mode, and resume tuning, and :doc:`Session Server </rst_source/guides/session_server>` for session-server runs (including a single-node 8-GPU FSDP2 config).
 
 Visualization and Results
 -------------------------

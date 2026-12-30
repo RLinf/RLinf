@@ -16,11 +16,11 @@
 #     0 on the head.
 #   - Head node: ray start --head --port=6379 --node-ip-address=<head_ip>
 #     Worker node: ray start --address=<head_ip>:6379
-#   - Launch the training entry script from the head node:
-#     bash examples/agent/searchr1/run_train.sh train_qwen2.5_async
-#   - The search tool worker runs on the head node (the entry script pins
-#     it there), so the retrieval server at tools.search.server_addr only
-#     needs to be reachable from the head node.
+#   - Launch from the head node:
+#     rlinf train searchr1/train_qwen2.5_async env.train.endpoint=http://<head_ip>:8000
+#   - AgentLoop workers run on the rollout node (node 1), so start a resident
+#     retrieval server on node 0 with `rlinf env serve --config searchr1/train_qwen2.5 --port 8000`
+#     and pass its routable IP via `env.train.endpoint`.
 #
 # Async knobs (under runner/algorithm/agentloop/rollout/rollout_buffer):
 #   - runner.async_mode: the switch itself.
@@ -198,11 +198,16 @@ rollout_buffer:
   max_dropped_groups_per_step: null # null: 10 * data.rollout_batch_size
 
 
-# Tools configuration for AgentLoop
-tools:
-  search:
-    server_addr: 0.0.0.0:8000
+env:
+  train:
+    env_type: searchr1
     topk: 3
+    corpus_dir: ./Wiki-2018-Corpus
+    retriever_model: ./e5-base-v2
+    encoder_device: null
+    qdrant_url: null
+    dummy_mode: False
+    endpoint: null  # Multi-node: start 'rlinf env serve' on node 0 and pass env.train.endpoint=http://<head_ip>:8000
 
 
 rollout:

@@ -195,13 +195,6 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install agentic
 
-      - name: Clone code-judge
-        uses: actions/checkout@v5
-        with:
-          repository: 0xWJ/code-judge
-          ref: fbc5293afa4fa0965418ed5b0d3979fe1d815a49
-          path: code-judge
-
       - name: Install dependencies
         run: |
           unset UV_DEFAULT_INDEX
@@ -209,54 +202,11 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           source .venv/bin/activate
-          command -v redis-server >/dev/null || (apt-get update -y && apt-get install -y redis)
-          uv pip install -r code-judge/requirements.txt
-          uv pip install -e code-judge
-          uv pip install math_verify
-          uv pip install sympy
-          uv pip install pylatexenc
-          tmux kill-session -t server 2>/dev/null || true
-          tmux kill-session -t worker 2>/dev/null || true
-          pkill redis-server 2>/dev/null || true
+          uv pip install math_verify sympy pylatexenc
 
       - name: SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          redis-server --daemonize yes --protected-mode no --bind 0.0.0.0 --port 6380
-          tmux new-session -d -s server \
-          'source .venv/bin/activate && \
-            cd code-judge && \
-            MAX_EXECUTION_TIME=4 \
-            REDIS_URI="redis://$MASTER_ADDR:6380" \
-            RUN_WORKERS=0 \
-            uvicorn app.main:app --host 0.0.0.0 --port 8088 --workers 16 \
-            2>&1 | tee server.log' 
-          tmux new-session -d -s worker \
-          'source .venv/bin/activate && \
-            cd code-judge && \
-            MAX_EXECUTION_TIME=4 \
-            REDIS_URI="redis://$MASTER_ADDR:6380" \
-            MAX_WORKERS=64 \
-            python run_workers.py \
-            2>&1 | tee worker.log'
-          sleep 10
-          echo ""
-          echo "=== Server log (after 10s) ==="
-          if [ -f code-judge/server.log ]; then
-            cat code-judge/server.log
-          else
-            echo "⚠️  server.log not found"
-            tmux capture-pane -t server -p || echo "Could not capture server pane"
-          fi
-          echo ""
-          echo "=== Worker log (after 10s) ==="
-          if [ -f code-judge/worker.log ]; then
-            cat code-judge/worker.log
-          else
-            echo "⚠️  worker.log not found"
-            tmux capture-pane -t worker -p || echo "Could not capture worker pane"
-          fi
-          tmux ls
           rlinf train tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml
 
       - name: Clean up
@@ -265,10 +215,6 @@ jobs:
           rm -rf .venv ../results
           find /workspace/results -maxdepth 3 -type d \( -name checkpoints -o -name converted_ckpts \) \
                -prune -exec rm -rf {} + 2>/dev/null || true
-          tmux kill-session -t server 2>/dev/null || true
-          tmux kill-session -t worker 2>/dev/null || true
-          pkill redis-server 2>/dev/null || true
-          rm -rf code-judge/
 
   searchr1-qwen-grpo-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
