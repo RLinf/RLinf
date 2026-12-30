@@ -10922,6 +10922,202 @@ def _fsdp2_fp32_head_and_residual_norm_worker(
             "_rlinf_fp32_residual_norm_hooked",
             False,
         )
+
+        # Case 4 (F13): fp32_residual=True must keep cast_forward_inputs=True on
+        # non-text VLM vision towers (BF16) while keeping text_backbone uncast.
+        from omegaconf import OmegaConf
+
+        from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+
+        class _ToyVisionBlock(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.norm1 = nn.LayerNorm(hidden)
+                self.proj = nn.Linear(hidden, hidden, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + self.proj(self.norm1(x))
+
+        class _ToyVisionTower(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.patch_embed = nn.Linear(hidden, hidden, bias=False)
+                self.blocks = nn.ModuleList([_ToyVisionBlock(hidden)])
+
+            def forward(self, pv: torch.Tensor) -> torch.Tensor:
+                # Simulate Qwen3VL fast_pos_embed_interpolate promoting to FP32.
+                h = self.patch_embed(pv).float()
+                for blk in self.blocks:
+                    h = blk(h)
+                return h
+
+        class _ToyVLM(nn.Module):
+            def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+                super().__init__()
+                self.visual = _ToyVisionTower(hidden)
+                self.language_model = _ToyBackbone(vocab, hidden, nn.RMSNorm)
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+            def get_input_embeddings(self):
+                return self.language_model.embed_tokens
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids: torch.Tensor, pixel_values: torch.Tensor):
+                vis = self.visual(pixel_values)
+                h = self.language_model.embed_tokens(input_ids)
+                # Ensure text residual stream is promoted to FP32 while vision stays BF16.
+                assert h.dtype == torch.float32
+                h = h + vis.to(dtype=h.dtype)
+                for layer in self.language_model.layers:
+                    h = layer(h)
+                h = self.language_model.norm(h)
+                return SimpleNamespace(logits=self.lm_head(h))
+
+        torch.manual_seed(31)
+        m_vlm = _ToyVLM()
+        vlm_cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "wrap_policy": {
+                        "transformer_layer_cls_to_wrap": [
+                            "_ToyVisionBlock",
+                            "_ToyBlock",
+                        ]
+                    },
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "fp32_residual": True,
+                    },
+                }
+            }
+        )
+        vlm_strategy = FSDP2Strategy(cfg=vlm_cfg, world_size=world_size, dp_group=None)
+        vlm_strategy.wrap_model(m_vlm, device_mesh=mesh)
+        for pv_dtype in (torch.float32, torch.bfloat16):
+            m_vlm.zero_grad()
+            pv = torch.randn(2, 4, 8, dtype=pv_dtype)
+            out_vlm = m_vlm(input_ids=input_ids, pixel_values=pv)
+            out_vlm.logits.sum().backward()
+            assert m_vlm.visual.blocks[0].norm1.weight.grad is not None
+            assert m_vlm.language_model.layers[0].proj.weight.grad is not None
+
+        # Case 5 (F14): Intra-layer fp32_modules=("layers.0.self_attn",) under
+        # fp32_residual=False must cast output back to BF16 for sibling BF16 mlp.
+        class _ToySelfAttn(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.q_proj = nn.Linear(hidden, hidden, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                assert x.dtype == torch.float32
+                return self.q_proj(x)
+
+        class _ToyDecoderLayer(nn.Module):
+            def __init__(self, hidden: int) -> None:
+                super().__init__()
+                self.input_layernorm = nn.RMSNorm(hidden)
+                self.self_attn = _ToySelfAttn(hidden)
+                self.post_attention_layernorm = nn.RMSNorm(hidden)
+                self.mlp = nn.Linear(hidden, hidden, bias=False)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x = x + self.self_attn(self.input_layernorm(x))
+                return x + self.mlp(self.post_attention_layernorm(x))
+
+        class _ToyIntraLayerLM(nn.Module):
+            def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+                super().__init__()
+                self.embed_tokens = nn.Embedding(vocab, hidden)
+                self.layers = nn.ModuleList([_ToyDecoderLayer(hidden)])
+                self.norm = nn.RMSNorm(hidden)
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+            def get_input_embeddings(self):
+                return self.embed_tokens
+
+            def get_output_embeddings(self):
+                return self.lm_head
+
+            def forward(self, input_ids: torch.Tensor):
+                h = self.embed_tokens(input_ids)
+                for layer in self.layers:
+                    h = layer(h)
+                return SimpleNamespace(logits=self.lm_head(self.norm(h)))
+
+        torch.manual_seed(37)
+        m_intra = _ToyIntraLayerLM()
+        intra_cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "wrap_policy": {
+                        "transformer_layer_cls_to_wrap": ["_ToyDecoderLayer"]
+                    },
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "fp32_residual": False,
+                        "fp32_modules": ["layers.0.self_attn"],
+                    },
+                }
+            }
+        )
+        intra_strategy = FSDP2Strategy(
+            cfg=intra_cfg, world_size=world_size, dp_group=None
+        )
+        intra_strategy.wrap_model(m_intra, device_mesh=mesh)
+        out_intra = m_intra(input_ids)
+        out_intra.logits.sum().backward()
+        assert m_intra.layers[0].self_attn.q_proj.weight.grad is not None
+        assert m_intra.layers[0].mlp.weight.grad is not None
+
+        # Case 6 (F15): fp32_residual=True + fp32_modules=("norm",) (lm_head stays BF16)
+        # works cleanly for both standard forward (use_fp32_head=False) and chunked fp32 head.
+        torch.manual_seed(41)
+        m_norm = _ToyFSDP2LM(nn.RMSNorm)
+        norm_cfg = OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "cpu_offload": False,
+                    "offload_pin_memory": False,
+                    "reshard_after_forward": True,
+                    "wrap_policy": {"transformer_layer_cls_to_wrap": ["_ToyBlock"]},
+                    "mixed_precision": {
+                        "param_dtype": "bf16",
+                        "reduce_dtype": "fp32",
+                        "fp32_residual": True,
+                        "fp32_modules": ["norm"],
+                    },
+                }
+            }
+        )
+        norm_strategy = FSDP2Strategy(
+            cfg=norm_cfg, world_size=world_size, dp_group=None
+        )
+        norm_strategy.wrap_model(m_norm, device_mesh=mesh)
+        m_norm(input_ids).logits.sum().backward()
+        m_norm.zero_grad()
+        lp_norm, ent_norm, _ = forward_chunked_fp32_head(
+            m_norm,
+            {"input_ids": input_ids},
+            batch_indices=b_idx,
+            predict_positions=p_idx,
+            target_ids=tgt,
+            temperature=1.0,
+            amp_context=nullcontext(),
+            calculate_entropy=True,
+        )
+        assert lp_norm.dtype == torch.float32 and ent_norm is not None
+        lp_norm.sum().backward()
+        assert m_norm.lm_head.weight.grad is not None
     finally:
         torch.distributed.destroy_process_group()
 
@@ -11180,8 +11376,16 @@ def test_fp32_modules_sdpa_isolation_and_tied_weight_guard(monkeypatch):
         "fully_shard",
         lambda mod, **kwargs: (sharded.append((mod, kwargs.get("mp_policy"))), mod)[1],
     )
-    mp_bf16 = SimpleNamespace(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    mp_fp32 = SimpleNamespace(param_dtype=torch.float32, reduce_dtype=torch.float32)
+    mp_bf16 = fsdp_utils.MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+    mp_fp32 = fsdp_utils.MixedPrecisionPolicy(
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
 
     # Targeting whole decoder layer ("layers.0") must set child self_attn to SDPA
     # on a shallow copy without mutating shared model.config or layers.1.self_attn.
@@ -11617,3 +11821,59 @@ def test_fp32_modules_modulelist_disables_autocast_on_children(monkeypatch):
         out = model(x)
     # layers ran in FP32 with autocast disabled; unpatched head ran under BF16 autocast.
     assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+def test_f16_config_boundary_validation():
+    from omegaconf import OmegaConf
+
+    from rlinf.config import (
+        _validate_grpo_std_floor,
+        _validate_sync_fp32_modules_cfg,
+        validate_fsdp_cfg,
+    )
+
+    # sync_fp32_modules is rejected for non-sglang rollout backends and Megatron actors.
+    _validate_sync_fp32_modules_cfg(
+        OmegaConf.create(
+            {"rollout_backend": "sglang", "sync_fp32_modules": ["visual", "A_log"]}
+        ),
+        OmegaConf.create({"training_backend": "fsdp"}),
+    )
+    for bad_backend in ("vllm", "huggingface"):
+        with pytest.raises(ValueError, match="rollout_backend='sglang'"):
+            _validate_sync_fp32_modules_cfg(
+                OmegaConf.create(
+                    {"rollout_backend": bad_backend, "sync_fp32_modules": ["visual"]}
+                ),
+                OmegaConf.create({"training_backend": "fsdp"}),
+            )
+    with pytest.raises(ValueError, match="training_backend='fsdp'"):
+        _validate_sync_fp32_modules_cfg(
+            OmegaConf.create(
+                {"rollout_backend": "sglang", "sync_fp32_modules": ["visual"]}
+            ),
+            OmegaConf.create({"training_backend": "megatron"}),
+        )
+
+    # use_fp32_head=True is rejected when allow_fp32_head=False (critic/embodied/sft/offline).
+    with pytest.raises(ValueError, match="reasoning/agentic actor"):
+        validate_fsdp_cfg(
+            OmegaConf.create(
+                {
+                    "use_fp32_head": True,
+                    "fsdp_config": {
+                        "strategy": "fsdp2",
+                        "mixed_precision": {"param_dtype": "bf16"},
+                    },
+                }
+            ),
+            allow_fp32_head=False,
+        )
+
+    # algorithm.grpo_std_floor validates finite non-negative numbers or None at config load.
+    for ok_val in (None, 0, 0.0, 0.1):
+        _validate_grpo_std_floor(OmegaConf.create({"grpo_std_floor": ok_val}))
+    for bad_val in (-0.1, True, False, float("nan"), float("inf"), "0.1"):
+        with pytest.raises(ValueError, match="grpo_std_floor"):
+            _validate_grpo_std_floor(OmegaConf.create({"grpo_std_floor": bad_val}))

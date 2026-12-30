@@ -51,6 +51,7 @@ algorithm
 
     clip_ratio_low: null
     clip_ratio_high: null
+    grpo_std_floor: null
 
     sampling_params:
       max_new_tokens: ${subtract:${runner.seq_length}, ${data.max_prompt_length}}
@@ -77,6 +78,12 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Asymmetric PPO clip bounds; ``null`` falls back to ``ratio_clip_eps``
        (see :doc:`basic_config`).
+   * - ``algorithm.grpo_std_floor``
+     - Optional non-negative float (default ``null``). Lower-bounds the
+       within-group reward standard deviation before dividing in GRPO advantage
+       normalization, preventing noisy advantage amplification when a group's
+       rewards nearly collapse. Must be finite and ``>= 0`` (validated at config
+       load).
    * - ``algorithm.sampling_params.max_new_tokens``
      - Max generated tokens; computed from ``runner.seq_length`` and
        ``data.max_prompt_length``.
@@ -113,6 +120,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
+    sync_fp32_modules: null       # SGLang + FSDP actor only; e.g. ["visual", "A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -166,6 +174,15 @@ rollout
      - Max concurrent decode requests.
    * - ``rollout.cuda_graph_max_bs``
      - Max batch size eligible for CUDA graph.
+   * - ``rollout.sync_fp32_modules``
+     - Optional list of dot-delimited parameter/module path components (default
+       ``null``) whose tensors remain in FP32 when syncing weights from an FSDP
+       actor to an SGLang rollout engine (for example ``["visual", "A_log"]`` to
+       preserve VLM vision towers and Mamba/GDN ``A_log`` decay parameters).
+       Unlike ``actor.fsdp_config.mixed_precision.fp32_modules`` (which matches
+       ``nn.Module`` paths), this matches full HF parameter names (so leaf
+       parameters such as ``A_log`` are supported). Supported only when
+       ``rollout.rollout_backend: sglang`` and ``actor.training_backend: fsdp``.
 
 **SGLang backend (``rollout.sglang``):**
 
@@ -410,6 +427,9 @@ actor
       cpu_offload: False
       offload_pin_memory: False
       reshard_after_forward: True
+      activation_cpu_offload: False
+      activation_cpu_offload_min_bytes: 1048576
+      activation_cpu_offload_slab_max_bytes: 4294967296
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -422,6 +442,9 @@ actor
         param_dtype: ${actor.model.precision}
         reduce_dtype: ${actor.model.precision}
         buffer_dtype: ${actor.model.precision}
+        fp32_modules: null
+        fp32_modules_tf32: null
+        fp32_residual: False
 
       amp_autocast:
         enabled: False
@@ -456,6 +479,15 @@ actor
      - Compute and log FLOPs for profiling.
    * - ``actor.seed``
      - Global seed for reproducibility.
+   * - ``actor.use_fp32_head``
+     - Boolean, default ``false``. Compute LM-head log-probs and entropy in
+       FP32 chunks without materializing full ``[batch, seq_len, vocab_size]``
+       logits across both padded and packed (``enable_dynamic_batch_size``)
+       training and inference/recompute passes. Requires
+       ``actor.fsdp_config.strategy: fsdp2`` (reasoning/agentic actors only;
+       rejected on critic, embodied, SFT, and offline configs) and a model
+       exposing an unbiased ``get_output_embeddings()`` module without LoRA
+       wrapping, ``final_logit_softcapping``, or ``logit_scale``.
 
 **Model sub-section**
 
@@ -682,6 +714,12 @@ Used when ``actor.training_backend`` is ``fsdp``.
        transfers.
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2: re-shard parameters after the forward pass to save GPU memory.
+   * - ``actor.fsdp_config.activation_cpu_offload``
+     - Boolean, default ``false``. Offload large saved forward activations to a
+       pinned host slab pool during actor forward/backward passes (useful for
+       very long multimodal sequences). Tune the size threshold and slab cap
+       with ``activation_cpu_offload_min_bytes`` (default 1 MiB) and
+       ``activation_cpu_offload_slab_max_bytes`` (default 4 GiB).
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - Communicate/update only after the last micro-batch. Speeds up training at
        the cost of GPU memory.
@@ -704,6 +742,29 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Reduction dtype.
    * - ``actor.fsdp_config.mixed_precision.buffer_dtype``
      - Buffer dtype.
+   * - ``actor.fsdp_config.mixed_precision.fp32_modules``
+     - Optional list of dot-delimited ``nn.Module`` path names (default
+       ``null``, requires ``strategy: fsdp2``) kept in FP32 with AMP autocast
+       disabled and SDPA attention enabled (e.g., ``["model.visual"]`` for VLM
+       vision encoders). Unmatched targets or targets with tied weights
+       crossing the sharding boundary fail fast at wrap time.
+   * - ``actor.fsdp_config.mixed_precision.fp32_modules_tf32``
+     - Optional boolean (default ``null``). When explicitly set alongside
+       ``fp32_modules``, updates process-wide
+       ``torch.backends.cuda.matmul.allow_tf32`` and
+       ``torch.backends.cudnn.allow_tf32`` (``true`` keeps fast TF32 matmuls on
+       FP32 modules; ``false`` enforces strict IEEE FP32; ``null`` leaves
+       PyTorch's process defaults unchanged).
+   * - ``actor.fsdp_config.mixed_precision.fp32_residual``
+     - Boolean, default ``false`` (requires ``strategy: fsdp2``). Keeps the
+       text backbone's residual stream in FP32 while running linear projections
+       in ``param_dtype`` (e.g., BF16), scoping ``cast_forward_inputs=False``
+       to ``text_backbone`` FSDP2 units so non-text towers such as BF16 VLM
+       vision blocks continue casting inputs normally. Recommended VLM
+       precision recipe: ``strategy: fsdp2``, ``param_dtype: bf16``,
+       ``fp32_modules: ["model.visual"]``, ``fp32_modules_tf32: True``,
+       ``fp32_residual: True``, ``actor.use_fp32_head: True``, and
+       ``rollout.sync_fp32_modules: ["visual", "A_log"]``.
    * - ``actor.fsdp_config.amp_autocast.enabled``
      - Enable automatic mixed-precision (AMP) training.
    * - ``actor.fsdp_config.amp_autocast.precision``

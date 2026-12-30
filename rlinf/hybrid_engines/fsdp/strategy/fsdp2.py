@@ -33,6 +33,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
+    get_fp32_residual_text_modules,
     get_grad_norm,
     install_fp32_residual_stream,
 )
@@ -71,18 +72,17 @@ class FSDP2Strategy(FSDPStrategyBase):
         param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
         reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)
         fp32_residual = bool(mixed_precision_config.get("fp32_residual", False))
-        # Keep forward inputs uncast so the residual stream stays in FP32
-        # across FSDP2 layers while layernorm outputs cast to param_dtype.
-        cast_forward_inputs = (
-            False
-            if fp32_residual
-            else mixed_precision_config.get("cast_forward_inputs", True)
-        )
+        # Preserve configured cast_forward_inputs on non-text modules (such as
+        # BF16 VLM vision towers); text_backbone units receive
+        # cast_forward_inputs=False via residual_text_modules inside
+        # apply_fsdp2_to_model so the text residual stream stays in FP32.
+        cast_forward_inputs = mixed_precision_config.get("cast_forward_inputs", True)
         fp32_modules = normalize_fp32_modules(
             mixed_precision_config.get("fp32_modules", None),
             field_name="fsdp_config.mixed_precision.fp32_modules",
         )
         residual_fp32_norms: set[nn.Module] = set()
+        residual_text_modules: set[nn.Module] = set()
         if fp32_residual:
             residual_compute_dtype = param_dtype
             if residual_compute_dtype is None:
@@ -101,6 +101,7 @@ class FSDP2Strategy(FSDPStrategyBase):
                 compute_dtype=residual_compute_dtype,
                 fp32_modules=fp32_modules,
             )
+            residual_text_modules = get_fp32_residual_text_modules(model)
         fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
         if fp32_modules and fp32_modules_tf32 is not None:
             allow_tf32 = bool(fp32_modules_tf32)
@@ -149,6 +150,8 @@ class FSDP2Strategy(FSDPStrategyBase):
             fp32_modules=fp32_modules,
             fp32_mp_policy=fp32_mp_policy,
             residual_fp32_norms=residual_fp32_norms,
+            residual_text_modules=residual_text_modules,
+            fp32_residual=fp32_residual,
         )
 
         return fsdp2_model

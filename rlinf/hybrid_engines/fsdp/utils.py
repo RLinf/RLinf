@@ -632,8 +632,8 @@ def install_fp32_residual_stream(
     )
 
     builtin_norms: set[torch.nn.Module] = set()
+    text_backbone = _resolve_fp32_residual_backbone(inner)
     if compute_dtype != torch.float32:
-        text_backbone = _resolve_fp32_residual_backbone(inner)
         found_layer_norms = 0
         for submodule in text_backbone.modules():
             for norm_attr in _FP32_RESIDUAL_LAYER_NORM_ATTRS:
@@ -655,7 +655,13 @@ def install_fp32_residual_stream(
                     tagged_norms.append(norm_mod)
 
         # Cast the final language-model norm output back to compute_dtype so
-        # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight.
+        # lm_head and Fp32HeadLogProbs receive bf16 matching lm_head.weight,
+        # skipping only when both final_norm and lm_head are in fp32_modules.
+        get_head = getattr(module, "get_output_embeddings", None)
+        lm_head_mod = get_head() if callable(get_head) else None
+        lm_head_in_fp32 = isinstance(
+            lm_head_mod, torch.nn.Module
+        ) and _is_in_fp32_modules(lm_head_mod)
         found_final_norms = 0
         final_norm_parents = [text_backbone]
         if inner is not text_backbone:
@@ -666,7 +672,7 @@ def install_fp32_residual_stream(
                 if not isinstance(final_norm, torch.nn.Module):
                     continue
                 found_final_norms += 1
-                if _is_in_fp32_modules(final_norm):
+                if _is_in_fp32_modules(final_norm) and lm_head_in_fp32:
                     continue
                 if not getattr(final_norm, "_rlinf_fp32_residual_norm_hooked", False):
                     registered_handles.append(
@@ -716,11 +722,23 @@ def install_fp32_residual_stream(
             norm_mod
             for norm_mod in tagged_norms
             if isinstance(norm_mod, _FP32_RESIDUAL_BUILTIN_NORM_TYPES)
+            and not _is_in_fp32_modules(norm_mod)
         }
 
     module._rlinf_fp32_residual_installed = True
     module._rlinf_fp32_residual_builtin_norms = frozenset(builtin_norms)
+    module._rlinf_fp32_residual_text_backbone = text_backbone
     return builtin_norms
+
+
+def get_fp32_residual_text_modules(
+    module: torch.nn.Module,
+) -> set[torch.nn.Module]:
+    """Return the text-backbone submodule set managed by ``install_fp32_residual_stream``."""
+    text_backbone = getattr(module, "_rlinf_fp32_residual_text_backbone", None)
+    if isinstance(text_backbone, torch.nn.Module):
+        return set(text_backbone.modules())
+    return set()
 
 
 def apply_fsdp2_to_model(
@@ -733,6 +751,8 @@ def apply_fsdp2_to_model(
     fp32_modules: tuple[str, ...] = (),
     fp32_mp_policy: Optional[MixedPrecisionPolicy] = None,
     residual_fp32_norms: Optional[Iterable[torch.nn.Module]] = None,
+    residual_text_modules: Optional[Iterable[torch.nn.Module]] = None,
+    fp32_residual: bool = False,
 ):
     """
     FSDP2 version of module sharding application, corresponding to FSDP1's auto_wrap_policy logic
@@ -800,6 +820,7 @@ def apply_fsdp2_to_model(
     )
     matched_fp32_targets: set[str] = set()
     residual_fp32_norm_set = set(residual_fp32_norms or ())
+    residual_text_module_set = set(residual_text_modules or ())
 
     param_owners: dict[int, set[torch.nn.Module]] = {}
     non_fp32_config_ids: set[int] = set()
@@ -898,17 +919,56 @@ def apply_fsdp2_to_model(
         if residual_fp32_norm_set
         else None
     )
+    residual_text_mp_policy = (
+        MixedPrecisionPolicy(
+            param_dtype=mp_policy.param_dtype,
+            reduce_dtype=mp_policy.reduce_dtype,
+            output_dtype=mp_policy.output_dtype,
+            cast_forward_inputs=False,
+        )
+        if residual_text_module_set and mp_policy is not None
+        else None
+    )
+    nested_fp32_mp_policy = (
+        MixedPrecisionPolicy(
+            param_dtype=fp32_mp_policy.param_dtype,
+            reduce_dtype=fp32_mp_policy.reduce_dtype,
+            output_dtype=mp_policy.param_dtype,
+            cast_forward_inputs=fp32_mp_policy.cast_forward_inputs,
+        )
+        if (
+            fp32_mp_policy is not None
+            and not fp32_residual
+            and mp_policy is not None
+            and mp_policy.param_dtype is not None
+        )
+        else None
+    )
+    non_fp32_parent_names = {n for n, _, tag in modules_to_shard if tag != "fp32"}
 
     # named_modules() returns submodules outermost-first, but fully_shard should
     # be applied inside-out. Reversing ensures child modules are wrapped first,
     # so the parent only shards the remaining (non-wrapped) parameters.
     for name, submodule, module_type in reversed(modules_to_shard):
         if module_type == "fp32" and fp32_mp_policy is not None:
-            sub_mp_policy = fp32_mp_policy
+            is_nested_in_non_fp32 = any(
+                name.startswith(f"{parent_name}.")
+                for parent_name in non_fp32_parent_names
+            )
+            sub_mp_policy = (
+                nested_fp32_mp_policy
+                if is_nested_in_non_fp32 and nested_fp32_mp_policy is not None
+                else fp32_mp_policy
+            )
         elif (
             module_type == "fp32_residual_norm" and residual_norm_mp_policy is not None
         ):
             sub_mp_policy = residual_norm_mp_policy
+        elif (
+            residual_text_mp_policy is not None
+            and submodule in residual_text_module_set
+        ):
+            sub_mp_policy = residual_text_mp_policy
         else:
             sub_mp_policy = mp_policy
         fully_shard(

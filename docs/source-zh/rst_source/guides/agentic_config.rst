@@ -50,6 +50,7 @@ algorithm
 
     clip_ratio_low: null
     clip_ratio_high: null
+    grpo_std_floor: null
 
     sampling_params:
       max_new_tokens: ${subtract:${runner.seq_length}, ${data.max_prompt_length}}
@@ -73,6 +74,8 @@ algorithm
      - 在优化步之前对 rollout 样本进行打乱。
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 非对称 PPO 裁剪界；``null`` 时回退到 ``ratio_clip_eps``\ （见 :doc:`basic_config`）。
+   * - ``algorithm.grpo_std_floor``
+     - 可选非负浮点数（默认 ``null``）。在 GRPO 优势归一化除法前为组内奖励标准差设置下界，避免组内奖励近乎坍缩时放大噪声优势。配置加载时校验其必须为有限值且 ``>= 0``。
    * - ``algorithm.sampling_params.max_new_tokens``
      - 最大生成 token 数；由 ``runner.seq_length`` 与 ``data.max_prompt_length`` 计算得到。
    * - ``algorithm.sampling_params.min_new_tokens``
@@ -108,6 +111,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
+    sync_fp32_modules: null       # 仅 SGLang + FSDP actor 支持；例如 ["visual", "A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -159,6 +163,8 @@ rollout
      - 最大并发解码请求数。
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
+   * - ``rollout.sync_fp32_modules``
+     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。与按 ``nn.Module`` 路径匹配的 ``actor.fsdp_config.mixed_precision.fp32_modules`` 不同，此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数）。仅支持 ``rollout.rollout_backend: sglang`` 且 ``actor.training_backend: fsdp``。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -402,6 +408,9 @@ actor
       cpu_offload: False
       offload_pin_memory: False
       reshard_after_forward: True
+      activation_cpu_offload: False
+      activation_cpu_offload_min_bytes: 1048576
+      activation_cpu_offload_slab_max_bytes: 4294967296
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -414,6 +423,9 @@ actor
         param_dtype: ${actor.model.precision}
         reduce_dtype: ${actor.model.precision}
         buffer_dtype: ${actor.model.precision}
+        fp32_modules: null
+        fp32_modules_tf32: null
+        fp32_residual: False
 
       amp_autocast:
         enabled: False
@@ -448,6 +460,8 @@ actor
      - 计算并记录 FLOPs 以供性能分析。
    * - ``actor.seed``
      - 用于可复现性的全局随机种子。
+   * - ``actor.use_fp32_head``
+     - 布尔值，默认 ``false``。在训练与推理/重计算阶段（同时支持 padded 与 ``enable_dynamic_batch_size`` packed 模式）按块以 FP32 计算 LM head 对数概率与熵，避免实例化完整 ``[batch, seq_len, vocab_size]`` logits。要求 ``actor.fsdp_config.strategy: fsdp2``\ （仅支持 reasoning/agentic actor，critic、embodied、SFT 与 offline 配置将报错），且模型需暴露无 bias、未经 LoRA 包装且未启用 ``final_logit_softcapping`` / ``logit_scale`` 的 ``get_output_embeddings()`` 模块。
 
 **模型子节**
 
@@ -671,6 +685,8 @@ actor
      - FSDP2：使用固定（pinned）CPU 内存（仅当 ``cpu_offload`` 为 True）以加快传输。
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2：前向后重新分片参数以节省显存。
+   * - ``actor.fsdp_config.activation_cpu_offload``
+     - 布尔值，默认 ``false``。在 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（适用于超长多模态序列）。可通过 ``activation_cpu_offload_min_bytes``\ （默认 1 MiB）和 ``activation_cpu_offload_slab_max_bytes``\ （默认 4 GiB）调整卸载阈值与 slab 上限。
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - 仅在最后一个微批后进行通信/更新。以显存换训练速度。
    * - ``actor.fsdp_config.forward_prefetch``
@@ -689,6 +705,12 @@ actor
      - 规约数据类型。
    * - ``actor.fsdp_config.mixed_precision.buffer_dtype``
      - 缓冲区数据类型。
+   * - ``actor.fsdp_config.mixed_precision.fp32_modules``
+     - 可选的点分隔 ``nn.Module`` 路径列表（默认 ``null``，要求 ``strategy: fsdp2``），将匹配的子模块保持在 FP32 并禁用 AMP autocast、启用 SDPA 注意力（例如 VLM 视觉编码器配置 ``["model.visual"]``）。未命中任何子模块或存在跨分片边界共享（tied）权重时将在 wrap 阶段直接报错。
+   * - ``actor.fsdp_config.mixed_precision.fp32_modules_tf32``
+     - 可选布尔值（默认 ``null``）。与 ``fp32_modules`` 配合显式设置时，会修改进程级 ``torch.backends.cuda.matmul.allow_tf32`` 与 ``torch.backends.cudnn.allow_tf32``\ （``true`` 保留 FP32 模块的 TF32 加速；``false`` 强制严格 IEEE FP32；``null`` 保持 PyTorch 默认不变）。
+   * - ``actor.fsdp_config.mixed_precision.fp32_residual``
+     - 布尔值，默认 ``false``\ （要求 ``strategy: fsdp2``）。在保持线性层以 ``param_dtype``\ （如 BF16）计算的同时，将文本主干的残差流保持在 FP32；仅对 ``text_backbone`` 内的 FSDP2 单元设置 ``cast_forward_inputs=False``，非文本分支（如 BF16 VLM 视觉模块）继续正常转换输入。推荐 VLM 混合精度配置：``strategy: fsdp2``、``param_dtype: bf16``、``fp32_modules: ["model.visual"]``、``fp32_modules_tf32: True``、``fp32_residual: True``、``actor.use_fp32_head: True`` 与 ``rollout.sync_fp32_modules: ["visual", "A_log"]``。
    * - ``actor.fsdp_config.amp_autocast.enabled``
      - 启用自动混合精度（AMP）训练。
    * - ``actor.fsdp_config.amp_autocast.precision``

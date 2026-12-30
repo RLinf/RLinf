@@ -349,6 +349,53 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
+def _validate_sync_fp32_modules_cfg(
+    rollout_cfg: DictConfig | None,
+    actor_cfg: DictConfig | None = None,
+) -> None:
+    if rollout_cfg is None:
+        return
+    sync_fp32_modules = normalize_fp32_modules(
+        rollout_cfg.get("sync_fp32_modules", None),
+        field_name="rollout.sync_fp32_modules",
+    )
+    if not sync_fp32_modules:
+        return
+    rollout_backend = rollout_cfg.get("rollout_backend", "sglang")
+    if rollout_backend != "sglang":
+        raise ValueError(
+            "rollout.sync_fp32_modules is only supported with "
+            f"rollout.rollout_backend='sglang', got {rollout_backend!r}."
+        )
+    if actor_cfg is not None and actor_cfg.get("training_backend", None) not in (
+        None,
+        "fsdp",
+    ):
+        raise ValueError(
+            "rollout.sync_fp32_modules is only supported with "
+            "actor.training_backend='fsdp', got "
+            f"{actor_cfg.get('training_backend')!r}."
+        )
+
+
+def _validate_grpo_std_floor(algorithm_cfg: DictConfig | None) -> None:
+    if algorithm_cfg is None:
+        return
+    raw = algorithm_cfg.get("grpo_std_floor", None)
+    if raw is None:
+        return
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            "algorithm.grpo_std_floor must be a non-negative number or None, "
+            f"got {raw!r}."
+        )
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"algorithm.grpo_std_floor must be finite and >= 0, got {raw!r}."
+        )
+
+
 def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
@@ -411,14 +458,11 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
 
         cfg.disable_log_stats = cfg.get("disable_log_stats", False)
         cfg.detokenize = cfg.get("detokenize", False)
-        normalize_fp32_modules(
-            cfg.get("sync_fp32_modules", None),
-            field_name="rollout.sync_fp32_modules",
-        )
         cfg.rollout_backend = cfg.get("rollout_backend", "sglang")
         assert cfg.rollout_backend in SUPPORTED_ROLLOUT_BACKENDS, (
             f"rollout_backend must be one of {SUPPORTED_ROLLOUT_BACKENDS}."
         )
+        _validate_sync_fp32_modules_cfg(cfg, actor_cfg)
         cfg.sync_mtp = False
         qwen_megatron = (
             actor_cfg is not None
@@ -772,7 +816,7 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
-def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
+def validate_fsdp_cfg(cfg: DictConfig, *, allow_fp32_head: bool = True) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
@@ -960,6 +1004,11 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         use_fp32_head = cfg.get("use_fp32_head", False)
         if not isinstance(use_fp32_head, bool):
             raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
+        if use_fp32_head and not allow_fp32_head:
+            raise ValueError(
+                "use_fp32_head=True is only supported for FSDP2 reasoning/agentic "
+                "actor configs (not critic, embodied, SFT, or offline configs)."
+            )
         if use_fp32_head and cfg.fsdp_config.strategy != "fsdp2":
             raise ValueError(
                 "use_fp32_head=True requires fsdp_config.strategy='fsdp2', "
@@ -2143,6 +2192,7 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+    _validate_sync_fp32_modules_cfg(cfg.rollout, cfg.get("actor", None))
     if cfg.rollout.rollout_backend == "sglang":
         if cfg.rollout.get("sglang") is None:
             raise ValueError(
@@ -5327,6 +5377,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.runner.task_type!r}."
             )
     _validate_lm_head_chunk_size(cfg)
+    _validate_grpo_std_floor(cfg.get("algorithm", None))
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
             raise ValueError(
@@ -5429,7 +5480,10 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
-        cfg.actor = validate_fsdp_cfg(cfg.actor)
+        cfg.actor = validate_fsdp_cfg(
+            cfg.actor,
+            allow_fp32_head=cfg.runner.task_type in ("reasoning", "coding_online_rl"),
+        )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
@@ -5444,7 +5498,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 cfg.critic, cfg.rollout.model.model_path, hf_config=critic_hf_config
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
-            cfg.critic = validate_fsdp_cfg(cfg.critic)
+            cfg.critic = validate_fsdp_cfg(cfg.critic, allow_fp32_head=False)
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
