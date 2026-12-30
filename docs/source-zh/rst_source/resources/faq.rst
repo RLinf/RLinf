@@ -302,6 +302,25 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 
    * 改用 **osmesa** 渲染：在运行脚本中将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 设为 ``"osmesa"``。使用 CPU 渲染的 osmesa 速度通常比 EGL 慢约 10 倍。
 
+LIBERO 相机画面全黑
+~~~~~~~~~~~~~~~~~~~~
+
+**现象：** LIBERO 使用 EGL 渲染时，相机画面全黑或接近全黑，但仿真状态和奖励正常。
+
+**原因：** LIBERO 默认为每个环境启动一个子进程。在某些 GPU 和驱动组合下，多个进程同时在同一张 GPU 上用 EGL 渲染时，可能会出现黑帧。
+
+**修复：** 每张 GPU 只分配一个环境 worker，并在 YAML 配置中设置 ``use_subproc_vector_env: false``，让环境在 worker 进程内运行。训练期间还要评估时，两处都要设置。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+该模式在单个 worker 进程内依次推进各个环境，吞吐量可能下降。如果同一进程里的其他代码需要并发生成随机数，请使用 ``np.random.default_rng()`` 或将环境放到独立进程沙箱中运行。如需保留独立仿真子进程，可更换 GPU 驱动版本，或按上文说明改用 OSMesa 在 CPU 上渲染。
+
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~
 

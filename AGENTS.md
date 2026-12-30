@@ -58,7 +58,7 @@ python3 .agents/skills/docs/check.py
 - `rlinf/runners/` – training and evaluation loops, one per task family (embodied sync and async, reasoning, agent, SFT, offline RL).
 - `rlinf/algorithms/` – advantage, loss, and reward registries.
 - `rlinf/models/` – model builders (`register_model`, `get_model`); embodied policies live in `models/embodiment/`.
-- `rlinf/envs/` – `EnvRegistry` (`registry.py`), `EnvServer`/`EnvClient` (`serving/`), subprocess hosting & `BatchVectorEnv` (`process/`, `vector_env.py`), per-lease sandboxes (`sandbox/`), simulators in `sim/<name>/`, and real-world envs in `real/`.
+- `rlinf/envs/` – `EnvRegistry` (`registry.py`), `EnvServer`/`EnvClient` (`serving/`), `AgentEnv`/`@tool` (`agent_env.py`), MCP Streamable HTTP (`mcp.py`), subprocess hosting & `BatchVectorEnv` (`process/`, `vector_env.py`), sandboxes (`sandbox/`), simulators in `sim/<name>/`, and real-world envs in `real/`.
 - `rlinf/robotics/` – robots, parts, and adapters behind the real-world envs.
 - `rlinf/hybrid_engines/` – FSDP, Megatron, SGLang, and vLLM integration and weight syncing.
 - `rlinf/config.py` – `build_config`, `validate_cfg`, and `SupportedModel`.
@@ -93,6 +93,7 @@ Each extension point is a registry or an enum. Register the component, select it
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
 | Visual token estimator | `@register_image_token_estimator(*processor_types)` in `rlinf/utils/multimodal.py` | `preprocessor_config.json` `image_processor_type` / `processor_class` | `extending/openai_agent.rst` |
 | Simulator | `@register_env(name, batched=True, lazy=True)` in `rlinf/envs/sim/<name>/__init__.py` (auto-discovered by `EnvRegistry`, same API as out-of-tree plugins); optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
+| Agent env | Subclass `AgentEnv`, decorate tools with `@tool`, and register with `@register_env(name, sandbox=...)` | `env.train.env_type`, `env.eval.env_type`, `env.<split>.sandbox` | `extending/new_env.rst` |
 | Robot or real-world task | `rlinf/robotics/` and `rlinf/envs/real/`, with fakes in `tests/robot_mocks/` | `env_type: real` | `extending/new_robot.rst`, `extending/new_task.rst` |
 | Task family | a runner in `rlinf/runners/` and an entry script in `examples/` | entry script | `concepts/execution_flow.rst` |
 

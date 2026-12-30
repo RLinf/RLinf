@@ -309,6 +309,7 @@ class AsyncAgentRunner(AgentRunner):
         if self.global_steps >= self.max_steps:
             self._checkpoint_manager.close()
             self._stop_rollouts()
+            self._env_server.stop()
             self.metric_logger.finish()
             return
 
@@ -319,41 +320,48 @@ class AsyncAgentRunner(AgentRunner):
             ncols=620,
         )
 
-        self.run_timer.start_time()
+        try:
+            self.run_timer.start_time()
 
-        # First weight sync, with the version at the resume point. No
-        # pause/continue: neither the rollout serverless loop nor the
-        # session servers have started yet, so there is no generation to
-        # pause. Its timing is discarded so it does not add to the first
-        # step's.
-        self._sync_weights_for_instances(
-            version=self.global_steps, pause_generation=False
-        )
-        self.rollout_buffer.set_loaded_versions(self._rollout_loaded_versions).wait()
-        self._push_loaded_versions_to_session_servers()
-        self.timer.consume_durations()
+            # First weight sync, with the version at the resume point. No
+            # pause/continue: neither the rollout serverless loop nor the
+            # session servers have started yet, so there is no generation to
+            # pause. Its timing is discarded so it does not add to the first
+            # step's.
+            self._sync_weights_for_instances(
+                version=self.global_steps, pause_generation=False
+            )
+            self.rollout_buffer.set_loaded_versions(
+                self._rollout_loaded_versions
+            ).wait()
+            self._push_loaded_versions_to_session_servers()
+            self.timer.consume_durations()
 
-        # The session server keeps the rollout workers off the data
-        # plane: the engines serve the session servers over HTTP, so no
-        # rollout_serverless loop runs and the serve handles replace its
-        # handle in _wait_actor.
-        rollout_handle: Optional[Handle] = None
-        if self._session_server is None:
-            rollout_handle = self.rollout.rollout_serverless(
-                self.generate_input_channel, self.generate_output_channel
-            )
-        payload_channels = [
-            channel
-            for server_channels in self._session_payload_channels
-            for channel in server_channels
-        ]
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
+            # The session server keeps the rollout workers off the data
+            # plane: the engines serve the session servers over HTTP, so no
+            # rollout_serverless loop runs and the serve handles replace its
+            # handle in _wait_actor.
+            rollout_handle: Optional[Handle] = None
+            if self._session_server is None:
+                rollout_handle = self.rollout.rollout_serverless(
+                    self.generate_input_channel, self.generate_output_channel
+                )
+            payload_channels = [
+                channel
+                for server_channels in self._session_payload_channels
+                for channel in server_channels
+            ]
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
+        except BaseException:
+            self._env_server.stop()
+            global_pbar.close()
+            raise
 
         agent_handle: Optional[Handle] = None
         buffer_handle: Optional[Handle] = None
@@ -611,6 +619,7 @@ class AsyncAgentRunner(AgentRunner):
                     self._stop_rollouts()
                 except Exception as e:
                     logging.error(f"Stopping rollouts failed: {e}")
+            self._env_server.stop()
             for tool_worker in self.tool_workers:
                 try:
                     tool_worker.stop_server()

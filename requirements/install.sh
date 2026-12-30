@@ -3833,8 +3833,18 @@ install_embodied_sglang_runtime() {
 
 install_lerobot() {
     local index_args=()
+    # Keep diffusers/huggingface-hub compatible with the embodied extra's
+    # transformers<=4.57.6 pin when resolving LeRobot's unbounded deps.
+    local compat_pins=("diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0")
+    local arg
+    for arg in "$@"; do
+        if [ "$arg" = "--no-deps" ]; then
+            compat_pins=()
+            break
+        fi
+    done
     mapfile -t index_args < <(platform_index_args)
-    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" \
+    env -u UV_TORCH_BACKEND uv pip install "${index_args[@]}" "${compat_pins[@]}" \
         "git+${GITHUB_PREFIX}https://github.com/huggingface/lerobot.git@${LEROBOT_COMMIT}" "$@"
 }
 
@@ -4398,7 +4408,9 @@ install_robocasa365_env() {
     # LeRobot 0.1.0 used by other environments after installing RoboCasa.
     # OpenPI's optional offline data loader still imports lerobot.common;
     # PPO/eval do not use that loader, but SFT co-training needs an API update.
-    uv pip install -e "$robocasa_dir"
+    # Keep diffusers/huggingface-hub compatible with the embodied extra's
+    # transformers<=4.57.6 pin (lerobot==0.3.3 leaves both unbounded above).
+    uv pip install -e "$robocasa_dir" "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
     uv pip install --no-deps "robosuite @ git+${GITHUB_PREFIX}https://github.com/ARISE-Initiative/robosuite.git@master"
     # robosuite is installed without dependencies to preserve RoboCasa's
     # MuJoCo pin, so install its QP solver requirement explicitly.
@@ -4525,8 +4537,6 @@ install_arx5_env() {
     local requirements="$SCRIPT_DIR/embodied/envs/arx5.txt"
     uv pip install -r "$requirements"
     install_lerobot -r "$requirements"
-    # Resolve Diffusers/Hub against the Transformers pin from the embodied extra.
-    uv pip install "diffusers>=0.27.2,<0.40" "huggingface-hub>=0.34.0,<1.0"
     use_opencv_gui_wheel
 }
 

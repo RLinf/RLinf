@@ -48,11 +48,11 @@ RLinf separates package dependencies from runtime isolation with two orthogonal 
 
 **Dependency isolation (target Python virtual environment).** When simulator packages conflict with the training environment, RLinf launches the server process directly inside the target virtual environment and hands its URL straight to the client, so traffic never proxies through the caller process.
 
-**Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, determined by whether a sandbox is attached and whether the class subclasses ``SandboxedEnv`` or plain ``Env`` / ``VectorEnv``:
+**Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, determined by whether a sandbox is attached and whether the environment requests injected sandboxes or default hosted execution:
 
 - **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators with their own worker pool run directly inside the server process.
 - **Hosted inside a sandbox:** Plain ``Env`` and ``VectorEnv`` subclasses default to hosted mode; when a sandbox is attached, the server runs the entire environment inside a hosting sandbox (such as ``process``), providing child-process isolation, CPU/thread tuning, timeouts, and respawn offload without modifying environment code.
-- **Injected into an environment:** ``SandboxedEnv`` subclasses keep grading and episode logic on the trusted side while the server injects a sandbox handle—``local`` for trusted host commands inside a per-session working directory, or ``nono``, ``bwrap``, or ``container`` for untrusted agent execution.
+- **Injected into an environment:** Sandboxed and agent environments keep grading and episode logic on the trusted side while the server injects one or more named sandbox handles—``local`` for trusted host commands inside a per-session working directory, or ``nono``, ``bwrap``, or ``container`` for untrusted execution. Agent tasks can attach multiple sandboxes (such as an app container and a database container) allocated atomically, expose published ports as ``host:port`` endpoints, and serve tools over MCP Streamable HTTP on the same server URL.
 
 Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing, or if an environment is paired with an incompatible sandbox type.
 
@@ -115,12 +115,12 @@ Four lifecycle operations coordinate rollouts with training updates:
    * - Branching
      - Clone environment state or copy-on-write fork the workspace into ``n`` independent handles for grouped rollouts.
    * - Group cancellation
-     - Release every active instance belonging to one rollout group without interrupting other groups.
+     - Release every active instance belonging to one rollout group without interrupting other groups, terminating in-flight commands across all attached sandboxes.
 
 Where to Go Next
 ----------------
 
 - Read :doc:`http_transport` for transport negotiation and automatic shared-memory, IPC, and CCL upgrades.
 - Follow :doc:`../guides/env_server` to install isolated environments, configure virtual environments and sandboxes in YAML, and run resident servers.
-- Follow :doc:`../extending/new_env` to build a single-instance task, an injected-sandbox coding task, a multi-process CPU simulator, a native batched simulator, or an OpenEnv integration.
+- Follow :doc:`../extending/new_env` to build an agent environment (tools, sandboxes, MCP) or a batched simulator.
 - Follow :doc:`../extending/new_sandbox` to implement a custom sandbox isolation backend.

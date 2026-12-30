@@ -42,8 +42,9 @@ class LocalSandbox(LocalWorkspaceSandbox):
         *,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
+        ports: Mapping[str, int] | None = None,
     ) -> None:
-        super().__init__(env_vars=env_vars, warm_size=warm_size)
+        super().__init__(env_vars=env_vars, warm_size=warm_size, ports=ports)
 
     @classmethod
     def probe(cls) -> SandboxCapabilities:
