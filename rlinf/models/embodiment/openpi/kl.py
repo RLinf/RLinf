@@ -40,10 +40,8 @@ _SUPPORTED_LOSS_TYPES = ("actor", "actor_critic")
 _KL_CLIP_STAT_KEYS = (
     "_kl_clip_kl_sum",
     "_kl_clip_kl_count",
-    "_kl_clip_nonfinite_count",
+    "_kl_clip_scale_sum",
     "_kl_clip_valid_count",
-    "_kl_clip_tightened_count",
-    "_kl_clip_extra_count",
 )
 
 logger = get_logger()
@@ -503,7 +501,6 @@ class OpenPIKLClipper:
             target_kl, "algorithm.kl_clip_target"
         )
         self._totals: torch.Tensor | None = None
-        self._extra_count: float = 0.0
 
     def prepare_forward(
         self, forward_inputs: dict[str, Any] | None
@@ -566,16 +563,14 @@ class OpenPIKLClipper:
             conditional_kl, mask, self._target_kl
         )
         finite_mask = valid_mask & torch.isfinite(kl)
-        nonfinite_mask = valid_mask & ~finite_mask
         finite_kl = torch.where(finite_mask, kl, 0.0)
-        tightened = valid_mask & (scale < 1.0)
+        valid_scale = torch.where(valid_mask, scale, 0.0)
         batch_totals = torch.stack(
             (
                 finite_kl.sum(),
                 finite_mask.sum().float(),
-                nonfinite_mask.sum().float(),
+                valid_scale.sum(),
                 valid_mask.sum().float(),
-                tightened.sum().float(),
             )
         )
         self._totals = (
@@ -583,53 +578,38 @@ class OpenPIKLClipper:
         )
         return scale
 
-    def record_extra_count(self, extra_count: float | torch.Tensor) -> None:
-        """Accumulate the microbatch count of chunks clipped only by narrowed bounds."""
-        if isinstance(extra_count, torch.Tensor):
-            self._extra_count += float(extra_count.detach().item())
-        else:
-            self._extra_count += float(extra_count)
-
     def reduce_round_metrics(
         self, all_reduce_fn: Callable[..., dict[str, float]]
     ) -> dict[str, float]:
         """Sum-reduce per-chunk KL-clipping statistics across DP ranks."""
         if self._totals is None:
-            self._extra_count = 0.0
             return {}
         totals = self._totals.detach().cpu().tolist()
-        extra_count = self._extra_count
         self._totals = None
-        self._extra_count = 0.0
         stats = dict(
             zip(
                 _KL_CLIP_STAT_KEYS,
-                (*(float(x) for x in totals), extra_count),
+                (float(x) for x in totals),
                 strict=True,
             )
         )
         reduced = all_reduce_fn(stats, op=dist.ReduceOp.SUM)
-        kl_sum, kl_count, nonfinite, valid_count, tightened, extra = (
+        kl_sum, kl_count, scale_sum, valid_count = (
             reduced[key] for key in _KL_CLIP_STAT_KEYS
         )
-        nonfinite_fraction = nonfinite / valid_count if valid_count else 0.0
+        nonfinite = valid_count - kl_count
         if nonfinite > 0:
             logger.warning(
                 "openpi kl_clip: observed %.0f non-finite conditional KL sample(s) "
-                "out of %.0f valid chunk(s) (fraction=%.4f); NaN rows kept standard "
-                "clip bounds and +inf rows contracted to MIN_CLIP_SCALE=%.2f.",
+                "out of %.0f valid chunk(s); NaN rows kept standard clip bounds "
+                "and +inf rows contracted to MIN_CLIP_SCALE=%.2f.",
                 nonfinite,
                 valid_count,
-                nonfinite_fraction,
                 MIN_CLIP_SCALE,
             )
         return {
-            "actor/conditional_kl_mean": kl_sum / kl_count if kl_count else 0.0,
-            "actor/kl_clip_tightened_fraction": (
-                tightened / valid_count if valid_count else 0.0
-            ),
-            "actor/kl_clip_extra_fraction": extra / valid_count if valid_count else 0.0,
-            "actor/kl_clip_nonfinite_fraction": nonfinite_fraction,
+            "actor/kl_clip/kl": kl_sum / kl_count if kl_count else 0.0,
+            "actor/kl_clip/scale": scale_sum / valid_count if valid_count else 1.0,
         }
 
 

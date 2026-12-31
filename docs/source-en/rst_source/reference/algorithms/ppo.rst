@@ -152,10 +152,8 @@ Set a finite positive target in the training YAML (or pass ``+algorithm.kl_clip_
 
 Recorded metrics (logged under ``train/`` and aggregated across all valid chunks in the rollout update; see :doc:`Training Metrics <../metrics>`):
 
-- ``train/actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
-- ``train/actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
-- ``train/actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
-- ``train/actor/kl_clip_nonfinite_fraction``: Fraction of valid action chunks whose conditional KL was ``NaN`` or ``+inf``.
+- ``train/actor/kl_clip/kl``: Mean conditional KL across valid action chunks.
+- ``train/actor/kl_clip/scale``: Mean PPO clip scale across valid action chunks (``1.0`` means unnarrowed; values below ``1.0`` narrow clip bounds down to ``0.25``).
 
 This option only narrows clip bounds; it does not stop updates early or change the configured number of update epochs.
 

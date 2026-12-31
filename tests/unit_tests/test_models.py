@@ -12208,8 +12208,8 @@ def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
 
     kl_stop.end_round()
     clip_metrics = kl_clip.reduce_round_metrics(lambda d, op: d)
-    assert clip_metrics["actor/conditional_kl_mean"] == pytest.approx(0.0, abs=1e-5)
-    assert clip_metrics["actor/kl_clip_nonfinite_fraction"] == 0.0
+    assert clip_metrics["actor/kl_clip/kl"] == pytest.approx(0.0, abs=1e-5)
+    assert clip_metrics["actor/kl_clip/scale"] == pytest.approx(1.0)
 
     bad_inputs = {**clean_inputs, "chains": clean_inputs["chains"][:, :-1]}
     with pytest.raises(

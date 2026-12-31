@@ -1390,16 +1390,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         if kl_clip is not None:
             assert kl_old_mean is not None
-            loss_kwargs["clip_ratio_scale"] = kl_clip.compute_scale(
+            scale = kl_clip.compute_scale(
                 kl_old_mean,
                 output_dict.pop("transition_stats"),
                 loss_kwargs.get("loss_mask"),
                 valid_action_mask=loss_kwargs.get("valid_action_mask"),
             )
+            loss_kwargs["clip_ratio_low"] = float(loss_kwargs["clip_ratio_low"]) * scale
+            loss_kwargs["clip_ratio_high"] = (
+                float(loss_kwargs["clip_ratio_high"]) * scale
+            )
 
         loss, metrics_data = policy_loss(**loss_kwargs)
-        if kl_clip is not None:
-            kl_clip.record_extra_count(metrics_data.pop("actor/kl_clip_extra_count"))
         entropy_loss = torch.tensor(0.0, device=self.device)
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)

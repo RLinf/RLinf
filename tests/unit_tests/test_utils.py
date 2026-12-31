@@ -1305,13 +1305,14 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
         _, extracted_old_mean = clipper.prepare_forward(
             {KL_CLIP_TRANSITION_MEAN: old_mean}
         )
-        loss_kwargs["clip_ratio_scale"] = clipper.compute_scale(
+        scale = clipper.compute_scale(
             extracted_old_mean,
             {"mean": cur_mean, "std": torch.ones(n, 1)},
             loss_kwargs["loss_mask"],
         )
+        loss_kwargs["clip_ratio_low"] = float(loss_kwargs["clip_ratio_low"]) * scale
+        loss_kwargs["clip_ratio_high"] = float(loss_kwargs["clip_ratio_high"]) * scale
         loss, metrics = policy_loss(**loss_kwargs)
-        clipper.record_extra_count(metrics.pop("actor/kl_clip_extra_count"))
         return loss, metrics
 
     # 1. Tightened clipping, exact gradients, masked rows, and valid NaN/+inf KL rows.
@@ -1340,12 +1341,10 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
         logprobs.grad.flatten(),
         torch.tensor([0.0, -1.05, 0.0, 1.15, 0.0, 0.0, -1.15, 0.0]) / 8,
     )
-    assert metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
-    assert metrics["actor/kl_clip_tightened_fraction"] == pytest.approx(6 / 7)
-    assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(3 / 7)
-    assert metrics["actor/kl_clip_nonfinite_fraction"] == pytest.approx(2 / 7)
+    assert metrics["actor/kl_clip/kl"] == pytest.approx(0.2)
+    assert metrics["actor/kl_clip/scale"] == pytest.approx((5 * 0.5 + 1.0 + 0.25) / 7)
 
-    # 2. Dual-clip coexistence on negative-advantage rows (including direct loss check).
+    # 2. Dual-clip coexistence on negative-advantage rows.
     dual_clipper = OpenPIKLClipper(0.05)
     _, dual_metrics = _run_loss(
         dual_clipper,
@@ -1356,23 +1355,8 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
     )
     dual_metrics.update(dual_clipper.reduce_round_metrics(lambda d, op: d))
     assert dual_metrics["actor/dual_clip_fraction"] == pytest.approx(0.5)
-    assert dual_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
-    assert dual_metrics["actor/kl_clip_nonfinite_fraction"] == 0.0
-
-    from rlinf.algorithms.losses import compute_ppo_actor_loss
-
-    _, direct_metrics = compute_ppo_actor_loss(
-        logprobs=torch.tensor([4.0, 0.85, 0.85]).log(),
-        old_logprobs=torch.zeros(3),
-        clip_ratio_low=0.2,
-        clip_ratio_high=0.2,
-        advantages=torch.tensor([-1.0, -1.0, -1.0]),
-        loss_mask=torch.tensor([True, True, False]),
-        clip_ratio_c=3.0,
-        clip_ratio_scale=torch.tensor([0.5, 0.5, 0.5]),
-    )
-    assert direct_metrics["actor/dual_clip_fraction"].item() == pytest.approx(0.5)
-    assert direct_metrics["actor/kl_clip_extra_count"].item() == 1
+    assert dual_metrics["actor/kl_clip/kl"] == pytest.approx(0.2)
+    assert dual_metrics["actor/kl_clip/scale"] == pytest.approx(0.5)
 
     # 3. actor_critic with critic_warmup still emits KL-clip metrics without actor grads.
     ac_lp = torch.tensor([1.15, 1.05]).log().reshape(-1, 1, 1).requires_grad_()
@@ -1395,9 +1379,8 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
     assert ac_lp.grad is None or torch.all(ac_lp.grad == 0)
     assert ac_vals.grad is not None and torch.isfinite(ac_vals.grad).all()
     ac_metrics.update(ac_clipper.reduce_round_metrics(lambda d, op: d))
-    assert ac_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
-    assert ac_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
-    assert ac_metrics["actor/kl_clip_nonfinite_fraction"] == 0.0
+    assert ac_metrics["actor/kl_clip/kl"] == pytest.approx(0.2)
+    assert ac_metrics["actor/kl_clip/scale"] == pytest.approx(0.5)
 
     # 4. Empty mask zeroes loss/metrics; unequal valid counts use sample-weighted SUM reduction.
     empty_clipper = OpenPIKLClipper(0.05)
@@ -1410,10 +1393,8 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
     )
     assert empty_loss.item() == 0.0
     assert empty_clipper.reduce_round_metrics(lambda d, op: d) == {
-        "actor/conditional_kl_mean": 0.0,
-        "actor/kl_clip_tightened_fraction": 0.0,
-        "actor/kl_clip_extra_fraction": 0.0,
-        "actor/kl_clip_nonfinite_fraction": 0.0,
+        "actor/kl_clip/kl": 0.0,
+        "actor/kl_clip/scale": 1.0,
     }
 
     agg_clipper = OpenPIKLClipper(0.2)
@@ -1430,10 +1411,8 @@ def test_openpi_kl_clip_policy_loss_and_weighted_reduction(caplog):
         )
     stats = agg_clipper.reduce_round_metrics(lambda d, op: d)
     # Weighted mean: (0.5 + 0.1*3) / 4 = 0.2 (unweighted microbatch mean would be 0.3).
-    assert stats["actor/conditional_kl_mean"] == pytest.approx(0.2)
-    assert stats["actor/kl_clip_tightened_fraction"] == pytest.approx(1 / 4)
-    assert stats["actor/kl_clip_extra_fraction"] == pytest.approx(1 / 4)
-    assert stats["actor/kl_clip_nonfinite_fraction"] == 0.0
+    assert stats["actor/kl_clip/kl"] == pytest.approx(0.2)
+    assert stats["actor/kl_clip/scale"] == pytest.approx((math.sqrt(0.4) + 3.0) / 4)
 
     with pytest.raises(ValueError, match="requires rollout transition mean"):
         clipper.prepare_forward({"chains": torch.zeros(2, 2, 1)})
@@ -1516,7 +1495,6 @@ def test_kl_clip_actor_multi_epoch_flow():
 
     # Caller's forward_inputs retains KL-clip mean for later epochs while the model never sees it.
     assert KL_CLIP_TRANSITION_MEAN in micro_batch["forward_inputs"]
-    assert "actor/kl_clip_extra_count" not in metrics
     assert len(seen_actor_inputs) == 2
     assert all(call["return_transition_stats"] for call in seen_actor_inputs)
     assert all(
@@ -1525,10 +1503,8 @@ def test_kl_clip_actor_multi_epoch_flow():
 
     mean_metrics = {key: sum(val) / len(val) for key, val in metrics.items()}
     mean_metrics.update(actor_worker._kl_clip.reduce_round_metrics(lambda d, op: d))
-    assert mean_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
-    assert mean_metrics["actor/kl_clip_tightened_fraction"] == 1.0
-    assert mean_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
-    assert mean_metrics["actor/kl_clip_nonfinite_fraction"] == 0.0
+    assert mean_metrics["actor/kl_clip/kl"] == pytest.approx(0.2)
+    assert mean_metrics["actor/kl_clip/scale"] == pytest.approx(0.5)
 
 
 def _load_checkpoint_utils():
@@ -5009,9 +4985,6 @@ def test_update_kl_probe_masks_unexecuted_action_slots(monkeypatch):
     probe.end_round()
 
     # OpenPIKLClipper also masks padded slots in gaussian_transition_kl & valid_count.
-    import rlinf.algorithms.losses  # noqa: F401
-    from rlinf.algorithms.registry import policy_loss
-
     clipper = kl_mod.OpenPIKLClipper(target_kl=2.0)
     fwd_inputs, old_mean = clipper.prepare_forward(
         {kl_mod.KL_CLIP_TRANSITION_MEAN: torch.zeros(2, 2, 2)}
@@ -5032,9 +5005,9 @@ def test_update_kl_probe_masks_unexecuted_action_slots(monkeypatch):
     assert scale[0].item() == pytest.approx(1.0)
     assert scale[1].item() == pytest.approx(1.0)
     assert clipper._totals is not None
-    assert clipper._totals.tolist() == pytest.approx([2.0, 1.0, 0.0, 1.0, 0.0])
+    assert clipper._totals.tolist() == pytest.approx([2.0, 1.0, 1.0, 1.0])
 
-    # Tightened row with padded slot + empty row: extra_count counts only valid row 0.
+    # Tightened row with padded slot + empty row: scale tracks only valid row 0.
     tight_clipper = kl_mod.OpenPIKLClipper(target_kl=0.5)
     tight_scale = tight_clipper.compute_scale(
         old_mean,
@@ -5044,29 +5017,12 @@ def test_update_kl_probe_masks_unexecuted_action_slots(monkeypatch):
     )
     assert tight_scale[0].item() == pytest.approx(0.5)
     assert tight_scale[1].item() == pytest.approx(1.0)
-    _, metrics_data = policy_loss(
-        task_type="embodied",
-        loss_type="actor",
-        logprob_type="chunk_level",
-        reward_type="chunk_level",
-        single_action_dim=2,
-        logprobs=torch.tensor(
-            [[[math.log(1.15), 0.0], [999.0, 999.0]], [[50.0, 50.0], [50.0, 50.0]]]
-        ),
-        old_logprobs=torch.tensor(
-            [[[0.0, 0.0], [-999.0, -999.0]], [[0.0, 0.0], [0.0, 0.0]]]
-        ),
-        advantages=torch.tensor([[1.0], [1.0]]),
-        loss_mask=loss_mask,
-        valid_action_mask=valid_action_mask,
-        clip_ratio_low=0.2,
-        clip_ratio_high=0.2,
-        clip_ratio_scale=tight_scale,
-    )
-    tight_clipper.record_extra_count(metrics_data.pop("actor/kl_clip_extra_count"))
     assert tight_clipper._totals is not None
-    assert tight_clipper._totals.tolist() == pytest.approx([2.0, 1.0, 0.0, 1.0, 1.0])
-    assert tight_clipper._extra_count == pytest.approx(1.0)
+    assert tight_clipper._totals.tolist() == pytest.approx([2.0, 1.0, 0.5, 1.0])
+    assert tight_clipper.reduce_round_metrics(lambda d, op: d) == {
+        "actor/kl_clip/kl": pytest.approx(2.0),
+        "actor/kl_clip/scale": pytest.approx(0.5),
+    }
 
     with pytest.raises(ValueError, match="valid_action_mask shape"):
         clipper.compute_scale(
