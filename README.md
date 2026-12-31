@@ -33,6 +33,8 @@ RUA-R1 averaged **57.3** across nine simulation benchmarks, **37.6 points** abov
 | [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · step&nbsp;65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
 | [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · step&nbsp;200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
 
+> LIBERO / LIBERO-PRO · Up to **100 model turns** and **25,000 simulator steps** per episode. [Averages](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#evaluation-budget-and-timing)
+
 [Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint image similarity score (0–100). LIBERO measures in-domain performance, LIBERO-PRO tests unseen perturbations and RoboUniverse tests transfer to an unseen simulator.
 
 <details>

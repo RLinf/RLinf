@@ -33,6 +33,8 @@ Stage 1 使用 5 个仿真器，Stage 2 扩展到 7 个，共覆盖 13,890 个�
 | [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · 第&nbsp;65&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
 | [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · 第&nbsp;200&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
 
+> LIBERO / LIBERO-PRO · 每回合模型最多回复 **100 次**，仿真器最多执行 **25,000 步**。[实测均值](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#评测预算与耗时)
+
 [表 2](https://rua-r1.github.io/#results) 将八项成功率（%）和 ArkPaint 图像相似度（0–100）等权平均。LIBERO 评测域内表现，LIBERO-PRO 和 RoboUniverse 分别评测模型应对新扰动和新仿真器的能力。
 
 <details>
