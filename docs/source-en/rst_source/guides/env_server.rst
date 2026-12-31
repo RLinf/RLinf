@@ -62,19 +62,77 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
        total_num_envs: 8
        sandbox: dev_container
 
-Set ``isolate_device: true`` on a ``process`` sandbox (or under an environment's ``process`` block) when spreading multiple simulator instances across GPUs on one host so each child process sees only its assigned GPU and EGL device.
+For multi-sandbox agent tasks, enable networking and expose ports under ``sandboxes``, map roles with ``env.train.sandbox``, and place the environment server on dedicated CPU nodes with ``cluster.component_placement.env``:
 
-Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with the Python client.
+.. code-block:: yaml
 
-Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
+   cluster:
+     component_placement: {env: {node_group: sandbox_cpu, placement: all}}
+   sandboxes:
+     webapp:
+       type: container
+       image: "my-org/webapp:latest"
+       network: true
+       ports: {http: 8000}
+     postgres:
+       type: container
+       image: "postgres:16-alpine"
+       network: true
+       keep_entrypoint: true
+       ports: {pg: 5432}
+   env:
+     train:
+       env_type: fullstack_task
+       total_num_envs: 16
+       sandbox: {app: webapp, db: postgres}
 
-Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` under ``env_vars`` in the manifest so they take effect before launching an isolated interpreter; ``process.env_vars`` and ``process.cwd`` apply inside the child process before environment construction.
+Published ports bind host loopback by default; set ``publish_host`` to a container-routable address when one container connects to another through its published port.
 
-To attach custom server-side wrappers (outside any ``process`` sandbox so stateful wrappers survive offload respawns), add a ``wrappers`` list under the environment block with each wrapper's ``target`` and keyword arguments, or pass them directly to ``EnvClient.launch``.
+.. dropdown:: Service and VM-in-container options (readiness probes, devices, and background warm pools)
 
-Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Resident servers launched via ``rlinf env serve`` attach no wrappers unless enabled in config and report active wrappers in the startup banner and ``client.wrappers``.
+   For service daemons or VM-in-container workloads (such as OSWorld Docker-in-KVM), keep the image's default entrypoint, configure a ``tcp``, ``http``, or ``exec`` readiness probe, pass host devices or volumes, and enable background pre-warming so server startup does not block:
 
-To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
+   .. code-block:: yaml
+
+      sandboxes:
+        osworld_vm:
+          type: container
+          image: "happysixd/osworld-docker:latest"
+          network: true
+          keep_entrypoint: true
+          ports: {api: 5000, vnc: 8006}
+          devices: ["/dev/kvm"]
+          volumes:
+            - "/data/Ubuntu.qcow2:/System.qcow2:ro"
+          tmpfs: ["/storage:rw,size=8g"]
+          cap_add: ["NET_ADMIN"]
+          shm_size: "2g"
+          readiness_probe:
+            type: http
+            port: api
+            path: /screenshot
+          start_timeout_s: 60
+      env:
+        train:
+          env_type: osworld
+          total_num_envs: 16
+          warm_size: 8
+          warm_background: true
+          warm_concurrency: 8
+          sandbox: osworld_vm
+
+   On Docker-in-Docker or rootless clusters without delegated cgroup v2 controllers, set ``enforce_resource_limits: false`` on the container sandbox to omit ``--cpus``, ``--memory``, and ``--pids-limit``.
+
+.. dropdown:: Advanced YAML options (multi-GPU, process tuning, wrappers, and compression)
+
+   - **Multi-GPU child processes:** Set ``isolate_device: true`` on a ``process`` sandbox (or under the environment's ``process`` block) so each child process sees only its assigned GPU and EGL device.
+   - **Simulators with their own worker pool:** Single-scene CPU engines such as LIBERO, CALVIN, and RoboCasa manage their own workers and need no outer ``process`` sandbox; set ``process`` options directly under the environment block to tune thread caps, core affinity, or RPC timeouts.
+   - **Startup vs. child env vars:** Put interpreter-startup variables (such as ``PYTHONUTF8``) under ``env_vars`` in the manifest; put child-only variables under ``process.env_vars`` and ``process.cwd``.
+   - **Server-side wrappers:** Add a ``wrappers`` list under the environment block to run stateful wrappers outside any ``process`` sandbox (standard video, data-collection, and delay-sampler blocks convert automatically, and active wrappers appear in the startup banner and ``client.wrappers``).
+   - **Cross-cluster bandwidth:** Set ``env.train.transport_compression`` to ``lz4`` or ``zstd`` on low-bandwidth links; when only a single HTTP port is open across clusters, clients automatically fall back to single-port binary WebSocket streaming.
+   - **Heterogeneous multi-environment runs:** List named environments under ``env.train.envs.<name>`` (mixing managed servers and external endpoints freely), place each one independently with ``cluster.component_placement.env_<name>`` (falling back to ``env``), and serve a single entry standalone with ``rlinf env serve --config my_config.yaml --env-name <name>``.
+
+Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --config my_config.yaml --split eval`` and connect with ``env.train.endpoint`` or the Python client.
 
 Run a Resident Environment Server
 ---------------------------------
@@ -152,6 +210,73 @@ Exiting the ``with`` block releases the occupied instance and stops the managed 
 
 Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` with ``device=["cuda:0", "cuda:1"]`` to isolate per-instance GPUs in child processes, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server or head server. See :doc:`../reference/api/env` for aggregating shards and refreshing topology in Python, and :doc:`../extending/new_env` to build custom environments or parallelize a single-scene CPU simulator across worker processes.
 
+Serve Robot-Use Manipulation Environments
+-----------------------------------------
+
+RLinf includes a built-in tool-driven manipulation environment, ``robot_use_libero``, built on a shared structured tool interface for motion commands (move to pose, relative move, gripper control) and zero-step read-only sensor queries (pixel-to-3D projection and zoomed crop inspection) over ``/rpc``. Each episode runs inside a persistent child-process sandbox by default so MuJoCo OpenGL contexts stay isolated across workers, exposing front and wrist cameras without group pinning.
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
+
+   if __name__ == "__main__":
+       # LIBERO Robot-Use server with per-worker GPU/EGL isolation
+       libero_server = EnvServer.from_name(
+           "robot_use_libero",
+           num_envs=8,
+           device=["cuda:0", "cuda:1"],
+           sandbox=ProcessSandbox(isolate_device=True),
+           env_cfg={
+               "camera_height": 512,
+               "camera_width": 512,
+               "enable_depth_tools": True,
+               "enable_zoom_crop": True,
+           },
+       )
+       libero_server.start_background()
+       try:
+           # Drive one episode from EnvClient
+           with EnvClient(libero_server.url).sync() as client:
+               obs, info = client.reset(
+                   options={
+                       "task_suite_name": "libero_spatial",
+                       "task_id": 0,
+                       "trial_id": 0,
+                   }
+               )
+               pt_3d = client.query(
+                   {
+                       "tool": "pixel_to_3d",
+                       "points": [{"camera": "agentview", "u": 500, "v": 500}],
+                   }
+               )
+               obs, reward, terminated, truncated, info = client.step(
+                   {"tool": "set_gripper", "state": "open"}
+               )
+       finally:
+           libero_server.stop_background()
+
+Configuration keys for ``robot_use_libero``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Key
+     - Purpose and Default
+   * - ``camera_height`` / ``camera_width``
+     - RGB-D render resolution (default ``512`` x ``512``).
+   * - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+     - Episode settling options (defaults ``True``, ``10``, and ``7``).
+   * - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+     - Toggle ``pixel_to_3d`` depth rendering, ``zoom_crop`` queries, and coordinate-ruler overlays (all default ``True``).
+   * - ``reset(options=...)``
+     - Requires ``task_suite_name``, ``task_id``, and ``trial_id`` (optional ``source_suite`` and ``instruction``).
+
+.. note::
+
+   **Prerequisites:** LIBERO requires the ``libero`` package and its task datasets (see :doc:`../examples/embodied/libero`).
+
 Caveats
 -------
 
@@ -166,5 +291,5 @@ See Also
 
 - :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and unified sandbox boundary.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
-- :doc:`../extending/new_env` to add a custom Python task, injected-sandbox task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
+- :doc:`../extending/new_env` to build an agent environment (tools, sandboxes, MCP) or a batched simulator.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

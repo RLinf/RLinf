@@ -302,6 +302,49 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 
    * 改用 **osmesa** 渲染：在运行脚本中将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 设为 ``"osmesa"``。使用 CPU 渲染的 osmesa 速度通常比 EGL 慢约 10 倍。
 
+LIBERO 卡顿或相机画面全黑
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**现象：** LIBERO 使用 EGL 渲染时，重置环境或执行一步可能要等几分钟。即使仿真状态和奖励正常，相机画面也可能全黑或接近全黑。
+
+**原因：** 默认情况下，每个环境各用一个子进程渲染。在部分 GPU 上，多个进程同时用 EGL 渲染时可能卡住，也可能在读回图像后发现缓冲区没有更新。如果发生卡顿，检查子进程的调用栈是否停在 ``mjr_render`` 或 ``mjr_readPixels``\ 。
+
+**修复：** 标准版 LIBERO 使用 MuJoCo 渲染 RGB 图像或深度图时，可启用共享渲染。每个环境池由一个子进程渲染所有相机画面，物理仿真仍并行运行。训练用 ``train``\ ，单独评估用 ``eval``\ 。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+     eval:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+
+图像读回失败后，渲染器会重绘一次。再次失败时，报错信息会标明相机名和环境编号。可选的超时配置以秒为单位，限制每次调用子进程的等待时间。请给启动和重置留足时间。
+
+.. warning::
+
+   开启定期评估（\ ``runner.val_check_interval > 0``\ ）后，训练和评估各有一个环境池。只给训练池开启共享渲染，每个评估环境仍会各自启动 EGL 进程。如果两个池共用一张 GPU，即使都开启共享渲染，卡上仍有两个渲染进程。
+
+   可以把评估放到另一张 GPU 上，或关闭评估池的共享渲染，在 ``env.eval.process.env_vars`` 下将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 都设为 ``osmesa``\ 。
+
+如果两个环境池共用一个 worker，也可以关闭共享渲染，改用以下配置，让两个池在同一进程中运行。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+这种方式会依次推进各个环境，吞吐量可能下降。如果同一进程中的其他代码也在并发生成随机数，请用 ``np.random.default_rng()`` 或将环境放到独立的进程沙箱中运行。
+
+保持环境数量不变，检查两路相机画面并对比每步耗时。如果 EGL 仍然出错，按上文说明改用 OSMesa，并关闭共享渲染。
+
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~
 

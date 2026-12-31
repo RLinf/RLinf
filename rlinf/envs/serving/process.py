@@ -238,12 +238,7 @@ class IsolatedVenvProcess:
 
         async def _main() -> int:
             manifest = EnvManifest.from_dict(spec["manifest"])
-            sandbox_cfg = spec.get("sandbox")
-            sandbox = (
-                SandboxRegistry.from_config(sandbox_cfg)
-                if isinstance(sandbox_cfg, Mapping)
-                else None
-            )
+            sandbox = SandboxRegistry.deserialize_blueprints(spec.get("sandbox"))
             raw_env_cfg = spec.get("env_cfg")
             env_cfg = (
                 _EnvInspector.to_cfg_obj(raw_env_cfg)
@@ -276,6 +271,8 @@ class IsolatedVenvProcess:
                 sandbox=sandbox,
                 dir=spec["dir"],
                 warm_size=int(spec["warm_size"]),
+                warm_background=spec.get("warm_background", False),
+                warm_concurrency=spec.get("warm_concurrency"),
                 env_cfg=env_cfg,
                 compression=spec["compression"],
                 device=spec.get("device"),

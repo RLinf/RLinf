@@ -4433,3 +4433,210 @@ def test_scatter_at_last_valid_step_places_values_at_last_valid_index():
         4,
         0,
     )
+
+
+def test_libero_shared_renderer_and_in_process_config_validation(monkeypatch):
+    """LiberoEnv._init_env rejects invalid use_subproc_vector_env and shared_rendering combinations."""
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+    class _ConfigOnlyLiberoEnv(LiberoEnv):
+        def __init__(self, cfg, *, is_libero_mem: bool = False):
+            self.cfg = cfg
+            self.is_libero_mem = is_libero_mem
+
+    base_cfg = OmegaConf.create(
+        {
+            "use_subproc_vector_env": False,
+            "shared_rendering": False,
+            "init_params": {"renderer": "mujoco", "camera_segmentations": None},
+        }
+    )
+    env = _ConfigOnlyLiberoEnv(OmegaConf.create(OmegaConf.to_container(base_cfg)))
+    env.cfg.use_subproc_vector_env = "false"
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+        env._init_env()
+
+    env.cfg.use_subproc_vector_env = False
+    for invalid in ("false", 1, None):
+        env.cfg.shared_rendering = invalid
+        with pytest.raises(TypeError, match="shared_rendering"):
+            env._init_env()
+
+    env.cfg.shared_rendering = True
+    with pytest.raises(ValueError, match="use_subproc_vector_env"):
+        env._init_env()
+
+    env.cfg.use_subproc_vector_env = True
+    for variant in ("pro", "plus"):
+        monkeypatch.setenv("LIBERO_TYPE", variant)
+        with pytest.raises(ValueError, match="standard LIBERO"):
+            env._init_env()
+    monkeypatch.setenv("LIBERO_TYPE", "standard")
+    env.is_libero_mem = True
+    with pytest.raises(ValueError, match="standard LIBERO"):
+        env._init_env()
+
+    env.is_libero_mem = False
+    for renderer in ("nvisii", None):
+        env.cfg.init_params.renderer = renderer
+        with pytest.raises(ValueError, match=r"init_params\.renderer"):
+            env._init_env()
+
+    env.cfg.init_params.renderer = "mujoco"
+    env.cfg.init_params.camera_segmentations = "instance"
+    with pytest.raises(ValueError, match="camera_segmentations"):
+        env._init_env()
+
+
+def test_libero_in_process_batch_vector_env_concurrency_and_rollback(tmp_path):
+    """In-process BatchVectorEnv stays in-process, rolls back init failures, and isolates reconfigures."""
+    import multiprocessing
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rlinf.envs import BatchVectorEnv
+    from rlinf.envs.process import per_env
+
+    closed_log = tmp_path / "closed.log"
+
+    class _LocalSimWorker:
+        def __init__(self, slot: int, *, fail_init: bool = False):
+            if fail_init:
+                raise ValueError("invalid simulator")
+            self.slot = slot
+            self.seed_val = slot
+            self.state = slot
+
+        def seed(self, value: int):
+            self.seed_val = value
+            return [value]
+
+        def reset(self):
+            self.state = self.seed_val * 10
+            return self.state
+
+        def get_sim_state(self):
+            return {"pid": os.getpid(), "slot": self.slot, "seed": self.seed_val}
+
+        def reconfigure(self, *, seed: int, fail: bool = False):
+            if fail:
+                raise ValueError("invalid simulator")
+            self.seed_val = seed
+
+        def close(self):
+            with closed_log.open("a", encoding="utf-8") as handle:
+                handle.write(f"{self.seed_val}\n")
+
+    before_children = {proc.pid for proc in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="invalid simulator"):
+        BatchVectorEnv(
+            [
+                lambda: _LocalSimWorker(0),
+                lambda: _LocalSimWorker(1, fail_init=True),
+            ],
+            in_process=True,
+        )
+    assert closed_log.read_text(encoding="utf-8").splitlines() == ["0"]
+    assert {proc.pid for proc in multiprocessing.active_children()} == before_children
+
+    closed_log.unlink()
+    batches = [
+        BatchVectorEnv(
+            [lambda: _LocalSimWorker(0), lambda: _LocalSimWorker(1)], in_process=True
+        )
+        for _ in range(3)
+    ]
+    try:
+        assert all(b.in_process for b in batches)
+        assert {s["pid"] for b in batches for s in b.get_sim_state()} == {os.getpid()}
+        assert {
+            proc.pid for proc in multiprocessing.active_children()
+        } == before_children
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(lambda b: b.reset(), batches))
+        batches[0].seed(per_env([11, 12]))
+        assert batches[0].on([1, 0]).reset() == [120, 110]
+        with pytest.raises(ValueError, match="invalid simulator"):
+            batches[0][0].reconfigure(seed=13, fail=True)
+        assert batches[0][1].get_sim_state()["seed"] == 12
+        batches[0].close()
+        batches[0].close()
+    finally:
+        for batch in batches:
+            batch.close()
+
+
+def test_libero_shared_render_scenes_real_mujoco_and_readback_retry(monkeypatch):
+    """RenderScenes shares real MuJoCo offscreen contexts, resizes, and retries readback faults once."""
+    mujoco = pytest.importorskip("mujoco")
+    binding_utils = pytest.importorskip("robosuite.utils.binding_utils")
+    from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
+
+    xml_a = (
+        "<mujoco><worldbody>"
+        '<light pos="0 0 3"/>'
+        '<camera name="agentview" pos="0 -1.5 1.2" xyaxes="1 0 0 0 0.6 0.8"/>'
+        '<camera name="wrist" pos="0 -0.8 0.6" xyaxes="1 0 0 0 0.6 0.8"/>'
+        '<site name="s0" pos="0 0 0.3" size="0.05" rgba="0.1 0.2 0.3 1"/>'
+        '<geom name="box" type="box" size="0.15 0.15 0.15" rgba="0.8 0.2 0.2 1"/>'
+        "</worldbody></mujoco>"
+    )
+    xml_b = xml_a.replace("0.8 0.2 0.2 1", "0.2 0.8 0.2 1")
+
+    source = binding_utils.MjSim.from_xml_string(xml_a)
+    source.forward()
+    source.data.cam_xpos[0] = [0.1, -1.4, 1.1]
+    source.model.site_rgba[0, 3] = 1.0
+    first = capture_visuals(source)
+    source.data.cam_xpos[0] = [0.4, -1.2, 0.9]
+    source.model.site_rgba[0, 3] = 0.0
+    second = capture_visuals(source)
+
+    scenes = RenderScenes(-1, False, True)
+    try:
+        # Two slots sharing xml_a reuse one offscreen context with independent restored poses.
+        scenes.update({0: xml_a, 1: xml_a})
+        ctx_a = scenes.prepare(0, first)
+        np.testing.assert_allclose(ctx_a.sim.data.cam_xpos[0], [0.1, -1.4, 1.1])
+        assert ctx_a.sim.model.site_rgba[0, 3] == pytest.approx(1.0)
+        ctx_b = scenes.prepare(1, second)
+        assert ctx_b is ctx_a
+        np.testing.assert_allclose(ctx_b.sim.data.cam_xpos[0], [0.4, -1.2, 0.9])
+        assert ctx_b.sim.model.site_rgba[0, 3] == pytest.approx(0.0)
+
+        # RGB, depth, and offscreen framebuffer resize work against real MuJoCo.
+        rgb = scenes.render(0, first, "agentview", 32, 24, False)
+        assert rgb.shape == (24, 32, 3) and rgb.dtype == np.uint8
+        rgb_d, depth = scenes.render(1, second, "wrist", 40, 28, True)
+        assert rgb_d.shape == (28, 40, 3) and depth.shape == (28, 40)
+
+        # Releasing the last slot for xml_a drops its cached context cleanly.
+        scenes.update({0: xml_b})
+        assert xml_a in scenes._contexts
+        scenes.update({1: xml_b})
+        assert xml_a not in scenes._contexts
+
+        # Fault-inject unwritten EGL readback on real mujoco.mjr_readPixels: 1 failure recovers, 2 raise.
+        orig_read = mujoco.mjr_readPixels
+        failures_remaining = {"count": 1}
+
+        def _flaky_read(rgb_buf, depth_buf, viewport, con):
+            if failures_remaining["count"] > 0:
+                failures_remaining["count"] -= 1
+                rgb_buf[-1] = 0
+                return
+            orig_read(rgb_buf, depth_buf, viewport, con)
+
+        monkeypatch.setattr(mujoco, "mjr_readPixels", _flaky_read)
+        recovered = scenes.render(0, first, "agentview", 24, 18, False)
+        assert recovered.shape == (18, 24, 3) and failures_remaining["count"] == 0
+
+        failures_remaining["count"] = 2
+        with pytest.raises(
+            RuntimeError, match="agentview.*slot 0.*failed readback twice"
+        ):
+            scenes.render(0, first, "agentview", 24, 18, False)
+    finally:
+        scenes.close()
+        scenes.close()
+        source.free()
