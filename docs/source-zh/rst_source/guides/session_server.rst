@@ -40,7 +40,7 @@ Agentic 任务启动校验要求满足以下条件：
    * - 配置项 / 依赖
      - 要求
    * - ``runner.async_mode`` 与 Actor
-     - ``True``，且 Actor 使用 Megatron 或 FSDP
+     - ``True``；分离部署支持 Megatron 或 FSDP Actor，共置部署需使用开启 ``offload_weight``、``offload_grad`` 与 ``offload_optimizer: true`` 的 Megatron Actor
    * - ``session_server.transport``
      - ``http``\ （Agentic 任务须为 ``http``；具身任务须为 ``channel``）
    * - ``rollout.router.enable``
@@ -48,11 +48,11 @@ Agentic 任务启动校验要求满足以下条件：
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``rollout.pause_mode``
-     - ``retract`` 或 ``in_place``\ （不支持 ``drain``）
+     - 分离部署支持 ``retract`` 或 ``in_place``；共置部署须为 ``retract``\ （均不支持 ``drain``）
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python 包
-     - 已安装 ``sglang_router``
+     - 已安装 ``sglang_router``\ （共置部署另需 ``sglang >= 0.5.12``）
 
 示例：Search-R1
 ~~~~~~~~~~~~~~~
@@ -68,11 +68,20 @@ Agentic 任务启动校验要求满足以下条件：
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-单机 8 卡运行（无需多节点 Ray 集群）可直接用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``\ （GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 SGLang Rollout 实例）：
+单机 8 卡运行无需搭建多节点 Ray 集群，可运行分离部署 FSDP2（GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 SGLang 实例）：
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
+
+或运行共置部署 Megatron（Megatron Actor 与 8 个 TP1 SGLang 实例分时共享 GPU 0–7，详见 :doc:`异步 Agent RL <async_agentic>`）：
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_coloc_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
@@ -242,6 +251,8 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
      - 设置 ``session_server.disk_offload.dir`` 后，单步写入磁盘的字节数与落盘数据块数。
    * - ``offloaded_disk_bytes``、``offloaded_groups_active``
      - 磁盘上实时占用的字节数与活跃落盘组文件数；缓冲排空后两者均应归零。
+   * - ``colocate_retracted_forwards``
+     - 共置异步训练切换到训练前，超过 ``rollout.colocate_drain_timeout_s`` 仍未结束并退回 CPU 暂存的生成请求数。
 
 配置与限制
 ~~~~~~~~~~
@@ -282,6 +293,9 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``generate_timeout_s``
         - ``600``
         - 单次转发超时（含权重同步暂停）；超时终止训练。
+      * - ``colocate_max_pause_s``
+        - ``1800``
+        - 共置异步训练在 GPU 训练暂停生成期间，为客户端与 Router 转发链路额外增加的 HTTP 超时秒数。
       * - ``max_concurrent_requests``
         - ``null``
         - 具身 SGLang 任务的单 server 编码与后端 HTTP 并发上限（``>= 1``；设为 ``null`` 时按 rollout worker 数量与数据并行度自动计算，至少为 2）。Agentic 任务不使用此项，并发由 ``rollout_buffer.max_inflight_groups`` 控制。
@@ -374,8 +388,8 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - ``min_load``
         - ``manual`` 为新组选择引擎的策略。
       * - ``request_timeout_secs``
-        - ``1800``\ （Agentic）/ ``600``\ （具身）
-        - Router 请求超时（须 ``>=`` 所有 generate 超时）。
+        - ``1800``\ （Agentic；共置部署自动不低于 ``generate_timeout_s + colocate_max_pause_s``）/ ``600``\ （具身）
+        - Router 请求超时（须覆盖所有 generate 超时，共置异步部署下还须一并覆盖 ``session_server.colocate_max_pause_s``）。
       * - ``max_idle_secs``
         - ``600``
         - 组最后一次请求后，Router 保留组与引擎绑定关系的时长。

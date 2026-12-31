@@ -203,6 +203,7 @@ class Scheduler(_Scheduler):
         # resume needs, where weights are onloaded but kv and cuda_graph are
         # not. is_weight_offloaded above still gates the sync path.
         self.offloaded_tags: dict = dict.fromkeys(GPU_MEMORY_ALL_TYPES, False)
+        self._parked_requests: Optional[dict[str, Any]] = None
         self.weight_norm_dict = None
         self._sync_draft_model = None
         self._draft_static_state = None
@@ -271,6 +272,113 @@ class Scheduler(_Scheduler):
             f"{free_gpu_memory=:.2f} GiB, {total_gpu_memory=:.2f} GiB"
         )
 
+    @staticmethod
+    def _park_multimodal_state(req) -> None:
+        """Keep parked multimodal tensors on CPU and prevent multi-retract M-RoPE growth."""
+        mm = req.multimodal_inputs
+        if mm is None:
+            return
+        mrope = mm.mrope_positions
+        if isinstance(mrope, torch.Tensor):
+            prompt_len = len(req.origin_input_ids)
+            if mrope.ndim >= 2 and mrope.shape[1] > prompt_len:
+                mrope = mrope[:, :prompt_len]
+            if mrope.device.type != "cpu":
+                mrope = mrope.cpu()
+            mm.mrope_positions = mrope
+        for item in mm.mm_items:
+            if (
+                isinstance(item.feature, torch.Tensor)
+                and item.feature.device.type != "cpu"
+            ):
+                item.feature = item.feature.cpu()
+            if (
+                isinstance(item.precomputed_embeddings, torch.Tensor)
+                and item.precomputed_embeddings.device.type != "cpu"
+            ):
+                item.precomputed_embeddings = item.precomputed_embeddings.cpu()
+            for key, val in item.model_specific_data.items():
+                if isinstance(val, torch.Tensor) and val.device.type != "cpu":
+                    item.model_specific_data[key] = val.cpu()
+        if (
+            isinstance(mm.vision_position_ids, torch.Tensor)
+            and mm.vision_position_ids.device.type != "cpu"
+        ):
+            mm.vision_position_ids = mm.vision_position_ids.cpu()
+        if (
+            isinstance(mm.visible_frame_counts, torch.Tensor)
+            and mm.visible_frame_counts.device.type != "cpu"
+        ):
+            mm.visible_frame_counts = mm.visible_frame_counts.cpu()
+
+    def _clear_mm_embedding_cache(self) -> None:
+        if self.model_config.is_multimodal:
+            from sglang.srt.managers import mm_utils
+
+            if mm_utils.embedding_cache is not None:
+                mm_utils.embedding_cache.clear()
+
+    def _add_request_to_queue(self, req, is_retracted: bool = False):
+        if self._parked_requests is not None:
+            self._park_multimodal_state(req)
+            self._parked_requests[req.rid] = req
+        elif is_retracted:
+            super()._add_request_to_queue(req, is_retracted=True)
+        else:
+            super()._add_request_to_queue(req)
+
+    def _park_requests(self) -> None:
+        """Park unfinished retracted requests on CPU so the engine is fully idle before offload."""
+        from sglang.srt.managers.io_struct import PauseGenerationReqInput
+
+        if self._parked_requests is not None:
+            return
+        pre_chunked_req = self.chunked_req
+        self._parked_requests = {}
+        # 1. Retract active batches and drain any pending overlap-scheduler results.
+        super().pause_generation(PauseGenerationReqInput(mode="retract"))
+        if self.enable_overlap:
+            while self.result_queue:
+                batch, result = self.result_queue.popleft()
+                self.process_batch_result(batch, result)
+        # 2. Detach queued/chunked requests onto CPU and reset KV pool indices.
+        for req in self.waiting_queue:
+            if not req.finished():
+                self._parked_requests[req.rid] = req
+        for chunked in (self.chunked_req, pre_chunked_req):
+            if chunked is not None and not chunked.finished():
+                self._parked_requests[chunked.rid] = chunked
+        for req in self._parked_requests.values():
+            if not req.is_retracted or req.kv_allocated_len:
+                req.reset_for_retract()
+            req.req_pool_idx = None
+            if req.logprob_start_len >= len(req.origin_input_ids):
+                # Retained output logprobs must not be recomputed during re-prefill.
+                req.logprob_start_len = -1
+            self._park_multimodal_state(req)
+        # 3. Clear scheduler queues and flush Radix/KV cache before memory release.
+        self.waiting_queue.clear()
+        self.running_batch.filter_batch(keep_indices=[])
+        self.last_batch = self.cur_batch = self.chunked_req = None
+        self._chunked_req_scheduled_last_iter = False
+        self._clear_mm_embedding_cache()
+        self._rlinf_worker.torch_platform.synchronize()
+        if not self.flush_cache():
+            raise RuntimeError(
+                "Retraction left active GPU state "
+                f"(waiting={len(self.waiting_queue)}, "
+                f"running={len(self.running_batch.reqs)}); "
+                "refusing memory offload."
+            )
+
+    def _restore_requests(self) -> None:
+        """Restore parked requests after weights, KV cache, and CUDA graphs are onloaded."""
+        if self._parked_requests is not None:
+            requests = list(self._parked_requests.values())
+            self._parked_requests = None
+            for req in requests:
+                self._add_request_to_queue(req, is_retracted=True)
+
     def resolve_memory_tags(self, recv_req):
         """Resolve a release/resume request's tags to a concrete set.
 
@@ -281,6 +389,12 @@ class Scheduler(_Scheduler):
         return set(recv_req.tags)
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+        if self._engine_paused:
+            if not self.is_fully_idle():
+                self._park_requests()
+            elif self._parked_requests is None:
+                self._parked_requests = {}
+                self._clear_mm_embedding_cache()
         requested_tags = self.resolve_memory_tags(recv_req)
         already_offloaded = {
             tag for tag in requested_tags if self.offloaded_tags.get(tag, False)
@@ -321,6 +435,8 @@ class Scheduler(_Scheduler):
             model = self.tp_worker.worker.model_runner.model
             model.load_state_dict(self.cpu_state_dict)
 
+        if not any(self.offloaded_tags.values()):
+            self._restore_requests()
         return result
 
     @staticmethod

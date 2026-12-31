@@ -3,12 +3,12 @@ Session Server Architecture
 
 The session server is RLinf's unified rollout data plane across both multi-turn agentic workflows and embodied SGLang workflows. For multi-turn agents, it fronts SGLang rollout servers over HTTP (``/generate`` and OpenAI-compatible ``/v1/chat/completions``), pins sibling trajectories to the same rollout server for KV prefix reuse, and stores heavy trajectory payloads locally on rollout nodes instead of routing them through the head node.
 
-Conceptually, the session server data plane is independent of execution scheduling and placement: a synchronous or collocated runner can share the same session server group and payload channels. Agentic training uses HTTP transport (``session_server.transport: http``) in the disaggregated asynchronous runner (``runner.async_mode: true``) with a Megatron or FSDP actor, which is the end-to-end flow shown below. Embodied SGLang evaluation and RL training reuse the same worker group over RLinf channels (``session_server.transport: channel``; see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`). To wire another runner into this data plane, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+The data plane is independent of scheduling and placement, so synchronous and custom runners can share the same session server group and payload channels (:ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`). Built-in agentic training uses ``session_server.transport: http`` in the asynchronous runner (``runner.async_mode: true``), either across disaggregated GPU groups (Megatron or FSDP actor) or on one time-shared GPU pool (Megatron actor). Embodied SGLang runs use ``session_server.transport: channel`` (:doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`).
 
 End-to-End Architecture
 -----------------------
 
-In RLinf's built-in asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights. The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
+In a disaggregated asynchronous setup, actor training and rollout generation run on disjoint GPU groups so sampling continues while the actor updates weights (collocated runs keep the same three planes on one time-shared GPU pool). The head node schedules groups (**control plane**), rollout nodes handle inference, multi-turn or embodied interaction, and local payload storage (**unified data plane**), and actor nodes fetch payloads and update weights (**training plane**).
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_en.svg
    :align: center
@@ -65,7 +65,7 @@ The runner, rollout buffer, session server, payload channels, rollout servers, a
      - Wraps external tools or stateful sandboxes and environments in isolated worker processes so I/O does not block generation.
    * - **Dataset & Config**
      - Required
-     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and assigns disjoint GPU placements for actor and rollout.
+     - Provides task prompts or initial states, enables ``runner.async_mode: true`` and ``session_server.enable: true``, sets ``agentloop.task_name``, and configures either disaggregated GPU placements or a collocated Megatron placement.
 
 The built-in configuration supports a Megatron or FSDP actor for multi-turn text and tool-calling agents. Multimodal agent training supports FSDP and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors with TITO ``input_ids + image_data`` forwarding and content-addressed ``/media/<sha256>`` URL caching through the shared SGLang router, while other Megatron models fail fast on multimodal payloads. See :doc:`Add an Agent <../extending/agents/index>` for the white-box and black-box code interfaces. When a workflow needs a different execution schedule, keep the same data plane and wire it into another runner as described next.
 
@@ -74,7 +74,7 @@ The built-in configuration supports a Megatron or FSDP actor for multi-turn text
 Reusing the Data Plane in Other Runners
 ---------------------------------------
 
-To run a different execution loop—such as a synchronous or collocated runner, a custom multi-stage schedule, or a stateful environment workflow with its own runner—wire the session server proxy (over HTTP or RLinf channels) and local payload channels directly into that runner.
+To run a different execution loop—such as a synchronous runner, a custom multi-stage schedule, or a stateful environment workflow with its own runner—wire the session server proxy (over HTTP or RLinf channels) and local payload channels directly into that runner.
 
 Any runner that drives the session server maintains two invariants:
 

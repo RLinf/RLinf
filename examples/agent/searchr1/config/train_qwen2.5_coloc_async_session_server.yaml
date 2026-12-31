@@ -1,0 +1,64 @@
+# Search-R1 (GRPO) training on Qwen2.5-3B-Instruct, collocated async runner,
+# with the unified SessionServer data plane on a single 8-GPU node.
+#
+# Layout (1 node, 8x 80GB GPUs):
+#   - actor (Megatron, DP=8) and rollout (8x TP1 SGLang servers) share GPUs 0-7
+#     via two-phase time-division multiplexing:
+#       Phase 1 (Rollout): oversampled in-flight groups generate concurrently
+#         through SessionServer + SGLangRouter (sticky per-group routing) while
+#         external search tool calls overlap on CPU.
+#       Phase 1 -> 2 switch: as soon as RolloutBuffer dispatches a full valid
+#         training batch, new prompt admission freezes, SessionServer closes
+#         its forwarding gate and drains active single-turn forwards up to
+#         rollout.colocate_drain_timeout_s (retracting & parking any stragglers
+#         on CPU), and SGLang offloads weights/KV cache/CUDA graphs.
+#       Phase 2 (Train): Megatron Actor trains on all 8 GPUs while in-flight
+#         search tool I/O and trajectory close/reward settlements continue in
+#         parallel on CPU.
+#       Phase 2 -> 1 switch: split-onload CUDA IPC weight sync updates SGLang
+#         to v_{t+1}, offloads Megatron, restores SGLang KV cache/CUDA graphs
+#         and any parked requests, and re-opens SessionServer forwarding and
+#         RolloutBuffer admission.
+#
+# Launch on a single 8-GPU node:
+#   rlinf train searchr1/train_qwen2.5_coloc_async_session_server \
+#     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+#     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+#     tools.search.server_addr=localhost:8000
+
+defaults:
+  - train_qwen2.5_async_session_server
+  - _self_
+
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-7
+    rollout,reward: 0-7
+
+
+runner:
+  experiment_name: searchr1-grpo-qwen2.5-3b-ins-coloc-async-session-server
+
+
+rollout:
+  gpu_memory_utilization: 0.55
+  pause_mode: retract
+  colocate_drain_timeout_s: 15.0
+  sglang:
+    enable_weights_cpu_backup: False
+
+
+session_server:
+  colocate_max_pause_s: 1800.0
+
+
+rollout_buffer:
+  colocate_prewarm_groups: 0

@@ -2383,21 +2383,53 @@ class TestSearchr1AsyncAdmissionCfg:
         ):
             return cfg_mod.validate_async_agent_cfg(cfg)
 
-    def test_collocated_placement_is_rejected(self):
-        """Async training requires the actor and rollout on separate GPUs."""
+    def test_collocated_placement_requires_session_server_and_auto_is_rejected(self):
+        """Collocated async requires session_server.enable=True + Megatron offloads; AUTO is rejected."""
         import rlinf.config as cfg_mod
 
-        placement = MagicMock()
-        placement.is_collocated = True
-        placement.is_disaggregated = False
-        placement.placement_mode = PlacementMode.COLLOCATED
+        coloc_placement = MagicMock()
+        coloc_placement.is_collocated = True
+        coloc_placement.is_disaggregated = False
+        coloc_placement.actor_dp_size = 4
+        coloc_placement.rollout_num_model_instances = 2
+        coloc_placement.placement_mode = PlacementMode.COLLOCATED
         with (
             mock.patch.object(cfg_mod, "Cluster"),
             mock.patch.object(
-                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+                cfg_mod,
+                "ModelParallelComponentPlacement",
+                return_value=coloc_placement,
             ),
         ):
-            with pytest.raises(ValueError, match="disaggregated placement.*COLLOCATED"):
+            with pytest.raises(ValueError, match="session_server.enable=True"):
+                cfg_mod.validate_async_agent_cfg(self._make_cfg())
+
+            valid_coloc = self._make_cfg(
+                **{
+                    "actor.training_backend": "megatron",
+                    "actor.offload_weight": True,
+                    "actor.offload_grad": True,
+                    "actor.offload_optimizer": True,
+                    "session_server.enable": True,
+                }
+            )
+            validated = cfg_mod.validate_async_agent_cfg(valid_coloc)
+            assert validated.rollout.colocate_drain_timeout_s == 15.0
+            assert validated.rollout_buffer.colocate_prewarm_groups == 0
+
+        auto_placement = MagicMock()
+        auto_placement.is_collocated = False
+        auto_placement.is_disaggregated = False
+        auto_placement.placement_mode = PlacementMode.AUTO
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=auto_placement
+            ),
+        ):
+            with pytest.raises(
+                ValueError, match="disaggregated or collocated placement.*AUTO"
+            ):
                 cfg_mod.validate_async_agent_cfg(self._make_cfg())
 
     def test_non_searchr1_async_task_fills_rollout_buffer_defaults(self):

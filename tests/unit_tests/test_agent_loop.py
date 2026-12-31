@@ -577,16 +577,20 @@ class TestGroupDiscarded:
 
 
 class TestRunnerConstruction:
-    """The runner's placement requirement at construction."""
+    """The runner's placement and session-server requirements at construction."""
 
-    def test_collocated_placement_rejected(self):
-        """A non-disaggregated placement fails construction."""
+    def test_unsupported_or_unconfigured_placement_rejected(self):
+        """Neither-disaggregated-nor-collocated placements and collocated without session_server fail construction."""
         pytest.importorskip("megatron.core")
         from omegaconf import DictConfig
 
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
 
-        placement = SimpleNamespace(is_disaggregated=False)
+        placement = SimpleNamespace(
+            is_disaggregated=False,
+            is_collocated=False,
+            placement_mode="AUTO",
+        )
         cfg = DictConfig({"algorithm": {"recompute_logprobs": False}})
         try:
             AsyncAgentRunner(
@@ -603,7 +607,251 @@ class TestRunnerConstruction:
             )
             raise AssertionError("expected construction to fail")
         except AssertionError as e:
-            assert "disaggregated" in str(e)
+            assert "disaggregated or collocated" in str(e)
+            assert "AUTO" in str(e)
+
+        coloc_placement = SimpleNamespace(
+            is_disaggregated=False,
+            is_collocated=True,
+            placement_mode="COLLOCATED",
+        )
+        try:
+            AsyncAgentRunner(
+                cfg,
+                coloc_placement,
+                train_dataset=None,
+                val_dataset=None,
+                rollout=None,
+                inference=None,
+                actor=None,
+                reward=None,
+                agent_loop=None,
+                rollout_buffer=object(),
+                session_server=None,
+            )
+            raise AssertionError("expected collocated without session_server to fail")
+        except AssertionError as e:
+            assert "session_server.enable=True" in str(e)
+
+        try:
+            AsyncAgentRunner(
+                cfg,
+                coloc_placement,
+                train_dataset=None,
+                val_dataset=None,
+                rollout=None,
+                inference=None,
+                actor=None,
+                reward=None,
+                agent_loop=None,
+                rollout_buffer=object(),
+                session_server=object(),
+                solid_rollouts={"judge": object()},
+            )
+            raise AssertionError("expected collocated with solid_rollouts to fail")
+        except AssertionError as e:
+            assert "found solid_rollouts=['judge']" in str(e)
+
+        from omegaconf import OmegaConf
+
+        from rlinf.runners.agent_runner import AgentRunner
+
+        init_cfg = OmegaConf.create(
+            {
+                "algorithm": {"recompute_logprobs": False},
+                "rollout": {
+                    "pause_mode": "retract",
+                    "colocate_drain_timeout_s": 9.5,
+                },
+                "rollout_buffer": {"colocate_prewarm_groups": 2},
+                "session_server": {"payload_shards": 1},
+            }
+        )
+
+        def _fake_super_init(self_runner, _cfg, placement_arg, *args, **kwargs):
+            self_runner.component_placement = placement_arg
+            self_runner.global_steps = 0
+
+        coloc_placement.rollout_num_model_instances = 2
+        with (
+            mock.patch.object(AgentRunner, "__init__", _fake_super_init),
+            mock.patch(
+                "rlinf.runners.async_agent_runner.Channel.create",
+                side_effect=lambda name: name,
+            ),
+        ):
+            constructed = AsyncAgentRunner(
+                init_cfg,
+                coloc_placement,
+                train_dataset=None,
+                val_dataset=None,
+                rollout=SimpleNamespace(get_size=lambda: 1),
+                inference=None,
+                actor=None,
+                reward=None,
+                agent_loop=None,
+                rollout_buffer=object(),
+                session_server=SimpleNamespace(get_size=lambda: 1),
+            )
+        assert constructed.is_collocated is True
+        assert constructed._colocate_drain_timeout_s == 9.5
+        assert constructed._colocate_prewarm_groups == 2
+        assert constructed._rollout_paused is False
+        assert constructed._rollout_loaded_versions == {0: 0, 1: 0}
+
+    def test_collocated_step_lifecycle_ordering(self):
+        """Collocated AsyncAgentRunner executes wait_data -> pause/offload -> train -> split-onload sync -> resume."""
+        pytest.importorskip("megatron.core")
+        import contextlib
+        from collections import defaultdict
+
+        from omegaconf import OmegaConf
+
+        from rlinf.runners.agent_runner import RunnerEnvServer
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        from rlinf.utils.runner_utils import CheckpointManager
+
+        assert AsyncAgentRunner.__doc__ is not None
+
+        class _NoopTimer:
+            def __call__(self, _name):
+                return contextlib.nullcontext()
+
+            def consume_durations(self):
+                return {}
+
+        trace: list[str] = []
+
+        def _rpc(label: str, ret=None):
+            def _call(*args, **kwargs):
+                trace.append(label)
+                return SimpleNamespace(
+                    wait=lambda: ret,
+                    done=lambda: True,
+                    consume_duration=lambda: 0.1,
+                )
+
+            return _call
+
+        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner.is_collocated = True
+        runner.pause_mode = "retract"
+        runner._rollout_paused = False
+        runner._colocate_drain_timeout_s = 15.0
+        runner._colocate_prewarm_groups = 0
+        runner._last_retracted_forwards = 0
+        runner._checkpoint_manager = CheckpointManager()
+        runner._env_server = RunnerEnvServer(OmegaConf.create({}), split="train")
+        runner.global_steps = 0
+        runner.max_steps = 2
+        runner.run_timer = SimpleNamespace(
+            start_time=lambda: None, is_finished=lambda: False
+        )
+        runner.timer = _NoopTimer()
+        runner._rollout_loaded_versions = {0: 0}
+        runner._session_payload_channels = []
+        runner._session_serve_handles = []
+        runner.solid_rollouts = {}
+        runner.tool_workers = []
+        runner.dataloader_channel = None
+        runner.agent_output_channel = None
+        runner.agent_metric_channel = None
+        runner.rollout_channel = None
+        runner.cfg = OmegaConf.create(
+            {
+                "runner": {"val_check_interval": -1, "save_interval": 1},
+                "algorithm": {"n_minibatches": 1},
+            }
+        )
+        runner.metric_logger = SimpleNamespace(
+            log=lambda *a, **kw: None, finish=lambda: None
+        )
+        runner._session_server = SimpleNamespace(
+            pause_forwarding=_rpc("ss.pause_forwarding", ret=[0]),
+            resume_forwarding=_rpc("ss.resume_forwarding"),
+            set_loaded_versions=_rpc("ss.set_loaded_versions"),
+            get_metrics=_rpc(
+                "ss.get_metrics",
+                ret=[
+                    {
+                        "session_server/forward_count": 1,
+                        "session_server/forward_time_total_s": 0.1,
+                    }
+                ],
+            ),
+            stop=_rpc("ss.stop"),
+        )
+        runner._session_router = SimpleNamespace(stop=_rpc("router.stop"))
+        runner.rollout = SimpleNamespace(
+            pause_generation=_rpc("rollout.pause_generation"),
+            offload_engine=_rpc("rollout.offload_engine"),
+            sync_model_from_actor=_rpc("rollout.sync_model_from_actor"),
+            onload_kv_cudagraph=_rpc("rollout.onload_kv_cudagraph"),
+            continue_generation=_rpc("rollout.continue_generation"),
+            stop=_rpc("rollout.stop"),
+        )
+        runner.actor = SimpleNamespace(
+            sync_model_to_rollout=_rpc("actor.sync_model_to_rollout"),
+            del_reshard_state_dict=_rpc("actor.del_reshard_state_dict"),
+            run_training=_rpc("actor.run_training", ret=[({}, [{}])]),
+        )
+        runner.rollout_buffer = SimpleNamespace(
+            run_continuously=_rpc("buf.run_continuously"),
+            release_batch=lambda version, wait_for_dispatch=False: (
+                trace.append(f"buf.release_batch(v={version},wait={wait_for_dispatch})")
+                or SimpleNamespace(wait=lambda: None, done=lambda: True)
+            ),
+            pause_admission=_rpc("buf.pause_admission"),
+            resume_admission=_rpc("buf.resume_admission"),
+            set_loaded_versions=_rpc("buf.set_loaded_versions"),
+            get_metrics=_rpc("buf.get_metrics", ret=[defaultdict(int)]),
+            stop=_rpc("buf.stop"),
+        )
+        runner.agent_loop = SimpleNamespace(
+            run_agentloop_rollout_continuously=_rpc("agent.run_continuously"),
+            pop_idle_stats=_rpc("agent.pop_idle_stats", ret=[]),
+            num_inflight_groups=_rpc("agent.num_inflight_groups", ret=[0]),
+            stop=_rpc("agent.stop"),
+        )
+        runner.get_agent_metrics = lambda: {}
+        runner._maybe_save_checkpoint = lambda save: (
+            trace.append("save_ckpt") if save else None
+        )
+        runner._stop_resident_workers = lambda *a: trace.append("stop_residents")
+        runner._stop_rollouts = lambda *a: trace.append("stop_rollouts")
+
+        runner.run()
+
+        s0_start = trace.index("buf.release_batch(v=0,wait=True)")
+        s1_start = trace.index("buf.release_batch(v=1,wait=True)")
+        step0 = trace[s0_start:s1_start]
+        assert step0[:13] == [
+            "buf.release_batch(v=0,wait=True)",
+            "buf.pause_admission",
+            "ss.pause_forwarding",
+            "rollout.pause_generation",
+            "rollout.offload_engine",
+            "actor.run_training",
+            "agent.pop_idle_stats",
+            "agent.num_inflight_groups",
+            "buf.get_metrics",
+            "save_ckpt",
+            "actor.sync_model_to_rollout",
+            "rollout.sync_model_from_actor",
+            "actor.del_reshard_state_dict",
+        ]
+        assert step0[13:19] == [
+            "rollout.onload_kv_cudagraph",
+            "rollout.continue_generation",
+            "ss.set_loaded_versions",
+            "buf.set_loaded_versions",
+            "ss.resume_forwarding",
+            "buf.resume_admission",
+        ]
+        step1 = trace[s1_start:]
+        assert "actor.run_training" in step1
+        assert "actor.sync_model_to_rollout" not in step1
+        assert "rollout.onload_kv_cudagraph" not in step1
 
 
 class TestSyncWeightsInstanceSubset:
