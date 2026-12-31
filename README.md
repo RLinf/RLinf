@@ -48,6 +48,7 @@ That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv`
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports asynchronous GRPO training of Qwen3.5-4B on [OSWorld](https://github.com/xlang-ai/OSWorld) Ubuntu desktop tasks, running the upstream OSWorld agent through the multimodal Session Server and managing Ubuntu KVM containers with the environment server. Doc: [OSWorld](https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/osworld.html).
 - [2026/12] 🔥 RLinf supports asynchronous and per-step checkpoint saving with automatic cleanup for reasoning and agent training on FSDP and Megatron. Doc: [Resume Training](https://rlinf.readthedocs.io/en/latest/rst_source/guides/resume.html).
 - [2026/12] 🔥 RLinf supports XProfiler profiling on Kunlunxin XPU (the `xprofiler` backend of `cluster.profiling`), and documents Kunlunxin training and profiling for OpenVLA, OpenVLA-OFT, GR00T, and π₀/π₀.₅. Doc: [Profiling](https://rlinf.readthedocs.io/en/latest/rst_source/guides/profile.html).
 - [2026/12] 🔥 RLinf adds EXPO-FT, an off-policy RL algorithm for frozen VLA policies: the VLA samples action-chunk candidates, a residual actor applies bounded edits, and dual critics score them to pick the best. Ships with a ManiSkill EEF peg-preinsert task, collection and checkpoint-export toolkits, and 2-GPU async configs. Paper: [EXPO-FT](https://arxiv.org/abs/2605.25477). Docs: [EXPO-FT algorithm](https://rlinf.readthedocs.io/en/latest/rst_source/reference/algorithms/expo_ft.html), [FlexRLT example](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/flexrlt.html).
@@ -295,6 +296,11 @@ RLinf supports supervised fine-tuning (SFT), simulation RL, and real-world RL. T
                   <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/wideseek_r1/index.html">Qwen3-4B</a> ✅</li>
                 </ul>
               </li>
+            </ul>
+          </li>
+          <li><b>Computer-Use RL</b>
+            <ul style="margin-left: 0; padding-left: 16px;">
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/agentic/osworld.html">Qwen3.5-4B (OSWorld)</a> ✅</li>
             </ul>
           </li>
           <li><b>Geometric Reasoning RL</b>

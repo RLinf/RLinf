@@ -18,6 +18,12 @@ Agent 训练
 
       结合 RLinf 与 Continue IDE 插件的端到端代码补全在线强化学习流程。
 
+   .. grid-item-card:: OSWorld
+      :link: ../osworld
+      :link-type: doc
+
+      在 Ubuntu KVM 容器中做桌面 GUI 异步 RL，通过多模态 Session Server 直接运行上游 OSWorld Agent。
+
    .. grid-item-card:: rStar2
       :link: ../rstar2
       :link-type: doc
@@ -46,6 +52,7 @@ Agent 训练
 
    AgentLightning <../agentlightning_calc_x>
    Coding Online RL <../coding_online_rl>
+   OSWorld <../osworld>
    rStar2 <../rstar2>
    Search-R1 <../searchr1/index>
    WideSeek-R1 <../wideseek_r1/index>

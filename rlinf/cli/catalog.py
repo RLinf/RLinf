@@ -204,6 +204,15 @@ RUNNER_SPECS: dict[str, RunnerSpec] = {
         searchpath=(),
         inject_log_path=False,
     ),
+    "agent/osworld": RunnerSpec(
+        name="agent/osworld",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/osworld/train_osworld.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
 }
 
 
@@ -620,7 +629,7 @@ class RecipeCatalog:
 
     def _discover_agent_specs(self) -> list[RecipeSpec]:
         agent_sources: tuple[
-            tuple[str, str, Callable[[str], tuple[str, RecipeMode]]], ...
+            tuple[str, str, Callable[[str], tuple[str, RecipeMode] | None]], ...
         ] = (
             (
                 "searchr1",
@@ -660,12 +669,24 @@ class RecipeCatalog:
                 "examples/agent/agentlightning/calc_x/config",
                 lambda _s: ("agent/calc_x", RecipeMode.TRAIN),
             ),
+            (
+                "osworld",
+                "examples/agent/osworld/config",
+                lambda s: (
+                    ("agent/osworld", RecipeMode.TRAIN)
+                    if s.startswith("train_")
+                    else None
+                ),
+            ),
         )
         specs: list[RecipeSpec] = []
         for scope, config_rel, classify in agent_sources:
             cfg_dir = self.repo_root / config_rel
             for cfg_file in self._iter_yaml_files(cfg_dir):
-                runner_name, mode = classify(cfg_file.stem)
+                classified = classify(cfg_file.stem)
+                if classified is None:
+                    continue
+                runner_name, mode = classified
                 r_spec = RUNNER_SPECS[runner_name]
                 specs.append(
                     RecipeSpec(

@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持在 [OSWorld](https://github.com/xlang-ai/OSWorld) 的 Ubuntu 桌面任务上用异步 GRPO 训练 Qwen3.5-4B，通过多模态 Session Server 直接运行上游 OSWorld Agent，并用环境服务管理 Ubuntu KVM 容器。文档：[OSWorld](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/osworld.html)。
 - [2026/12] 🔥 RLinf 在推理与智能体训练中支持 checkpoint 异步保存、每步临时保存和旧文件自动清理，兼容 FSDP 与 Megatron 后端。文档：[断点续训](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/resume.html)。
 - [2026/12] 🔥 RLinf 支持在昆仑芯 XPU 上用 XProfiler 做性能剖析（`cluster.profiling` 的 `xprofiler` 后端），并补充昆仑芯上的 OpenVLA、OpenVLA-OFT、GR00T 与 π₀/π₀.₅ 训练及剖析文档。文档：[性能剖析](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/profile.html)。
 - [2026/12] 🔥 RLinf 新增 EXPO-FT 离策略强化学习算法：冻结的 VLA 采样候选动作块，actor 在限定范围内修正，再由双 critic 打分选优；配套 ManiSkill 末端预插入任务、数据采集与 checkpoint 导出工具，提供 2 卡异步训练配置。论文：[EXPO-FT](https://arxiv.org/abs/2605.25477)，文档：[EXPO-FT 算法](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/algorithms/expo_ft.html)、[FlexRLT 示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/flexrlt.html)。
@@ -295,6 +296,11 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
                   <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/wideseek_r1/index.html">Qwen3-4B</a> ✅</li>
                 </ul>
               </li>
+            </ul>
+          </li>
+          <li><b>计算机操作强化学习</b>
+            <ul style="margin-left: 0; padding-left: 16px;">
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/osworld.html">Qwen3.5-4B (OSWorld)</a> ✅</li>
             </ul>
           </li>
           <li><b>几何推理强化学习</b>

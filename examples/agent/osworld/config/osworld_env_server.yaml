@@ -1,0 +1,59 @@
+# Standalone OSWorld EnvServer configuration for dedicated KVM VM hosts.
+#
+# Launch on each VM node inside the OSWorld virtualenv:
+#   rlinf env serve \
+#     --config examples/agent/osworld/config/osworld_env_server.yaml \
+#     --split train \
+#     --host 0.0.0.0 \
+#     --port 18080
+#
+# Then pass the resulting URL(s) under `env.train.endpoint` in your training YAML.
+
+sandboxes:
+  osworld_vm:
+    type: container
+    image: "happysixd/osworld-docker:latest"
+    cpu: 2
+    memory_mb: 6144
+    pids_limit: 512
+    # Set enforce_resource_limits: false on DinD / rootless clusters without delegated cgroup v2.
+    network: true
+    keep_entrypoint: true
+    ports:
+      api: 5000
+      vnc: 8006
+      chromium: 9222
+      vlc: 8080
+    devices:
+      - "/dev/kvm"
+    volumes:
+      - "./osworld_vm/Ubuntu.qcow2:/System.qcow2:ro"
+    tmpfs:
+      - "/storage:rw,size=8g"
+    env_vars:
+      RAM_SIZE: "3.5G"
+      CPU_CORES: "2"
+      DISK_SIZE: "32G"
+      NETWORK: "user"
+      USER_PORTS: "5000,9222,8080"
+    readiness_probe:
+      type: http
+      port: api
+      path: /screenshot
+      expected_status: 200
+      interval_s: 1.0
+    start_timeout_s: 300.0
+
+env:
+  train:
+    env_type: osworld
+    total_num_envs: 36
+    warm_size: 12
+    warm_background: true
+    warm_concurrency: 8
+    sandbox: osworld_vm
+    osworld_repo: ./OSWorld
+    shared_url_cache_dir: null
+    setup_sleep_s: 5.0
+    eval_sleep_s: 3.0
+    step_pause_s: 2.0
