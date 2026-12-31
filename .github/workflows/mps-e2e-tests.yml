@@ -36,7 +36,7 @@ jobs:
           unset PYTHONPATH
           export RAY_ADDRESS=local
           set -o pipefail
-          mps=rlinf/scheduler/hardware/accelerators/nvidia_mps.py
+          mps=toolkits/auto_mps_tuning/nvidia_mps.py
           name="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           settings=$(.venv/bin/python "$mps" start --gpus 0 --name "$name")
           stop_mps() {

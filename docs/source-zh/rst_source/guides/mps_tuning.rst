@@ -10,7 +10,7 @@ NVIDIA MPS（Multi-Process Service）可以让仿真和推理在同一张 GPU �
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py start --gpus 0
+   python toolkits/auto_mps_tuning/nvidia_mps.py start --gpus 0
 
 记下启动命令输出的管道路径。多卡可写 ``--gpus 0,1``，省略 ``--gpus`` 会使用本机全部 GPU。
 
@@ -43,13 +43,13 @@ NVIDIA MPS（Multi-Process Service）可以让仿真和推理在同一张 GPU �
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py status
+   python toolkits/auto_mps_tuning/nvidia_mps.py status
 
 所有任务退出后再关闭服务。如果还有客户端连接，``stop`` 会列出进程号并保留服务。
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py stop
+   python toolkits/auto_mps_tuning/nvidia_mps.py stop
 
 自动调优（可选）
 ------------------

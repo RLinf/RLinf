@@ -41,17 +41,17 @@ os.environ.setdefault("REPO_PATH", str(_REPO_ROOT))
 os.environ.setdefault("EMBODIED_PATH", str(_REPO_ROOT / "examples" / "embodiment"))
 
 from rlinf.scheduler.cluster.utils import parse_rank_config  # noqa: E402
-from rlinf.scheduler.hardware.accelerators.nvidia_mps import (  # noqa: E402
+from rlinf.utils.logging import get_logger  # noqa: E402
+from toolkits.auto_mps_tuning import (  # noqa: E402
+    MEASURE_WINDOWS_ENV,
+    WARMUP_WINDOWS_ENV,
+)
+from toolkits.auto_mps_tuning.nvidia_mps import (  # noqa: E402
     attached_client_pids,
     check_mps_prerequisites,
     disabled_mps_environment,
     mps_control,
     start_mps,
-)
-from rlinf.utils.logging import get_logger  # noqa: E402
-from toolkits.auto_mps_tuning import (  # noqa: E402
-    MEASURE_WINDOWS_ENV,
-    WARMUP_WINDOWS_ENV,
 )
 from toolkits.auto_mps_tuning.probe import probe_inventory, probe_limits  # noqa: E402
 
@@ -472,7 +472,7 @@ def _format_recommendation(recommendation: dict[str, Any], path: Path) -> str:
     if recommendation["recommended_mps"]["enabled"]:
         gpus = ",".join(map(str, recommendation["gpu_indices"]))
         heading = (
-            f"python rlinf/scheduler/hardware/accelerators/nvidia_mps.py start --gpus {gpus}\n"
+            f"python toolkits/auto_mps_tuning/nvidia_mps.py start --gpus {gpus}\n"
             "Combine the reported pipe_directory with these settings in your training YAML:"
         )
     else:

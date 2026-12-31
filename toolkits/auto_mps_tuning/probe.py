@@ -90,10 +90,8 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> list[dict[str, 
                 raise subprocess.TimeoutExpired(command, 60)
             result = process.stdout.readline()
             if result and mps:
-                # Only the parent needs RLinf. The CUDA child stays dependency-free.
-                from rlinf.scheduler.hardware.accelerators.nvidia_mps import (
-                    wait_for_mps_clients,
-                )
+                # The standalone CUDA child does not import the package.
+                from .nvidia_mps import wait_for_mps_clients
 
                 wait_for_mps_clients(environment, {process.pid})
             _, stderr = process.communicate(timeout=60)
@@ -108,9 +106,7 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> list[dict[str, 
 
 def probe_inventory(devices: dict[str, str]) -> dict[str, Any]:
     """Read the native SM count for a homogeneous set of physical GPUs."""
-    from rlinf.scheduler.hardware.accelerators.nvidia_mps import (
-        disabled_mps_environment,
-    )
+    from .nvidia_mps import disabled_mps_environment
 
     probe_env = disabled_mps_environment()
     probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())

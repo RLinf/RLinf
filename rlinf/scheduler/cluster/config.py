@@ -23,8 +23,10 @@ if TYPE_CHECKING:
 
 from ..hardware import HardwareConfig, NodeHardwareConfig
 from ..hardware.accelerators.accelerator import AcceleratorManager, ProfileConfig
-from ..hardware.accelerators.nvidia_gpu import NsightConfig  # noqa: F401 – re-exported
-from ..hardware.accelerators.nvidia_mps import MPSConfig
+from ..hardware.accelerators.nvidia_gpu import (  # noqa: F401 – re-exported
+    MPSConfig,
+    NsightConfig,
+)
 from .utils import dataclass_arg_check, parse_rank_config
 
 

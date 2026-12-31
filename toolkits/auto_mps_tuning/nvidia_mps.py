@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Connect RLinf workers to MPS or manage a private NVIDIA MPS service."""
+"""Manage a private NVIDIA MPS service on the current node."""
 
 import argparse
 import logging
@@ -22,9 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from functools import cached_property
+from collections.abc import Sequence
 from pathlib import Path
 
 _MPS_CLIENT_POLL_INTERVAL_S = 0.1
@@ -52,106 +50,6 @@ def gpu_inventory() -> dict[int, tuple[str, str, str]]:
         index, uuid, capability, mig_mode = (field.strip() for field in line.split(","))
         available[int(index)] = (uuid, capability, mig_mode)
     return available
-
-
-@dataclass(frozen=True)
-class MPSConfig:
-    """Per-client thread limits for a node-local MPS pipe."""
-
-    pipe_directory: str
-    worker_groups: dict[str, int]
-
-    @classmethod
-    def parse(cls, raw: object) -> "MPSConfig | None":
-        """Normalize public cluster.mps options without starting a daemon."""
-        from omegaconf import ListConfig
-
-        if raw is None:
-            return None
-        if not isinstance(raw, Mapping):
-            raise ValueError("cluster.mps must be a mapping")
-        unknown = raw.keys() - {"enabled", "worker_groups", "pipe_directory"}
-        if unknown:
-            raise ValueError(f"Unknown cluster.mps keys: {sorted(unknown)}")
-        enabled = raw.get("enabled", True)
-        if not raw or enabled is False:
-            return None
-        if enabled is not True:
-            raise ValueError("cluster.mps.enabled must be a boolean")
-
-        groups = raw.get("worker_groups")
-        if isinstance(groups, (list, tuple, ListConfig)):
-            items = ((name, None) for name in groups)
-        elif isinstance(groups, Mapping):
-            items = groups.items()
-        else:
-            raise ValueError("cluster.mps.worker_groups must be a mapping or list")
-        quotas = {}
-        for name, cap in items:
-            if not isinstance(name, str) or not name.strip() or "${" in name:
-                raise ValueError(
-                    f"Expected a literal MPS worker group name, got {name!r}"
-                )
-            name = name.strip()
-            if name in quotas:
-                raise ValueError(f"Duplicate MPS worker group {name!r}")
-            if cap is None:
-                cap = 100
-            if type(cap) is not int or not 1 <= cap <= 100:
-                raise ValueError(
-                    f"cluster.mps.worker_groups[{name!r}] must be an int in [1, 100] or null"
-                )
-            quotas[name] = cap
-        if not quotas:
-            raise ValueError("cluster.mps.worker_groups must be non-empty")
-
-        pipe = raw.get("pipe_directory")
-        if not isinstance(pipe, str) or not Path(pipe).is_absolute():
-            raise ValueError(
-                "cluster.mps.pipe_directory must be an absolute path to an existing MPS service"
-            )
-        return cls(pipe, quotas)
-
-    @cached_property
-    def _device_uuids(self) -> dict[int, str]:
-        """Check the service and query physical device IDs once on first use."""
-        pipe = Path(self.pipe_directory)
-        try:
-            mps_control(_pipe_env(pipe), "get_server_list")
-        except (subprocess.SubprocessError, OSError) as error:
-            raise RuntimeError(f"Cannot reach NVIDIA MPS at {pipe}: {error}") from error
-        uuids = {index: uuid for index, (uuid, _, _) in gpu_inventory().items()}
-        # External daemons need no RLinf metadata.
-        if (pipe / _GPU_FILE).is_file():
-            allowed = set(_read_devices(pipe).values())
-            uuids = {i: uuid for i, uuid in uuids.items() if uuid in allowed}
-        return uuids
-
-    def worker_env(self, env_vars: Mapping[str, str]) -> dict[str, str]:
-        """Connect selected workers before CUDA starts, preserving physical placement."""
-        from .accelerator import AcceleratorType
-
-        group = env_vars["GROUP_NAME"]
-        if group not in self.worker_groups:
-            return {}
-        devices = env_vars.get("VISIBLE_DEVICES")
-        if env_vars["ACCELERATOR_TYPE"] != AcceleratorType.NV_GPU or not devices:
-            raise ValueError(
-                f"MPS worker group {group!r} requires NVIDIA GPU placement"
-            )
-        # The daemon can renumber a subset of GPUs. UUIDs keep the placement stable.
-        uuids = self._device_uuids
-        indices = [int(i) for i in devices.split(",")]
-        if set(indices).difference(uuids):
-            raise ValueError(
-                f"MPS worker group {group!r} needs GPUs {indices}, "
-                f"but {self.pipe_directory} covers {sorted(uuids)}"
-            )
-        return {
-            "CUDA_MPS_PIPE_DIRECTORY": self.pipe_directory,
-            "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(self.worker_groups[group]),
-            "CUDA_VISIBLE_DEVICES": ",".join(uuids[i] for i in indices),
-        }
 
 
 def _pipe_env(pipe: Path) -> dict[str, str]:

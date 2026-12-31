@@ -27,10 +27,8 @@ import yaml
 from omegaconf import OmegaConf
 
 from rlinf.scheduler.cluster.config import ClusterConfig
-from rlinf.scheduler.hardware.accelerators import nvidia_mps
-from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-from rlinf.scheduler.hardware.accelerators.nvidia_mps import MPSConfig
-from toolkits.auto_mps_tuning import tuning
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import MPSConfig, NvidiaGPUManager
+from toolkits.auto_mps_tuning import nvidia_mps, tuning
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -165,9 +163,8 @@ def test_external_mps_environment(monkeypatch):
 
     def query(command, **kwargs):
         if command[0] == "nvidia-smi":
-            return subprocess.CompletedProcess(
-                command, 0, "1, GPU-b, 8.0, Disabled\n3, GPU-d, 8.0, [N/A]\n"
-            )
+            assert "--query-gpu=index,uuid" in command
+            return subprocess.CompletedProcess(command, 0, "1, GPU-b\n3, GPU-d\n")
         assert command == ["nvidia-cuda-mps-control"]
         assert kwargs["input"] == "get_server_list\n"
         assert kwargs["env"]["CUDA_MPS_PIPE_DIRECTORY"] == "/tmp/service"
@@ -530,6 +527,8 @@ def mps_host(tmp_path, monkeypatch):
 
     def run(command, **kwargs):
         if command[0] == "nvidia-smi":
+            if "--query-gpu=index,uuid" in command:
+                return subprocess.CompletedProcess(command, 0, "0, GPU-a\n2, GPU-b\n")
             return subprocess.CompletedProcess(
                 command, 0, "0, GPU-a, 8.0, Disabled\n2, GPU-b, 8.0, [N/A]\n"
             )
@@ -563,6 +562,17 @@ def mps_host(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     return state
+
+
+def test_standalone_mps_cli(tmp_path):
+    """Service management must run without RLinf or installed Python packages."""
+    script = REPO_ROOT / "toolkits/auto_mps_tuning/nvidia_mps.py"
+    subprocess.run(
+        [sys.executable, "-I", "-S", str(script), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        check=True,
+    )
 
 
 def test_service_lifecycle(mps_host, tmp_path, capsys):
@@ -606,7 +616,8 @@ def test_service_pipe_and_tuning_yaml(mps_host, capsys):
         "recommended_pipeline_stage_num": 2,
     }
     text = tuning._format_recommendation(result, Path("recommendation.json"))
-    assert "pipe_directory:" not in text and "start --gpus 0" in text
+    assert "pipe_directory:" not in text
+    assert "python toolkits/auto_mps_tuning/nvidia_mps.py start --gpus 0" in text
     cfg = OmegaConf.merge(
         _base_cfg(), settings, yaml.safe_load(text.split(":\n", 1)[1])
     )

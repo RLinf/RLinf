@@ -14,7 +14,7 @@ uses GPU 0.
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py start --gpus 0
+   python toolkits/auto_mps_tuning/nvidia_mps.py start --gpus 0
 
 Copy the pipe directory printed by ``start``. Use ``--gpus 0,1`` for two
 GPUs or omit ``--gpus`` to use all GPUs on this node.
@@ -52,14 +52,14 @@ The service stays up between runs. Check which clients are connected.
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py status
+   python toolkits/auto_mps_tuning/nvidia_mps.py status
 
 Stop the service after the last job exits. If clients are still connected,
 ``stop`` lists their PIDs and leaves the service running.
 
 .. code-block:: bash
 
-   python rlinf/scheduler/hardware/accelerators/nvidia_mps.py stop
+   python toolkits/auto_mps_tuning/nvidia_mps.py stop
 
 Tune Quotas Offline (Optional)
 -------------------------------
