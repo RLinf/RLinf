@@ -1016,6 +1016,8 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
+        if self._cluster_cfg is not None and self._cluster_cfg.mps is not None:
+            runtime_env_vars.update(self._cluster_cfg.mps.worker_env(env_vars))
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment
