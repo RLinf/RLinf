@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from importlib import import_module
 from types import ModuleType
 from typing import TYPE_CHECKING, Union
 
 import numpy as np
-import torch
 
 from rlinf.utils.logging import get_logger
 
@@ -134,10 +134,41 @@ def quat2axisangle(quat: np.ndarray) -> np.ndarray:
     return (quat[:3] * 2.0 * math.acos(quat[3])) / den
 
 
+def _aggregated_libero_benchmark(
+    benchmark, benchmark_cls, name: str, suite_names: tuple[str, ...]
+):
+    """Build (or reuse cached) LIBERO benchmark keeping each task's source suite."""
+    cached = benchmark.BENCHMARK_MAPPING.get(name)
+    if cached is not None:
+        return cached
+    tasks = []
+    task_suite_names: list[str] = []
+    for suite_name in suite_names:
+        for task in benchmark.task_maps.get(suite_name, {}).values():
+            tasks.append(task)
+            task_suite_names.append(suite_name)
+
+    class AggregatedLibero(benchmark_cls):
+        def __init__(self, task_order_index=0):
+            super().__init__(task_order_index=task_order_index)
+            self.name = name
+            self._make_benchmark()
+
+        def _make_benchmark(self):
+            self.tasks = list(tasks)
+            self.n_tasks = len(self.tasks)
+            self.task_suite_names = list(task_suite_names)
+
+    benchmark.BENCHMARK_MAPPING[name] = AggregatedLibero
+    return AggregatedLibero
+
+
 def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     """
     Return the Benchmark class for a given name.
-    For "libero_130": return a dynamically aggregated class from all suites.
+    For "libero_130": return a dynamically aggregated class covering all 130 tasks across all suites.
+    For "libero_gso": return an aggregated class covering the 30 tasks in goal/spatial/object.
+    For "libero_all": return an aggregated class covering the 40 tasks in goal/spatial/object/10 (excluding libero_90).
     For others: delegate to the original LIBERO get_benchmark.
 
     Args:
@@ -150,6 +181,17 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     Benchmark = benchmark.Benchmark
 
     name = str(benchmark_name).lower()
+    grouped = {
+        "libero_gso": ("libero_goal", "libero_spatial", "libero_object"),
+        "libero_all": (
+            "libero_goal",
+            "libero_spatial",
+            "libero_object",
+            "libero_10",
+        ),
+    }
+    if name in grouped:
+        return _aggregated_libero_benchmark(benchmark, Benchmark, name, grouped[name])
     if name == "libero_mem" and name not in benchmark.BENCHMARK_MAPPING:
         raise ImportError(
             "task_suite_name='libero_mem' requires the LIBERO-Mem fork "
@@ -164,12 +206,14 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
 
     # Build aggregated task map once, preserving order and de-duplicating by task name
     aggregated_task_map: dict[str, benchmark.Task] = {}
+    aggregated_suite_names: list[str] = []
     suites = getattr(benchmark, "libero_suites", [])
     for suite_name in suites:
         suite_map = benchmark.task_maps.get(suite_name, {})
         for task_name, task in suite_map.items():
             if task_name not in aggregated_task_map:
                 aggregated_task_map[task_name] = task
+                aggregated_suite_names.append(suite_name)
 
     class LIBERO_ALL(Benchmark):
         def __init__(self, task_order_index=0):
@@ -178,9 +222,9 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
             self._make_benchmark()
 
         def _make_benchmark(self):
-            tasks = list(aggregated_task_map.values())
-            self.tasks = tasks
+            self.tasks = list(aggregated_task_map.values())
             self.n_tasks = len(self.tasks)
+            self.task_suite_names = list(aggregated_suite_names)
 
     # Register for discoverability/help
     benchmark.BENCHMARK_MAPPING["libero_130"] = LIBERO_ALL
@@ -247,8 +291,9 @@ def record_completed_episode_task_stats(
         return count_mask
 
     success = episode[success_key]
-    if isinstance(success, torch.Tensor):
-        success = success.cpu().numpy()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(success, torch_mod.Tensor):
+        success = success.detach().cpu().numpy()
     else:
         success = np.asarray(success)
 

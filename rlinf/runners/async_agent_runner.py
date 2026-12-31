@@ -238,19 +238,38 @@ class AsyncAgentRunner(AgentRunner):
         self,
         actor_handle: Handle,
         watched_handles: list[Handle],
+        *,
+        transient_handles: Optional[list[Handle]] = None,
     ):
         """Wait for the actor while watching the resident loops for death.
 
         If the agent loop or a rollout serverless loop exits (normally or
         with an error) while the actor is still waiting for data, the actor
         would hang forever - poll them and surface the failure immediately.
+        ``transient_handles`` (such as ``release_batch``) are expected to finish
+        normally; their exceptions are surfaced immediately via ``wait()``.
         """
+        pending_transient = list(transient_handles or ())
         while not actor_handle.done():
             for handle in watched_handles:
                 if handle.done():
                     handle.wait()
+                    raise RuntimeError(
+                        f"Watched resident worker ({handle!r}) exited "
+                        "unexpectedly while waiting for actor training."
+                    )
+            still_running: list[Handle] = []
+            for handle in pending_transient:
+                if handle.done():
+                    handle.wait()
+                else:
+                    still_running.append(handle)
+            pending_transient = still_running
             time.sleep(0.1)
-        return actor_handle.wait()
+        result = actor_handle.wait()
+        for handle in pending_transient:
+            handle.wait()
+        return result
 
     def get_agent_metrics(self) -> dict:
         """Drain and aggregate the agent metrics accumulated since the last call.
@@ -301,9 +320,12 @@ class AsyncAgentRunner(AgentRunner):
             start_step=self.global_steps,
         ).wait()
 
+    def _load_dataloader_checkpoint(self):
+        """Override base dataloader restore: the buffer worker owns the live dataloader."""
+        self._load_buffer_checkpoint()
+
     def init_actor_critic_workers(self):
         super().init_actor_critic_workers()
-        self._load_buffer_checkpoint()
 
     def run(self):
         if self.global_steps >= self.max_steps:
@@ -382,9 +404,12 @@ class AsyncAgentRunner(AgentRunner):
             while self.global_steps < self.max_steps:
                 with self.timer("step"):
                     # The buffer worker releases the oldest finished
-                    # groups as soon as they form a batch; no need to
-                    # wait for the release to land.
-                    self.rollout_buffer.release_batch(version=self.global_steps)
+                    # groups as soon as they form a batch; poll its handle
+                    # inside _wait_actor so any drop-limit or channel error
+                    # surfaces immediately instead of stalling the actor.
+                    release_handle = self.rollout_buffer.release_batch(
+                        version=self.global_steps
+                    )
 
                     actor_handle: Handle = self.actor.run_training(
                         input_channel=self.rollout_channel,
@@ -403,7 +428,11 @@ class AsyncAgentRunner(AgentRunner):
                             buffer_handle,
                             *self._session_serve_handles,
                         ]
-                    metrics = self._wait_actor(actor_handle, watched_handles)
+                    metrics = self._wait_actor(
+                        actor_handle,
+                        watched_handles,
+                        transient_handles=[release_handle],
+                    )
                     actor_wait_time = time.perf_counter() - step_start
 
                     actor_rollout_metrics = metrics[0][0]
@@ -522,8 +551,11 @@ class AsyncAgentRunner(AgentRunner):
                 ]
                 for key, value in buffer_metrics.items():
                     # Per-reason drop counts arrive as dropped_{reason};
+                    # per-bucket quota gauges/counters arrive as task/{bucket}/*;
                     # the aggregate above already covered dropped_groups.
-                    if key.startswith("dropped_") and key != "dropped_groups":
+                    if (
+                        key.startswith("dropped_") and key != "dropped_groups"
+                    ) or key.startswith("task/"):
                         rollout_metrics[f"rollout/buffer/{key}"] = value
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]
@@ -622,7 +654,9 @@ class AsyncAgentRunner(AgentRunner):
             self._env_server.stop()
             for tool_worker in self.tool_workers:
                 try:
-                    tool_worker.stop_server()
+                    stop_handle = tool_worker.stop_server()
+                    if isinstance(stop_handle, Handle):
+                        stop_handle.wait()
                 except Exception as e:
                     logging.error(f"Stopping a tool server failed: {e}")
             try:

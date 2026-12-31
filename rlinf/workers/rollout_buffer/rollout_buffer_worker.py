@@ -15,12 +15,15 @@
 import asyncio
 import os
 import time
-from typing import Any, Optional
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Optional, Protocol, runtime_checkable
 
 import torch
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
-from torch.utils.data import Dataset, RandomSampler, SequentialSampler
+from torch.utils.data import Dataset, RandomSampler, SequentialSampler, Subset
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
@@ -36,6 +39,141 @@ from rlinf.workers.rollout.session_server.payload import payload_channel_for
 from rlinf.workers.rollout.session_server.payload_disk_store import (
     AsyncPayloadBlobCleaner,
 )
+
+_MULTI_BUCKET_CKPT_KEY = "_multi_bucket_v1"
+
+
+@runtime_checkable
+class _BucketedDataset(Protocol):
+    def get_bucket_indices(self, bucket_key: str) -> Mapping[str, list[int]]: ...
+
+
+@dataclass(frozen=True)
+class TaskQuota:
+    """Per-bucket concurrency and valid-group batch quota for RolloutBuffer."""
+
+    batch_groups: int
+    max_inflight_groups: int
+    max_ready_groups: int
+    # Lowest number of groups this bucket may contribute to a step batch. When it is
+    # below ``batch_groups``, other buckets holding extra ready groups fill the gap
+    # so a slow bucket no longer stalls every step. Defaults to ``batch_groups``.
+    min_batch_groups: Optional[int] = None
+
+    @property
+    def batch_floor(self) -> int:
+        return (
+            self.batch_groups
+            if self.min_batch_groups is None
+            else self.min_batch_groups
+        )
+
+
+def parse_task_quotas(
+    raw_quotas: Any,
+    *,
+    rollout_batch_size: int,
+    max_inflight_groups: int,
+    max_buffered_groups: int,
+) -> Optional[dict[str, TaskQuota]]:
+    """Validate and normalize ``rollout_buffer.task_quotas`` config mapping.
+
+    Returns ``None`` when ``raw_quotas`` is empty or ``None`` (single-task
+    mode). Otherwise enforces closed-loop batch-sum and deadlock-freedom
+    invariants across all configured buckets.
+    """
+    if raw_quotas is None:
+        return None
+    if isinstance(raw_quotas, DictConfig):
+        raw_quotas = OmegaConf.to_container(raw_quotas, resolve=True)
+    if not isinstance(raw_quotas, Mapping):
+        raise ValueError(
+            f"rollout_buffer.task_quotas must be a mapping or null, got {type(raw_quotas).__name__}."
+        )
+    if not raw_quotas:
+        return None
+
+    quotas: dict[str, TaskQuota] = {}
+    for raw_name, raw_entry in raw_quotas.items():
+        name = str(raw_name).strip()
+        if not name:
+            raise ValueError(
+                "rollout_buffer.task_quotas contains an empty bucket name."
+            )
+        if name in quotas:
+            raise ValueError(
+                f"rollout_buffer.task_quotas contains duplicate bucket name {name!r}."
+            )
+        if not isinstance(raw_entry, Mapping):
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}] must be a mapping, got {type(raw_entry).__name__}."
+            )
+        if "batch_groups" not in raw_entry or raw_entry["batch_groups"] is None:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].batch_groups is required."
+            )
+        if (
+            "max_inflight_groups" not in raw_entry
+            or raw_entry["max_inflight_groups"] is None
+        ):
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].max_inflight_groups is required."
+            )
+        batch_groups = int(raw_entry["batch_groups"])
+        bucket_inflight = int(raw_entry["max_inflight_groups"])
+        raw_ready = raw_entry.get("max_ready_groups", None)
+        max_ready = batch_groups if raw_ready is None else int(raw_ready)
+        if batch_groups < 1:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].batch_groups must be >= 1, "
+                f"got {batch_groups}."
+            )
+        if bucket_inflight < 1:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].max_inflight_groups must be >= 1, "
+                f"got {bucket_inflight}."
+            )
+        if max_ready < batch_groups:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].max_ready_groups ({max_ready}) "
+                f"must be >= batch_groups ({batch_groups})."
+            )
+        raw_min = raw_entry.get("min_batch_groups", None)
+        min_batch = batch_groups if raw_min is None else int(raw_min)
+        if not 1 <= min_batch <= batch_groups:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].min_batch_groups ({min_batch}) "
+                f"must be in [1, batch_groups={batch_groups}]."
+            )
+        quotas[name] = TaskQuota(
+            batch_groups=batch_groups,
+            max_inflight_groups=bucket_inflight,
+            max_ready_groups=max_ready,
+            min_batch_groups=min_batch,
+        )
+
+    total_batch_groups = sum(q.batch_groups for q in quotas.values())
+    if total_batch_groups != int(rollout_batch_size):
+        raise ValueError(
+            f"sum(rollout_buffer.task_quotas[*].batch_groups)={total_batch_groups} "
+            f"must equal data.rollout_batch_size={rollout_batch_size}."
+        )
+    max_single_inflight = max(q.max_inflight_groups for q in quotas.values())
+    if int(max_inflight_groups) < max_single_inflight:
+        raise ValueError(
+            f"rollout_buffer.max_inflight_groups ({max_inflight_groups}) must be >= "
+            f"max per-bucket max_inflight_groups ({max_single_inflight})."
+        )
+    min_global_buffered = sum(
+        q.max_ready_groups + q.max_inflight_groups for q in quotas.values()
+    )
+    if int(max_buffered_groups) < min_global_buffered:
+        raise ValueError(
+            f"rollout_buffer.max_buffered_groups ({max_buffered_groups}) must be >= "
+            f"sum(max_ready_groups + max_inflight_groups)={min_global_buffered} "
+            "across rollout_buffer.task_quotas to guarantee deadlock-free admission."
+        )
+    return quotas
 
 
 class RolloutBuffer:
@@ -67,8 +205,17 @@ class RolloutBuffer:
         self.rollout_batch_size = cfg.data.rollout_batch_size
         self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
+        self.task_bucket_key = str(
+            cfg.rollout_buffer.get("task_bucket_key", "env_name") or "env_name"
+        )
+        self.task_quotas: Optional[dict[str, TaskQuota]] = parse_task_quotas(
+            cfg.rollout_buffer.get("task_quotas", None),
+            rollout_batch_size=self.rollout_batch_size,
+            max_inflight_groups=self.max_inflight_groups,
+            max_buffered_groups=self.max_buffered_groups,
+        )
         # Per-task state, keyed by task name; a task's dict is created at
-        # its first issued group.
+        # its first issued group (or upfront for every configured quota bucket).
         self.tasks: dict[str, dict[str, Any]] = {}
         # Task name of every issued but not-yet-released group, so a
         # result, discard, or release finds the owning task without
@@ -79,6 +226,8 @@ class RolloutBuffer:
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
+        self._step_task_issued: dict[str, int] = {}
+        self._step_task_dropped: dict[str, int] = {}
         self._step_finished_groups = 0
         self._step_scored_groups = 0
         self._step_finished_trajectories = 0
@@ -114,7 +263,14 @@ class RolloutBuffer:
         # Version of the release request waiting for a full batch.
         self.pending_release_version: Optional[int] = None
         self.next_group_id = 0
-        self._build_dataloader(cfg, train_dataset)
+        self.dataloader: Optional[StatefulDataLoader] = None
+        self.bucket_dataloaders: dict[str, StatefulDataLoader] = {}
+        if self.task_quotas is not None:
+            for bucket_name in self.task_quotas:
+                self._task(bucket_name)
+            self._build_bucket_dataloaders(cfg, train_dataset)
+        else:
+            self._build_dataloader(cfg, train_dataset)
 
     def _task(self, task_name: Optional[str]) -> dict[str, Any]:
         """The per-task state dict, created at the task's first issued
@@ -181,6 +337,74 @@ class RolloutBuffer:
         )
         assert len(self.dataloader) >= 1, "Train dataloader is empty!"
 
+    def _partition_dataset_by_bucket(
+        self, train_dataset: Dataset
+    ) -> dict[str, list[int]]:
+        """Partition ``train_dataset`` indices by ``self.task_bucket_key``."""
+        if isinstance(train_dataset, _BucketedDataset):
+            raw = train_dataset.get_bucket_indices(self.task_bucket_key)
+            return {str(k).strip(): list(v) for k, v in raw.items()}
+
+        buckets: dict[str, list[int]] = {}
+        for i in range(len(train_dataset)):
+            item = train_dataset[i]
+            bucket: Optional[Any] = None
+            if isinstance(item, Mapping):
+                meta = item.get("meta")
+                if isinstance(meta, Mapping):
+                    bucket = meta.get(self.task_bucket_key)
+                if bucket is None:
+                    bucket = item.get(self.task_bucket_key, item.get("task_name"))
+            else:
+                meta = item.meta
+                if isinstance(meta, Mapping):
+                    bucket = meta.get(self.task_bucket_key)
+            if bucket is not None:
+                buckets.setdefault(str(bucket).strip(), []).append(i)
+        return buckets
+
+    def _build_bucket_dataloaders(self, cfg: DictConfig, train_dataset: Dataset):
+        """Create one independent ``StatefulDataLoader`` per quota bucket.
+
+        Keeping a separate iterator per bucket eliminates head-of-line blocking
+        when a fast bucket (e.g. LIBERO) reaches its ready/inflight cap while a
+        slower bucket (e.g. RoboDojo) still has admission capacity.
+        """
+        from rlinf.data.datasets.reasoning import collate_fn
+
+        assert self.task_quotas is not None
+        bucket_indices = self._partition_dataset_by_bucket(train_dataset)
+        missing = [name for name in self.task_quotas if not bucket_indices.get(name)]
+        if missing:
+            raise ValueError(
+                f"RolloutBuffer task_quotas bucket(s) {missing!r} have no matching "
+                f"samples in train_dataset (bucket_key={self.task_bucket_key!r}, "
+                f"discovered buckets={sorted(bucket_indices.keys())})."
+            )
+
+        base_seed = int(cfg.data.get("seed", 1))
+        max_gen_batches = int(cfg.algorithm.get("max_num_gen_batches", 1))
+        self.bucket_dataloaders = {}
+        for bucket_idx, (bucket_name, quota) in enumerate(self.task_quotas.items()):
+            subset = Subset(train_dataset, bucket_indices[bucket_name])
+            if cfg.data.shuffle:
+                generator = torch.Generator()
+                generator.manual_seed(base_seed + bucket_idx * 1009)
+                sampler = RandomSampler(data_source=subset, generator=generator)
+            else:
+                sampler = SequentialSampler(data_source=subset)
+            batch_size = max(1, min(len(subset), quota.batch_groups * max_gen_batches))
+            loader = StatefulDataLoader(
+                dataset=subset,
+                batch_size=batch_size,
+                num_workers=cfg.data.num_workers,
+                drop_last=False,
+                collate_fn=collate_fn,
+                sampler=sampler,
+            )
+            assert len(loader) >= 1, f"Dataloader for bucket {bucket_name!r} is empty!"
+            self.bucket_dataloaders[bucket_name] = loader
+
     def set_loaded_versions(self, versions: dict[int, int]):
         """Record the version each rollout instance has loaded.
 
@@ -205,6 +429,13 @@ class RolloutBuffer:
         """
         return self.max_inflight_groups
 
+    def _task_inflight(self, task_name: str) -> int:
+        task = self._task(task_name)
+        return task["num_issued_groups"] - task["num_finished_groups"]
+
+    def _task_buffered(self, task_name: str) -> int:
+        return len(self._task(task_name)["buffer"])
+
     def inflight_groups(self) -> int:
         """Issued groups whose results have not come back yet."""
         return sum(
@@ -214,6 +445,49 @@ class RolloutBuffer:
 
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
+
+    def can_admit_bucket(self, bucket: str) -> bool:
+        """Whether ``bucket`` has both global and per-bucket admission capacity."""
+        if self.inflight_groups() >= self._inflight_group_limit():
+            return False
+        if self.inflight_groups() + self._buffered_groups() >= self.max_buffered_groups:
+            return False
+        if self.task_quotas is None:
+            return True
+        quota = self.task_quotas[bucket]
+        return (
+            self._task_inflight(bucket) < quota.max_inflight_groups
+            and self._task_buffered(bucket) < quota.max_ready_groups
+        )
+
+    def next_admissible_bucket(self) -> Optional[str]:
+        """Select the highest-priority admissible bucket, or ``None`` if blocked.
+
+        Prioritizes the bucket with the lowest relative inflight utilization
+        (then lowest buffer progress toward its batch quota, then fewest issued
+        groups) so fast and slow buckets fill concurrently without starvation.
+        """
+        assert self.task_quotas is not None
+        if self.inflight_groups() >= self._inflight_group_limit():
+            return None
+        if self.inflight_groups() + self._buffered_groups() >= self.max_buffered_groups:
+            return None
+        candidates = [
+            name
+            for name, quota in self.task_quotas.items()
+            if self._task_inflight(name) < quota.max_inflight_groups
+            and self._task_buffered(name) < quota.max_ready_groups
+        ]
+        if not candidates:
+            return None
+        return min(
+            candidates,
+            key=lambda name: (
+                self._task_inflight(name) / self.task_quotas[name].max_inflight_groups,
+                self._task_buffered(name) / self.task_quotas[name].batch_groups,
+                self._task(name)["num_issued_groups"],
+            ),
+        )
 
     def _admission_block_reason(self) -> Optional[str]:
         """Why admission is blocked right now, or None when it is not.
@@ -231,6 +505,15 @@ class RolloutBuffer:
             self.max_buffered_groups
         ):
             return "buffer_full"
+        if self.task_quotas is not None:
+            if self.next_admissible_bucket() is not None:
+                return None
+            if any(
+                self._task_buffered(name) < quota.max_ready_groups
+                for name, quota in self.task_quotas.items()
+            ):
+                return "inflight_limit"
+            return "buffer_full"
         return None
 
     async def wait_for_admission_slot(self):
@@ -243,6 +526,26 @@ class RolloutBuffer:
         no window ever reports more wait than it lasted.
         """
         while (reason := self._admission_block_reason()) is not None:
+            self._admission_event.clear()
+            wait_start = time.monotonic()
+            self._ongoing_wait_start = wait_start
+            self._ongoing_wait_reason = reason
+            await self._admission_event.wait()
+            now = time.monotonic()
+            self._ongoing_wait_start = None
+            self._ongoing_wait_reason = None
+            self._step_admission_wait[reason] += now - max(
+                wait_start, self._metrics_window_start
+            )
+
+    async def wait_for_admissible_bucket(self) -> str:
+        """Suspend until at least one quota bucket can admit a new group."""
+        assert self.task_quotas is not None
+        while True:
+            bucket = self.next_admissible_bucket()
+            if bucket is not None:
+                return bucket
+            reason = self._admission_block_reason() or "inflight_limit"
             self._admission_event.clear()
             wait_start = time.monotonic()
             self._ongoing_wait_start = wait_start
@@ -270,6 +573,10 @@ class RolloutBuffer:
         task["num_issued_groups"] += 1
         self.group_tasks[group_id] = task_name
         self._step_issued_groups += 1
+        if task_name is not None:
+            self._step_task_issued[task_name] = (
+                self._step_task_issued.get(task_name, 0) + 1
+            )
         task["group_sample_indices"][group_id] = sample_idx
         issue_version = self._min_loaded_version() if self.loaded_versions else None
         if issue_version is not None:
@@ -365,6 +672,10 @@ class RolloutBuffer:
         drops = task["drops_since_release"]
         drops[reason] = drops.get(reason, 0) + 1
         self._step_dropped_groups += 1
+        if task_name is not None:
+            self._step_task_dropped[task_name] = (
+                self._step_task_dropped.get(task_name, 0) + 1
+            )
         self._step_dropped_by_reason[reason] = (
             self._step_dropped_by_reason.get(reason, 0) + 1
         )
@@ -388,7 +699,39 @@ class RolloutBuffer:
                 f"({counts})."
             )
 
+    def _plan_release_counts(self) -> Optional[dict[str, int]]:
+        """Per-bucket group counts for the next step batch, or ``None`` if not ready.
+
+        Every bucket must hold at least its ``batch_floor``. Each bucket first
+        contributes up to its ``batch_groups`` target; any shortfall is filled
+        from buckets holding extra ready groups (in configured order) so the
+        batch always has exactly ``rollout_batch_size`` groups.
+        """
+        assert self.task_quotas is not None
+        buffered = {name: self._task_buffered(name) for name in self.task_quotas}
+        if any(
+            buffered[name] < quota.batch_floor
+            for name, quota in self.task_quotas.items()
+        ):
+            return None
+        counts = {
+            name: min(buffered[name], quota.batch_groups)
+            for name, quota in self.task_quotas.items()
+        }
+        deficit = self.rollout_batch_size - sum(counts.values())
+        for name in self.task_quotas:
+            if deficit <= 0:
+                break
+            take = min(buffered[name] - counts[name], deficit)
+            counts[name] += take
+            deficit -= take
+        if deficit > 0:
+            return None
+        return counts
+
     def can_release(self) -> bool:
+        if self.task_quotas is not None:
+            return self._plan_release_counts() is not None
         return self._buffered_groups() >= self.rollout_batch_size
 
     def stale_group_ids(
@@ -410,16 +753,44 @@ class RolloutBuffer:
         return stale
 
     def release_groups(self) -> list[tuple[GroupMetadata, Any]]:
-        """Take the oldest `rollout_batch_size` groups out of the buffer.
+        """Take `rollout_batch_size` groups out of the buffer.
+
+        In single-task mode, takes the oldest `rollout_batch_size` groups across
+        all tasks. When `task_quotas` is configured, takes the oldest
+        `quota.batch_groups` from each bucket and proportionally interleaves
+        them so every contiguous actor DP shard receives a balanced bucket mix.
 
         Also clears the drops-since-release window of every task: the
         caller counts drops between consecutive releases.
         """
-        buffered = sorted(
-            (group_id, task_name)
-            for task_name, task in self.tasks.items()
-            for group_id in task["buffer"]
-        )[: self.rollout_batch_size]
+        if self.task_quotas is not None:
+            plan = self._plan_release_counts()
+            if plan is None:
+                raise RuntimeError("release_groups() called before can_release().")
+            bucket_queues = {
+                name: deque(sorted(self._task(name)["buffer"])[: plan[name]])
+                for name in self.task_quotas
+            }
+            bucket_targets = {name: len(q) for name, q in bucket_queues.items()}
+            bucket_emitted = dict.fromkeys(bucket_queues, 0)
+            buffered: list[tuple[int, str]] = []
+            for _ in range(sum(bucket_targets.values())):
+                active = [name for name, q in bucket_queues.items() if q]
+                chosen = min(
+                    active,
+                    key=lambda name: (
+                        (bucket_emitted[name] + 0.5) / bucket_targets[name],
+                        bucket_queues[name][0],
+                    ),
+                )
+                buffered.append((bucket_queues[chosen].popleft(), chosen))
+                bucket_emitted[chosen] += 1
+        else:
+            buffered = sorted(
+                (group_id, task_name)
+                for task_name, task in self.tasks.items()
+                for group_id in task["buffer"]
+            )[: self.rollout_batch_size]
         entries = []
         issue_versions = []
         for group_id, task_name in buffered:
@@ -501,9 +872,22 @@ class RolloutBuffer:
             )
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
+        if self.task_quotas is not None:
+            for name, quota in self.task_quotas.items():
+                metrics[f"task/{name}/buffered"] = self._task_buffered(name)
+                metrics[f"task/{name}/inflight"] = self._task_inflight(name)
+                metrics[f"task/{name}/inflight_limit"] = quota.max_inflight_groups
+                metrics[f"task/{name}/issued_groups"] = self._step_task_issued.get(
+                    name, 0
+                )
+                metrics[f"task/{name}/dropped_groups"] = self._step_task_dropped.get(
+                    name, 0
+                )
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
+        self._step_task_issued = {}
+        self._step_task_dropped = {}
         self._step_finished_groups = 0
         self._step_scored_groups = 0
         self._step_finished_trajectories = 0
@@ -536,6 +920,14 @@ class RolloutBufferWorker(Worker):
     exists.
     """
 
+    # Class-level defaults preserve compatibility with unit tests using __new__.
+    _progress_log_interval: int = 0
+    _progress_groups_total: int = 0
+    _progress_equal_reward_dropped: int = 0
+    _progress_other_dropped: int = 0
+    _progress_reward_sum: float = 0.0
+    _progress_reward_count: int = 0
+
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
         super().__init__()
         self.cfg = cfg
@@ -557,12 +949,65 @@ class RolloutBufferWorker(Worker):
         self.task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
         self._resident_task: Optional[asyncio.Task] = None
         self._data_iter = None
+        self._bucket_iters: dict[str, Any] = {}
+        self._bucket_pending: dict[str, deque[tuple[Any, int]]] = {
+            name: deque() for name in (self.buffer.task_quotas or {})
+        }
         self._rollout_channel: Optional[Channel] = None
         # Payload channels behind the metadata this worker buffers, set by
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
         self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
+        self._progress_log_interval = int(
+            cfg.rollout_buffer.get("progress_log_interval", 10)
+        )
+        self._progress_groups_total = 0
+        self._progress_equal_reward_dropped = 0
+        self._progress_other_dropped = 0
+        self._progress_reward_sum = 0.0
+        self._progress_reward_count = 0
+
+    def _record_progress(
+        self,
+        *,
+        rewards: Optional[list[Optional[float]]] = None,
+        drop_reason: Optional[str] = None,
+    ) -> None:
+        self._progress_groups_total += 1
+        if rewards:
+            scored = [r for r in rewards if r is not None]
+            self._progress_reward_sum += float(sum(scored))
+            self._progress_reward_count += len(scored)
+        if drop_reason == "equal_reward":
+            self._progress_equal_reward_dropped += 1
+        elif drop_reason is not None:
+            self._progress_other_dropped += 1
+        if (
+            self._progress_log_interval > 0
+            and self._progress_groups_total % self._progress_log_interval == 0
+        ):
+            mean_reward = (
+                self._progress_reward_sum / self._progress_reward_count
+                if self._progress_reward_count > 0
+                else 0.0
+            )
+            bucket_summary = ""
+            if self.buffer.task_quotas is not None:
+                parts = [
+                    f"{name}: buf={self.buffer._task_buffered(name)}/{quota.batch_groups} "
+                    f"inf={self.buffer._task_inflight(name)}/{quota.max_inflight_groups}"
+                    for name, quota in self.buffer.task_quotas.items()
+                ]
+                bucket_summary = f" [{'; '.join(parts)}]"
+            self.log_info(
+                f"RolloutBuffer progress: finished={self._progress_groups_total} "
+                f"buffered={self.buffer._buffered_groups()}/{self.buffer.rollout_batch_size} "
+                f"inflight={self.buffer.inflight_groups()} "
+                f"equal_reward={self._progress_equal_reward_dropped} "
+                f"other_dropped={self._progress_other_dropped} "
+                f"mean_reward={mean_reward:.4f}{bucket_summary}"
+            )
 
     async def run_continuously(
         self,
@@ -638,7 +1083,50 @@ class RolloutBufferWorker(Worker):
             if self._pending_fetch is future:
                 self._pending_fetch = None
 
+    async def _next_bucket_batch(self, bucket: str) -> Any:
+        """Pull the next collated batch for ``bucket`` without blocking the loop."""
+        loader = self.buffer.bucket_dataloaders[bucket]
+        data_iter = self._bucket_iters.get(bucket)
+        if data_iter is None:
+            data_iter = iter(loader)
+            self._bucket_iters[bucket] = data_iter
+
+        def _next():
+            return next(self._bucket_iters[bucket], None)
+
+        batch = await self._run_fetch(_next)
+        if batch is None:
+            self._bucket_iters[bucket] = iter(loader)
+            batch = await self._run_fetch(_next)
+        return batch
+
+    async def _next_item_for_bucket(self, bucket: str) -> tuple[Any, int]:
+        pending = self._bucket_pending[bucket]
+        while not pending:
+            batch = await self._next_bucket_batch(bucket)
+            sample_indices = batch["idx"].tolist()
+            self.buffer.num_samples_fetched += len(sample_indices)
+            requests = build_rollout_requests_from_batch(
+                batch,
+                group_size=self.cfg.algorithm.group_size,
+                split_size=len(batch["prompt"]),
+            )
+            pending.extend(zip(requests, sample_indices))
+        return pending.popleft()
+
     async def _run_admission(self, dataloader_channel: Channel):
+        if self.buffer.task_quotas is not None:
+            while True:
+                bucket = await self.buffer.wait_for_admissible_bucket()
+                request, sample_idx = await self._next_item_for_bucket(bucket)
+                if not self.buffer.can_admit_bucket(bucket):
+                    self._bucket_pending[bucket].appendleft((request, sample_idx))
+                    continue
+                group_id, _ = self.buffer.issue_group(sample_idx, bucket)
+                request.group_ids = [group_id]
+                request.task_names = [bucket]
+                await dataloader_channel.put(request, async_op=True).async_wait()
+
         while True:
             batch = await self._next_batch()
             sample_indices = batch["idx"].tolist()
@@ -677,6 +1165,7 @@ class RolloutBufferWorker(Worker):
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
                 )
+                self._record_progress(drop_reason=result.reason)
                 continue
             if isinstance(result, GroupMetadata):
                 # With the session server: the payload waits in its channel
@@ -693,6 +1182,9 @@ class RolloutBufferWorker(Worker):
                     "equal_reward",
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
+                )
+                self._record_progress(
+                    rewards=metadata.rewards, drop_reason="equal_reward"
                 )
                 continue
             if (
@@ -713,8 +1205,10 @@ class RolloutBufferWorker(Worker):
                     self.max_dropped_groups_per_step,
                     already_buffered=False,
                 )
+                self._record_progress(rewards=metadata.rewards, drop_reason="stale")
                 continue
             self.buffer.record_result(result, metadata)
+            self._record_progress(rewards=metadata.rewards)
             if (
                 self.buffer.pending_release_version is not None
                 and self.buffer.can_release()
@@ -808,7 +1302,17 @@ class RolloutBufferWorker(Worker):
         """Write the dataloader state to `path/data.pt` atomically."""
         if self._pending_fetch is not None:
             await self._pending_fetch
-        state_dict = self.buffer.dataloader.state_dict()
+        if self.buffer.task_quotas is not None:
+            state_dict = {
+                _MULTI_BUCKET_CKPT_KEY: True,
+                "buckets": {
+                    name: loader.state_dict()
+                    for name, loader in self.buffer.bucket_dataloaders.items()
+                },
+            }
+        else:
+            assert self.buffer.dataloader is not None
+            state_dict = self.buffer.dataloader.state_dict()
         dropped = sum(
             sum(task["num_dropped_groups"].values())
             for task in self.buffer.tasks.values()
@@ -857,6 +1361,36 @@ class RolloutBufferWorker(Worker):
             )
             return
         state_dict = torch.load(local_path, weights_only=False)
+        if self.buffer.task_quotas is not None:
+            if not (
+                isinstance(state_dict, dict) and state_dict.get(_MULTI_BUCKET_CKPT_KEY)
+            ):
+                self.log_warning(
+                    f"Checkpoint {local_path} is not in multi-bucket format; "
+                    "starting bucket dataloaders from the beginning."
+                )
+                return
+            self._bucket_iters.clear()
+            for pending in self._bucket_pending.values():
+                pending.clear()
+            buckets = state_dict.get("buckets") or {}
+            for name, loader in self.buffer.bucket_dataloaders.items():
+                if name in buckets:
+                    loader.load_state_dict(buckets[name])
+                else:
+                    self.log_warning(
+                        f"Bucket {name!r} not found in checkpoint {local_path}; "
+                        "starting this bucket from the beginning."
+                    )
+            return
+
+        if isinstance(state_dict, dict) and state_dict.get(_MULTI_BUCKET_CKPT_KEY):
+            self.log_warning(
+                f"Checkpoint {local_path} is in multi-bucket format but "
+                "task_quotas is disabled; starting dataloader from the beginning."
+            )
+            return
+        assert self.buffer.dataloader is not None
         self.buffer.dataloader.load_state_dict(state_dict)
 
     async def stop(self):
