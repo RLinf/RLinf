@@ -58,7 +58,6 @@ from rlinf.hybrid_engines.fsdp import (
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster, ClusterEnvVar
-from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.logging import get_logger
 
 
@@ -132,7 +131,7 @@ def gradient_reduction_group(device_mesh: DeviceMesh) -> torch.distributed.Proce
 
 def init_fn(x: torch.nn.Module):
     if not torch.distributed.get_rank() == 0:
-        x = x.to_empty(device=get_current_device(), recurse=False)
+        x = x.to_empty(device=Worker.current_device(), recurse=False)
         Worker.torch_platform.empty_cache()
     return x
 

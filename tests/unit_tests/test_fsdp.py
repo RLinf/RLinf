@@ -2316,6 +2316,7 @@ def _multi_turn_actor(dynamic):
     actor._mm_image_cache = {}
     actor._blob_client_pool = None
     actor.torch_platform = torch.cpu
+    actor.device = torch.device("cpu")
     actor.reinpp_kl_beta = 0.0
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -2350,6 +2351,16 @@ def _multi_turn_batch():
         is_end=[False, False, True, True],
         rewards=[1.0, 1.0, 0.0, 0.0],
     ).to_actor_batch()
+
+
+def test_fsdp_actor_selection():
+    from rlinf.workers.actor import get_actor_worker
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+    cfg = OmegaConf.create({"actor": {"training_backend": "fsdp"}, "runner": {}})
+    assert get_actor_worker(cfg) is FSDPActor
+    assert get_actor_worker(cfg, multi_agent=True) is MAFSDPActor
 
 
 def test_multi_turn_fsdp_respects_cpu_actor_on_accelerator_host(monkeypatch):

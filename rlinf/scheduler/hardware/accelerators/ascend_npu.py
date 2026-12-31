@@ -93,7 +93,7 @@ def boolean_attention_mask(attn_mask, _cache={}, *, use_cache: bool = True):
     return result
 
 
-def prepare_packed_fa_kwargs(module: object, args: tuple, kwargs: dict) -> None:
+def _prepare_packed_fa_kwargs(module: object, args: tuple, kwargs: dict) -> None:
     """Prepare host sequence lengths once for all native NPU FA2 layers."""
     positions = kwargs.get("position_ids")
     if (
@@ -872,7 +872,7 @@ class AscendNPUManager(AcceleratorManager):
         """Share packed sequence lengths across native FA2 layers."""
         if cls.supports_native_attention(implementation):
             # FSDP prepends its input transfer hook, so the lengths stay on the host.
-            model.register_forward_pre_hook(prepare_packed_fa_kwargs, with_kwargs=True)
+            model.register_forward_pre_hook(_prepare_packed_fa_kwargs, with_kwargs=True)
 
     @staticmethod
     def get_accel_pg_options(options: Optional["ConnectionOptions"]):

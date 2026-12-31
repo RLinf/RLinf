@@ -67,7 +67,6 @@ from rlinf.hybrid_engines.fsdp.utils import (
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.scheduler.hardware import AcceleratorUtil
-from rlinf.scheduler.worker import get_current_device
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
@@ -146,7 +145,7 @@ class FSDPModelManager:
         self.amp_context = self._create_amp_context()
 
         Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        self.device = get_current_device()
+        self.device = Worker.current_device()
 
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
@@ -209,8 +208,6 @@ class FSDPModelManager:
         assert Worker.torch_platform.is_available(), (
             f"Accelerator type {Worker.torch_device_type} is not available."
         )
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        device = torch.device(f"{Worker.torch_device_type}:{local_rank}")
 
         requested_attention = cfg.model.get("attn_implementation")
         attn_implementation = resolve_attn_implementation(requested_attention)
@@ -225,7 +222,7 @@ class FSDPModelManager:
 
             model_wrapper = AutoGPTQForCausalLM.from_quantized(
                 cfg.model.model_path,
-                device=device,
+                device=self.device,
                 use_triton=use_triton,
             )
             model = model_wrapper.model

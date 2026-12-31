@@ -23,7 +23,7 @@ import numpy as np
 import torch
 from torch import distributed as dist
 
-from rlinf.scheduler.worker import get_current_device
+from rlinf.utils.distributed import _collective_device
 
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import DynamicActorBatch
@@ -518,9 +518,7 @@ def get_iterator_dynamic(
         seq_len_effective: Per-row compute lengths, including backend alignment.
     """
     assert dist.is_initialized()
-    collective_device = (
-        "cpu" if dist.get_backend(dp_group) == "gloo" else get_current_device()
-    )
+    collective_device = _collective_device(dp_group)
     if isinstance(batch, (dict, UserDict)):
         if seq_len_effective is None:
             seq_len_effective = batch["attention_mask"].sum(dim=1)

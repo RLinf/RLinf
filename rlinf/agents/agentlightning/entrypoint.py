@@ -43,7 +43,7 @@ def run_rlinf_training(
     from rlinf.scheduler import Cluster
     from rlinf.scheduler.placement import PackedPlacementStrategy
     from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
-    from rlinf.workers.actor import get_ma_actor_worker
+    from rlinf.workers.actor import get_actor_worker
     from rlinf.workers.agent.agentlightning_rollout_worker import (
         AgentLightningRolloutWorker,
     )
@@ -93,7 +93,7 @@ def run_rlinf_training(
             name=cfg.inference.group_name,
             placement_strategy=inference_placement_strategy,
         )
-    actor_worker_cls = get_ma_actor_worker(cfg)
+    actor_worker_cls = get_actor_worker(cfg, multi_agent=True)
     actor_placement_strategy = component_placement.get_strategy("actor")
     actor_group = actor_worker_cls.create_group(cfg, component_placement).launch(
         cluster, name=cfg.actor.group_name, placement_strategy=actor_placement_strategy

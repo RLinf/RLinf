@@ -1980,6 +1980,11 @@ def test_attn_implementation_native_fa2_requires_explicit_request(monkeypatch):
     assert resolve_attn_implementation("eager") == "eager"
 
 
+class _AttentionInputProbe(torch.nn.Module):
+    def forward(self, **kwargs):
+        return kwargs
+
+
 @pytest.mark.parametrize(
     "accelerator, implementation, packed",
     [
@@ -2002,12 +2007,8 @@ def test_attn_implementation_prepares_only_native_fa2(
         ):
             pytest.skip("Transformers lacks the packed FA2 input helper")
 
-    class Model(torch.nn.Module):
-        def forward(self, **kwargs):
-            return kwargs
-
     positions = torch.tensor([[0, 1, 0, 1, 2]])
-    model = Model()
+    model = _AttentionInputProbe()
     AcceleratorUtil.prepare_hf_model(
         AcceleratorType[accelerator], model, implementation
     )
@@ -2073,28 +2074,35 @@ def test_ascend_worker_setup_defers_transformers_import(monkeypatch, tmp_path):
 
 def test_get_current_device_handles_cpu_and_accelerator_platforms(monkeypatch):
     from rlinf.scheduler import Worker
-    from rlinf.scheduler.worker import get_current_device
 
     monkeypatch.setattr(Worker, "torch_device_type", None)
-    assert get_current_device() == torch.device("cpu")
+    assert Worker.current_device() == torch.device("cpu")
 
     monkeypatch.setattr(Worker, "torch_device_type", "cuda")
     monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
-    assert get_current_device() == torch.device("cpu")
+    assert Worker.current_device() == torch.device("cpu")
 
     monkeypatch.setattr(
         Worker,
         "torch_platform",
         SimpleNamespace(current_device=lambda: 2),
     )
-    assert get_current_device() == torch.device("cuda", 2)
+    assert Worker.current_device() == torch.device("cuda", 2)
 
     monkeypatch.setattr(
         Worker,
         "torch_platform",
         SimpleNamespace(current_device=lambda: torch.device("cpu")),
     )
-    assert get_current_device() == torch.device("cpu")
+    assert Worker.current_device() == torch.device("cpu")
+
+
+def test_statistics_dtype_follows_collective_device():
+    from rlinf.scheduler.hardware import AcceleratorUtil
+
+    assert AcceleratorUtil.get_statistics_dtype("npu") == torch.float32
+    assert AcceleratorUtil.get_statistics_dtype("cuda") == torch.float64
+    assert AcceleratorUtil.get_statistics_dtype("cpu") == torch.float64
 
 
 def test_all_reduce_valid_tokens_keeps_accelerator_device_type(monkeypatch):
@@ -2104,7 +2112,7 @@ def test_all_reduce_valid_tokens_keeps_accelerator_device_type(monkeypatch):
     # A meta device exercises integer device indices without requiring an NPU.
     platform = SimpleNamespace(current_device=lambda: 0)
     monkeypatch.setattr(Worker, "torch_device_type", "meta")
-    monkeypatch.setattr(Worker, "torch_platform", platform)
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
     monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
     reduced = []
     monkeypatch.setattr(
@@ -2130,19 +2138,27 @@ def test_all_reduce_valid_tokens_keeps_accelerator_device_type(monkeypatch):
     ],
 )
 def test_packed_fa_skips_invalid_positions_and_cached_decoding(positions, extra):
-    from rlinf.scheduler.hardware.accelerators.ascend_npu import (
-        prepare_packed_fa_kwargs,
-    )
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
 
     kwargs = {"position_ids": torch.tensor([positions], dtype=torch.long), **extra}
     original = kwargs.copy()
-    prepare_packed_fa_kwargs(None, (), kwargs)
-    assert kwargs == original
+
+    model = _AttentionInputProbe()
+    AcceleratorUtil.prepare_hf_model(AcceleratorType.NPU, model, "flash_attention_2")
+    assert model(**kwargs) == original
 
 
-def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):
+def test_gloo_collectives_ignore_accelerator_platform(tmp_path, monkeypatch):
     from rlinf.scheduler import Worker
     from rlinf.utils.data_iter_utils import get_iterator_dynamic
+    from rlinf.utils.distributed import (
+        all_reduce_int,
+        gather_tensor,
+        masked_normalization,
+        normalize_tensor,
+        rebalance_nd_tensor,
+    )
+    from rlinf.utils.utils import all_reduce_valid_tokens
 
     # Gloo must not query the host's accelerator when choosing collective storage.
     def accelerator_device():
@@ -2161,6 +2177,17 @@ def test_dynamic_iterator_keeps_gloo_collectives_on_cpu(tmp_path, monkeypatch):
         assert count == 2
         assert sorted(index for part in partitions for index in part) == [0, 1]
         assert len(list(iterator)) == 2
+        group = dist.group.WORLD
+        values = torch.tensor([1.0, 3.0])
+        mask = torch.tensor([True, True])
+        total = all_reduce_valid_tokens(mask, 2, torch_platform=Worker.torch_platform)
+        assert total.device.type == "cpu" and total.item() == 2
+        assert all_reduce_int(3) == 3
+        torch.testing.assert_close(gather_tensor(values, 0, group)[0], values)
+        torch.testing.assert_close(rebalance_nd_tensor(values, group), values)
+        expected = torch.tensor([-1.0, 1.0])
+        torch.testing.assert_close(masked_normalization(values, mask), expected)
+        torch.testing.assert_close(normalize_tensor(values, mask, group), expected)
     finally:
         dist.destroy_process_group()
 
@@ -4751,9 +4778,7 @@ def test_packed_fa_matches_separate_causal_sequences(dtype):
     from transformers import AttentionInterface, Qwen2Config
     from transformers.models.qwen2.modeling_qwen2 import Qwen2Attention
 
-    from rlinf.scheduler.hardware.accelerators.ascend_npu import (
-        prepare_packed_fa_kwargs,
-    )
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
 
     config = Qwen2Config(
         hidden_size=256,
@@ -4775,8 +4800,10 @@ def test_packed_fa_matches_separate_causal_sequences(dtype):
         for tensor in reference
     ]
     positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], device="npu")
-    kwargs = {"position_ids": positions}
-    prepare_packed_fa_kwargs(module, (), kwargs)
+
+    model = _AttentionInputProbe()
+    AcceleratorUtil.prepare_hf_model(AcceleratorType.NPU, model, "flash_attention_2")
+    kwargs = model(position_ids=positions)
     for side in ("q", "k"):
         torch.testing.assert_close(
             kwargs[f"cu_seq_lens_{side}"], torch.tensor([0, 3, 7], dtype=torch.int32)
@@ -8500,16 +8527,15 @@ def _worker_normalize_and_metrics(
     rank: int, world_size: int, init_file: str, backend: str
 ):
     from rlinf.scheduler import Worker
-    from rlinf.scheduler.worker import get_current_device
     from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
     from rlinf.utils.distributed import compute_unified_rollout_metrics
 
     device = torch.device("cpu")
-    if backend == "hccl":
+    if backend != "gloo":
         Worker.torch_platform.set_device(rank)
-        device = get_current_device()
+        device = Worker.current_device()
     torch.distributed.init_process_group(
-        backend=backend,
+        backend=None if backend == "default" else backend,
         init_method=f"file://{init_file}",
         rank=rank,
         world_size=world_size,
@@ -8739,13 +8765,13 @@ def _worker_normalize_and_metrics(
         torch.distributed.destroy_process_group()
 
 
-@pytest.mark.parametrize("backend", ["gloo", "hccl"])
+@pytest.mark.parametrize("backend", ["gloo", "hccl", "default"])
 def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(
     tmp_path, backend
 ):
     from rlinf.scheduler import Worker
 
-    if backend == "hccl" and (
+    if backend != "gloo" and (
         Worker.torch_device_type != "npu" or Worker.torch_platform.device_count() < 2
     ):
         pytest.skip("HCCL statistics require two Ascend NPUs")

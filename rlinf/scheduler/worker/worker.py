@@ -1206,6 +1206,23 @@ class Worker(metaclass=WorkerMeta):
 
         return Channel.connect(name=channel_name, current_worker=self)
 
+    @classmethod
+    def current_device(cls, torch_platform: Any = None) -> torch.device:
+        """Resolve the active device, preserving the worker type for integer indices.
+
+        Args:
+            torch_platform: Platform providing the current device. Defaults to the
+                worker's platform.
+        """
+        if torch_platform is None:
+            if cls.torch_device_type in (None, "cpu"):
+                return torch.device("cpu")
+            torch_platform = cls.torch_platform
+        current = torch_platform.current_device()
+        if isinstance(current, (str, torch.device)):
+            return torch.device(current)
+        return torch.device(cls.torch_device_type, current)
+
     def _resolve_http_local_device(self) -> torch.device:
         if (
             not self.has_accelerator
@@ -3487,17 +3504,6 @@ class Worker(metaclass=WorkerMeta):
         group_name = getattr(self, "_group_name", self.__class__.__name__)
         rank = getattr(self, "_rank", "?")
         return f"{group_name}(rank={rank})"
-
-
-def get_current_device(worker: Worker | type[Worker] = Worker) -> torch.device:
-    """Use the worker's device settings, defaulting to the process-wide settings."""
-    device_type = worker.torch_device_type
-    if device_type in (None, "cpu"):
-        return torch.device("cpu")
-    current = worker.torch_platform.current_device()
-    if isinstance(current, (str, torch.device)):
-        return torch.device(current)
-    return torch.device(device_type, current)
 
 
 _DEFAULT_CHECK_WORKER_ALIVE = Worker.check_worker_alive

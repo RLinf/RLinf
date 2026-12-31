@@ -564,12 +564,12 @@ class AcceleratorUtil:
         return visible_devices
 
     @staticmethod
-    def get_statistics_dtype(accelerator_type: AcceleratorType) -> torch.dtype:
-        """Return the floating-point dtype for distributed statistics."""
-        manager = AcceleratorManager.manager_register.get(
-            accelerator_type, AcceleratorManager
-        )
-        return manager.statistics_dtype
+    def get_statistics_dtype(device_type: str) -> torch.dtype:
+        """Return the reduction precision supported by the tensor's device type."""
+        for manager in AcceleratorManager.manager_register.values():
+            if manager.get_device_type() == device_type:
+                return manager.statistics_dtype
+        return torch.float64
 
     @staticmethod
     def get_ccl_backend(accelerator_type: AcceleratorType):

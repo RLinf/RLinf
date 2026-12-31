@@ -36,6 +36,7 @@ from rlinf.utils.data_iter_utils import (
     split_dynamic_batch_size,
 )
 from rlinf.utils.distributed import (
+    _collective_device,
     _exchange_chunked_all_to_all,
     compute_unified_rollout_metrics,
     masked_stats,
@@ -47,20 +48,6 @@ from rlinf.utils.metric_utils import compute_dp_staleness_metrics
 from rlinf.utils.utils import cpu_dict, validate_valid_token_scale_cfg
 
 _RowT = TypeVar("_RowT")
-
-
-def _collective_device(
-    dp_group: Optional[torch.distributed.ProcessGroup],
-    fallback_device: torch.device | str,
-) -> torch.device | str:
-    """Resolve the tensor device required by the process group backend."""
-    if (
-        dp_group is not None
-        and torch.distributed.is_initialized()
-        and torch.distributed.get_backend(dp_group) == "gloo"
-    ):
-        return "cpu"
-    return fallback_device
 
 
 def _dense_tail_to_token_rows(
@@ -312,8 +299,12 @@ def normalize_ragged_advantages(
     Returns:
         Normalized CPU float32 advantage rows matching input lengths.
     """
-    reduce_device = _collective_device(dp_group, device)
-    stats_dtype = statistics_dtype(dp_group)
+    reduce_device = (
+        _collective_device(dp_group, device) if dp_group is not None else device
+    )
+    stats_dtype = (
+        statistics_dtype(reduce_device) if dp_group is not None else torch.float64
+    )
     if advantages:
         flat_adv = torch.cat([row.detach().cpu() for row in advantages])
         flat_mask = torch.cat([mask.detach().cpu().bool() for mask in response_mask])
@@ -513,7 +504,9 @@ def prepare_actor_step_batch(
             f"got {dp_balance_mode!r}."
         )
 
-    reduce_device = _collective_device(dp_group, device)
+    reduce_device = (
+        _collective_device(dp_group, device) if dp_group is not None else device
+    )
 
     if fixed_ppo_targets:
         if batch.get("advantages") is None:
@@ -573,12 +566,11 @@ def prepare_actor_step_batch(
 
     rollout_metrics: Optional[dict[str, Any]] = None
     if compute_metrics:
-        metric_device = _collective_device(metrics_group, device)
         metrics, total_prompt_lengths, total_decode_lengths = (
             compute_unified_rollout_metrics(
                 batch,
                 data_parallel_group=metrics_group,
-                device=metric_device,
+                device=device,
             )
         )
         rollout_metrics = cpu_dict(metrics)
