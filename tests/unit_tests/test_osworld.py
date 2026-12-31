@@ -44,13 +44,13 @@ from rlinf.agents.osworld.osworld_agent_loop import (
 )
 from rlinf.config import normalize_disk_offload_cfg, validate_env_sandbox_cfg
 from rlinf.envs import EnvClient, EnvRegistry, EnvServer, Sandbox
+from rlinf.envs.agent.osworld.adapter import OSWorldDesktopAdapter
+from rlinf.envs.agent.osworld.env import OSWorldAgentEnv, OSWorldEnvConfig
 from rlinf.envs.sandbox.base import (
     IsolationLevel,
     SandboxCapabilities,
     SandboxSpec,
 )
-from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
-from rlinf.envs.sim.osworld.osworld_env import OSWorldAgentEnv, OSWorldEnvConfig
 from rlinf.workers.agent.agent_loop import GroupDiscarded, SessionBinding
 from rlinf.workers.rollout.session_server.proxy import SessionDiscardedError
 
@@ -367,11 +367,24 @@ def _sample_task_spec(
 
 
 def test_osworld_env_registry_lazy_discovery_and_config() -> None:
+    from rlinf.envs.agent_env import ToolSpec
+
     manifest = EnvRegistry.get("osworld")
     assert manifest.name == "osworld"
     assert manifest.batched is False
     assert manifest.sandbox == "container"
+    assert manifest.image == "happysixd/osworld-docker:latest"
+    assert manifest.resources is not None
+    assert manifest.resources.cpu == 2.0
+    assert manifest.resources.memory_mb == 6144
+    assert manifest.resources.pids_limit == 512
+    assert OSWorldAgentEnv.max_clients == 1
     assert "desktop_env" not in sys.modules
+
+    tool_specs = {spec.name: spec for spec in ToolSpec.collect(OSWorldAgentEnv)}
+    exec_props = tool_specs["execute_actions"].input_schema["properties"]
+    assert "description" in exec_props["actions"]
+    assert "description" in exec_props["pause"]
 
     cfg = OSWorldEnvConfig.from_cfg(
         {

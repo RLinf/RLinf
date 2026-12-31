@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
+from rlinf.envs.agent.osworld.adapter import OSWorldDesktopAdapter
 from rlinf.scheduler.connection.http import RPCError
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (

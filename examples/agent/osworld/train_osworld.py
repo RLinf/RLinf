@@ -141,7 +141,6 @@ def main(cfg) -> None:
         actor=actor_group,
         reward=None,
         agent_loop=agentloop_group,
-        tool_workers={},
         rollout_buffer=rollout_buffer,
         session_server=session_server,
         session_router=session_router,

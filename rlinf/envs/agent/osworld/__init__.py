@@ -22,33 +22,38 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.manifest import ResourceSpec
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
-    from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
-    from rlinf.envs.sim.osworld.osworld_env import (
-        OSWorldAgentEnv,
-        OSWorldEnvConfig,
-    )
+    from .adapter import OSWorldDesktopAdapter
+    from .env import OSWorldAgentEnv, OSWorldEnvConfig
 
 
-@register_env("osworld", batched=False, lazy=True, sandbox="container")
-def load_osworld(_env_cfg: Any = None) -> type[Any]:
+@register_env(
+    "osworld",
+    batched=False,
+    lazy=True,
+    sandbox="container",
+    image="happysixd/osworld-docker:latest",
+    resources=ResourceSpec(cpu=2.0, memory_mb=6144, pids_limit=512),
+)
+def _load_osworld_env(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`OSWorldAgentEnv`."""
-    from rlinf.envs.sim.osworld.osworld_env import OSWorldAgentEnv
+    from .env import OSWorldAgentEnv
 
     return OSWorldAgentEnv
 
 
 def __getattr__(name: str) -> Any:
     if name == "OSWorldAgentEnv":
-        value: Any = load_osworld()
+        value: Any = _load_osworld_env()
     elif name == "OSWorldEnvConfig":
-        from rlinf.envs.sim.osworld.osworld_env import OSWorldEnvConfig
+        from .env import OSWorldEnvConfig
 
         value = OSWorldEnvConfig
     elif name == "OSWorldDesktopAdapter":
-        from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
+        from .adapter import OSWorldDesktopAdapter
 
         value = OSWorldDesktopAdapter
     else:
@@ -61,5 +66,4 @@ __all__ = [
     "OSWorldAgentEnv",
     "OSWorldDesktopAdapter",
     "OSWorldEnvConfig",
-    "load_osworld",
 ]

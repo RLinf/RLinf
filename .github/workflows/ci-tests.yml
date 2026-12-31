@@ -593,6 +593,7 @@ jobs:
             agent_common: &agent_common
               - 'rlinf/agents/__init__.py'
               - 'rlinf/agents/tool_call/**'
+              - 'rlinf/envs/agent/__init__.py'
               - 'rlinf/envs/agent_env.py'
               - 'rlinf/envs/mcp.py'
               - 'rlinf/workers/agent/**'
@@ -916,7 +917,7 @@ jobs:
               - 'examples/embodiment/config/env/maniskill_peg_preinsert.yaml'
               - 'examples/sft/config/maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml'
               - 'examples/agent/osworld/**'
-              - 'rlinf/envs/sim/osworld/**'
+              - 'rlinf/envs/agent/osworld/**'
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
@@ -1021,7 +1022,7 @@ jobs:
               - 'toolkits/openwam/**'
               - 'toolkits/rmbench/**'
               - 'rlinf/envs/sim/rmbench/**'
-              - 'rlinf/envs/sim/osworld/**'
+              - 'rlinf/envs/agent/osworld/**'
               - 'rlinf/agents/osworld/**'
               - 'examples/agent/osworld/**'
               - 'tests/unit_tests/**'

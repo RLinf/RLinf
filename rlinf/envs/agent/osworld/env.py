@@ -26,11 +26,12 @@ import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar
 
 from rlinf.envs.agent_env import AgentEnv, ToolResult, tool
 from rlinf.envs.env import EvalResult
-from rlinf.envs.sim.osworld.adapter import OSWorldDesktopAdapter
+
+from .adapter import OSWorldDesktopAdapter
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class OSWorldAgentEnv(AgentEnv):
     Docker-in-KVM container lifecycle management to :class:`ContainerSandbox`.
     """
 
+    max_clients: ClassVar[int | None] = 1
     required_sandboxes: ClassVar[tuple[str, ...]] = ("vm",)
 
     def __init__(
@@ -393,7 +395,15 @@ class OSWorldAgentEnv(AgentEnv):
         ),
     )
     def execute_actions(
-        self, actions: list[str], pause: float | None = None
+        self,
+        actions: Annotated[
+            list[str],
+            "Ordered OSWorld action strings (PyAutoGUI Python snippets, WAIT, DONE, or FAIL).",
+        ],
+        pause: Annotated[
+            float | None,
+            "Optional pause in seconds after executing actions (defaults to env step_pause_s).",
+        ] = None,
     ) -> ToolResult:
         """MCP tool executing one or more OSWorld actions and returning a PNG image."""
         pause_s = self._config.step_pause_s if pause is None else float(pause)
