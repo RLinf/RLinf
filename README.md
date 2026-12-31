@@ -1,113 +1,86 @@
-<div align="center">
-  <img src="https://raw.githubusercontent.com/RLinf/misc/main/pic/logo_white.svg" alt="RLinf-logo" width="600"/>
-</div>
-
-<div align="center">
-<a href="https://rua-r1.github.io"><img src="https://img.shields.io/badge/Project-rua--r1.github.io-00ADEF" alt="RUA-R1 Project"></a>
-<a href="https://huggingface.co/RLinf/RUA-R1"><img src="https://img.shields.io/badge/Model-RLinf%2FRUA--R1-yellow?logo=huggingface&logoColor=white" alt="RUA-R1 Model"></a>
-<a href="https://github.com/RLinf/RLinf"><img src="https://img.shields.io/badge/RLinf-Main%20Repo-181717?logo=github" alt="RLinf Main Repo"></a>
-<a href="https://github.com/RLinf/RPent/tree/reproduce/rua-r1"><img src="https://img.shields.io/badge/RPent-reproduce%2Frua--r1-24292F?logo=github" alt="RPent reproduce/rua-r1"></a>
-<a href="https://rlinf.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/RLinf%20Docs-Purple?color=8A2BE2&logo=readthedocs" alt="RLinf Docs"></a>
-<a href="https://rpent.readthedocs.io/en/latest/"><img src="https://img.shields.io/badge/RPent%20Docs-00ADEF?logo=readthedocs&logoColor=white" alt="RPent Docs"></a>
-<a href="https://rlinf.org/"><img src="https://img.shields.io/badge/Website-rlinf.org-00ADEF" alt="Website"></a>
-<br>
-<a href="https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true"><img src="https://img.shields.io/badge/WeChat%20Group-green?logo=wechat" alt="WeChat Group"></a>
-<a href="https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true"><img src="https://badgen.net/badge/icon/Slack%20Channel?icon=slack&amp;label&amp;color=4A154B&amp;labelColor=4A154B" alt="Slack Channel"></a>
-<a href="https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true"><img src="https://img.shields.io/badge/Discord%20Community-5865F2?logo=discord&logoColor=white" alt="Discord Community"></a>
-</div>
-
-<div align="center">
-
-[![English](https://img.shields.io/badge/lang-English-blue.svg)](README.md)
-[![简体中文](https://img.shields.io/badge/语言-简体中文-red.svg)](README.zh-CN.md)
-
-</div>
-
 <h1 align="center">
-  <sub>RUA-R1 (RL Engine): Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agent</sub>
+  <a href="https://rua-r1.github.io/" title="RUA-R1 project page"><img src="https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/rua-r1.png" alt="RUA-R1" width="260"></a>
 </h1>
 
-This `reproduce/rua-r1` reproduction branch of **[RLinf](https://github.com/RLinf/RLinf)** contains the reinforcement learning training engine, **DAGPO** algorithm, and distributed **RUA-Infra** behind **RUA-R1**. It pairs with **[`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1)**, which provides **RUA-Harness**, disaggregated simulator pools, the nine-benchmark evaluation suite, and zero-shot physical robot deployment.
+<div align="center">
 
-> **Upstream Status**: This branch is a self-contained reproduction snapshot for the RUA-R1 technical report. General-purpose capabilities developed here—including dynamic-batch off-policy correction, speculative rollout decoupling, collocated asynchronous scheduling, and black-box RPent agent training—are actively being upstreamed to **[`RLinf:main`](https://github.com/RLinf/RLinf)** and **[`RPent:main`](https://github.com/RLinf/RPent)**.
+**Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-## Overview
+RUA-R1 is a single policy trained across heterogeneous simulators with pure online RL.<br>
+We start from Qwen3.8-27B with no robot demonstrations or task-specific SFT.
 
-Generalist robotic manipulation needs policies that combine open-world semantic reasoning, 3D geometric precision, and responsive closed-loop physical control across diverse robot morphologies. Supervised fine-tuning (SFT) suffers from scarce embodied reasoning traces and tends to memorize demonstration distributions, while bare single-simulator RL struggles with cold-start reward starvation, verbose reasoning, and observational overfitting to fixed scene priors.
+[Train with RLinf](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
 
-**RUA-R1** trains a general-purpose vision-language model (`Qwen3.8-27B`) purely via online reinforcement learning—with **zero trajectory demonstrations**—across **seven heterogeneous simulators** (spanning five physics/rendering engines and ten robot morphologies). Scaling online RL across diverse dynamics eliminates single-simulator OOD overfitting (closing the LIBERO to zero-shot LIBERO-PRO gap below 1 percentage point), compresses per-turn reasoning by nearly an order of magnitude, and unlocks zero-shot transfer to an unseen simulator (`RoboUniverse`) and physical single- and dual-arm robots.
+</div>
 
-## Three Co-Designed Pillars
+![RUA-R1 architecture and results. Training expands from five to seven simulators before zero-shot transfer to physical robots.](https://raw.githubusercontent.com/rua-r1/rua-r1.github.io/4f469670bfe6e1296e230c7e83bcd7399eca8e83/assets/figures/overview.png)
 
-RUA-R1 coordinates three layers cleanly split across **RPent** and **RLinf**:
+## Paper Results
 
-| Pillar | Home Repo | Core Design |
-| :--- | :--- | :--- |
-| **RUA-Harness** | [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | Canonical mounting-base coordinates and inner-pad grasp TCPs, minimal 3D geometric perception (`segment` via frozen SAM 3 + RGB-D `back_project`), contact-non-blocking action chunking (`execute_actions`), and anchor-preserving dynamic context compaction. |
-| **DAGPO** | **`RLinf:reproduce/rua-r1`** | *Decoupled Asynchronous Group Policy Optimization*: joint policy learning over active perception and chunked physical control, penalty-free group filtering, three-policy decoupled off-policy correction over compacted prefix chains, and a progressive two-stage heterogeneous curriculum (5 single-arm/brushwork simulators → 7 single- and dual-arm simulators with frontier difficulty sampling). |
-| **RUA-Infra** | **`RLinf:reproduce/rua-r1`** + [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) | Hybrid GPU placement (collocated Megatron actor + SGLang rollout nodes paired with disaggregated runtime-isolated simulator pools), episode-granularity early slot release, ready-buffer fast-pool braking, and dynamic multi-environment batch balancing across a 20× simulator runtime skew. |
+Training spans 13,890 scenarios across five simulators in Stage 1 and seven in Stage 2. Episode durations vary widely, so RLinf sets a sampling quota for each simulator to keep faster ones from dominating the training data.
+
+- **Sample efficiency** · Training across five simulators cut the effective LIBERO episodes needed to reach 85% online success from 57.3k with LIBERO alone to 24.7k, a **2.3×** gain.
+- **Generalization** · Across three shared suites, the success rate gap between LIBERO and LIBERO-PRO fell from 8.2 percentage points with LIBERO alone to 2.7 in Stage 2, a reduction of about **68%**.
+- **Real robots** · RUA-R1 succeeded in 41 of 50 zero-shot trials (**82%**) across four platforms. On three other tasks, it ran **3.0–5.6×** as fast as cloud-hosted GPT-6 Astra.
+
+### Model Checkpoints
+
+RUA-R1 averaged **57.3** across nine simulation benchmarks, **37.6 points** above the base model with the same perception and control interface.
+
+| [Model](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Training | LIBERO | LIBERO-PRO | RoboUniverse | 9-benchmark avg. |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Base | 13.0% | 15.0% | 10.5% | 19.7 |
+| [RUA-R1](https://huggingface.co/RLinf/RUA-R1-Stage1 "RLinf/RUA-R1-Stage1") | Stage&nbsp;1 · step&nbsp;65 | 78.5% | 73.2% | 24.0% | 52.2 |
+| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1 "RLinf/RUA-R1") | Stage&nbsp;2 · step&nbsp;200 | **89.0%** | **83.8%** | **26.5%** | **57.3** |
+
+> [LIBERO / LIBERO-PRO evaluation budget](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#evaluation-budget) · Up to **100 model turns** and **25,000 simulator steps** per episode.
+
+[Table 2](https://rua-r1.github.io/#results) averages eight success rates (%) and the ArkPaint image similarity score (0–100). LIBERO measures in-domain performance, LIBERO-PRO tests unseen perturbations and RoboUniverse tests transfer to an unseen simulator.
+
+<details>
+<summary><a name="simulator-scaling"></a>Simulator scaling (Table 4)</summary>
+
+Table 4 compares Spatial, Object and Goal only (150 LIBERO and 590 LIBERO-PRO episodes). The full LIBERO and LIBERO-PRO scores above also include LIBERO-10. The gap is LIBERO-PRO minus LIBERO in percentage points.
+
+| Training | Step | LIBERO training episodes | LIBERO (ID) | LIBERO-PRO (OOD) | Gap (pp) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | 0 | 0 | 17.3% | 18.3% | +1.0 |
+| [1-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_1env_libero_rua_r1_128gpu.yaml) | 65 | 66.6k | 93.3% | 85.1% | −8.2 |
+| [2-Sim](examples/agent/rpent/config/ablations/train_qwen3.8_27b_rpent_async_grpo_stage1_2env_libero_robodojo2_rua_r1_128gpu.yaml) | 65 | 42.5k | 93.3% | 86.6% | −6.7 |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 65 | 24.7k | 92.7% | 84.9% | −7.8 |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 104 | 39.3k | 95.3% | 89.5% | −5.8 |
+| [5-Sim](examples/agent/rpent/README.md#simulator-scaling) | 130 | 49.1k | 98.7% | 89.7% | −9.0 |
+| [7-Sim](examples/agent/rpent/README.md#stage-2) | 200 | 69.3k | 93.3% | 90.7% | −2.7 |
+
+After 65 updates, 1-Sim and 5-Sim had similar success rates on these three LIBERO suites. On LIBERO-PRO, 5-Sim completed tasks more often after a missed grasp and generated fewer tokens per episode on average ([Section 5.3](https://arxiv.org/html/2612.41437v2#S5.SS3)).
+
+Episode counts include only LIBERO rollouts that contributed to training after filtering. The 7-Sim run also adds LIBERO-10 and uses frontier sampling.
+
+</details>
 
 ## Quick Start
 
-Follow the four-step workflow below to reproduce RUA-R1 training; see [`examples/agent/rpent/README.md`](examples/agent/rpent/README.md) for the complete training guide, dataset commands, and config matrix.
+Use `reproduce/rua-r1` for [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) and [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1).
 
-1. **Check out both paired branches**:
-   ```bash
-   git clone -b reproduce/rua-r1 https://github.com/RLinf/RLinf.git
-   git clone -b reproduce/rua-r1 https://github.com/RLinf/RPent.git
-   ```
-2. **Prepare task datasets** for your target simulators using `examples/agent/rpent/prepare_tasks.py`.
-3. **Start simulator and SAM 3 pools** from `RPent:reproduce/rua-r1` (`robots/rl/deploy/`).
-4. **Verify on a single node, then launch Stage 1 → Stage 2 training**:
-   ```bash
-   # Single-node Qwen3.5-4B verification
-   python examples/agent/rpent/train.py \
-     --config-name train_qwen3.5_4b_rpent_async_grpo \
-     runner.max_steps=2
+| Goal | Guide |
+| --- | --- |
+| Train Stage&nbsp;1 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
+| Train Stage&nbsp;2 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
+| Evaluation | [LIBERO trial](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start "Run 2 LIBERO episodes") · [4&nbsp;benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation "4 benchmarks, 1,469 valid episodes") |
 
-   # Stage 1 (5 simulators, Steps 1-65, 128 RL GPUs) -> Stage 2 (7 simulators, Steps 66-200, 128 RL GPUs)
-   python examples/agent/rpent/train.py \
-     --config-name train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu
-   python examples/agent/rpent/train.py \
-     --config-name train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu \
-     runner.resume_dir=/path/to/handoff_from_stage1/global_step_65
-   ```
+<details>
+<summary>Documentation and citations</summary>
 
-### Repository Layout (RUA-R1 Scope)
-
-| Path | Responsibility |
-| :--- | :--- |
-| [`examples/agent/rpent/`](examples/agent/rpent/README.md) | Training guide, Hydra entry point (`train.py`), dataset generator (`prepare_tasks.py`), and Stage 1 / Stage 2 / ablation configs (`config/`). |
-| `rlinf/agents/rpent/` | Multi-turn embodied agent loop, prefix-chain compaction handling, and multi-simulator task mixture loader. |
-| `rlinf/workers/` & `rlinf/algorithms/` | Collocated asynchronous rollout/actor orchestration, DAGPO three-policy off-policy correction, multi-environment buffer quotas, and frontier difficulty sampling. |
-| `tests/unit_tests/rpent_rl/` | Unit tests verifying loss/padding invariance, compaction chains, scheduler/buffer behavior, and config hygiene. |
-
-## Built on RLinf & RPent
-
-RUA-R1 is part of the **RLinf & RPent Open-Source Embodied RL Ecosystem**. If you are starting a new embodied RL or physical-agent project, we recommend beginning from the flagship `main` repositories:
-
-### [RLinf](https://github.com/RLinf/RLinf) — Reinforcement Learning Infrastructure for Embodied & Agentic AI
-
-**[RLinf](https://github.com/RLinf/RLinf)** is a flexible, scalable open-source RL framework built for post-training foundation models across embodied intelligence and agentic tasks. It supports Vision-Language-Action (VLA) models, Vision-Language Models (VLMs), World Models, and multi-turn online/asynchronous RL across Megatron-LM, FSDP, SGLang, and vLLM—with unified macro-to-micro scheduling for collocated, disaggregated, and hybrid GPU placement.
-
-- **Repository (`main`)**: [github.com/RLinf/RLinf](https://github.com/RLinf/RLinf)
-- **Documentation**: [English Docs](https://rlinf.readthedocs.io/en/latest/) · [中文文档](https://rlinf.readthedocs.io/zh-cn/latest/)
-- **Models & Website**: [HuggingFace (`RLinf`)](https://huggingface.co/RLinf) · [rlinf.org](https://rlinf.org/)
-- **Paper**: [RLinf: Flexible and Efficient Large-Scale Reinforcement Learning via Macro-to-Micro Flow Transformation](https://arxiv.org/abs/2509.15965)
-
-### [RPent](https://github.com/RLinf/RPent) — Agentic Infrastructure for the Physical World
-
-**[RPent (Recursive Physical Agent)](https://github.com/RLinf/RPent)** is a service-oriented, standardized, and composable framework for building embodied agents that perceive, reason, act, and evolve across simulators and real hardware. Beyond RUA-R1, RPent supports Code as Policy, Harness VLA, Lento 1.0, recursive memory, a trajectory data flywheel, an interactive multi-benchmark leaderboard, and zero-shot real-robot extensions.
-
-- **Repository (`main`)**: [github.com/RLinf/RPent](https://github.com/RLinf/RPent) · **RUA-R1 Companion Branch**: [`RPent:reproduce/rua-r1`](https://github.com/RLinf/RPent/tree/reproduce/rua-r1)
-- **Documentation & Leaderboard**: [English Docs](https://rpent.readthedocs.io/en/latest/) · [中文文档](https://rpent.readthedocs.io/zh-cn/latest/) · [Leaderboard](https://rpent.readthedocs.io/en/latest/rst_source/leaderboard/index.html)
-- **Papers**: [Harness VLA](https://arxiv.org/abs/2607.08448) · [Lento 1.0](https://arxiv.org/abs/2612.18627)
-
-## Citation
-
-If you build on **RLinf**, **RPent**, or **RUA-R1**, please cite our work:
+[RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/)
 
 ```bibtex
+@article{xu2026ruar1,
+  title={RUA-R1: Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents},
+  author={Xu, Zhexuan and Yan, Yuchen and Li, Zuojun and Cheng, Ke and Peng, Changwei and Lin, Hao and Zhu, Chunyang and Guo, Zhen and Huang, Zhanpeng and Jia, Ranwen and Shen, Caizimu and Zhang, Jialin and Fu, Xu and Ke, Lei and Chen, Zhijun and Li, Yanghao and Tang, Wenhao and Li, Wenbo and Chen, Yinuo and Yao, Qi and Yang, Ke and Wang, Weiyang and Liu, Shengbang and Chen, Yufan and Yu, Haoyang and Li, Tianlin and Zhang, Quanlu and Li, Boxun and Gao, Feng and Yu, Chao and Wang, Yu},
+  journal={arXiv preprint arXiv:2612.41437},
+  year={2026}
+}
+
 @article{yu2025rlinf,
   title={RLinf: Flexible and Efficient Large-scale Reinforcement Learning via Macro-to-Micro Flow Transformation},
   author={Yu, Chao and Wang, Yuanqing and Guo, Zhen and Lin, Hao and Xu, Si and Zang, Hongzhi and Zhang, Quanlu and Wu, Yongji and Zhu, Chunyang and Hu, Junhao and others},
@@ -123,6 +96,4 @@ If you build on **RLinf**, **RPent**, or **RUA-R1**, please cite our work:
 }
 ```
 
-## Community & Contact
-
-Join our open-source community via [WeChat](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true), [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true), or [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true), or open an issue on [RLinf](https://github.com/RLinf/RLinf) / [RPent](https://github.com/RLinf/RPent).
+</details>

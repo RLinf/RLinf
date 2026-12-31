@@ -47,6 +47,18 @@ def unique_states(states) -> list[dict]:
     return result
 
 
+def _extract_bddl_language(bddl_path: str, default_language: str) -> str:
+    """Match RPent's LIBERO-PRO instructions, which can differ from file names."""
+    try:
+        text = Path(bddl_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return default_language
+    match = re.search(r"\(:language\s+([^\n\r)]+)\)", text)
+    if match is None:
+        return default_language
+    return " ".join(match.group(1).split()) or default_language
+
+
 def write_libero_tasks(args: argparse.Namespace) -> None:
     """Write the complete native training pool or a fixed regression panel."""
     if args.libero_config_path is not None:
@@ -81,6 +93,11 @@ def write_libero_tasks(args: argparse.Namespace) -> None:
                     "unique_states": available,
                 }
             )
+            prompt = bench.get_task(task).language
+            if args.libero_type == "pro":
+                prompt = _extract_bddl_language(
+                    bench.get_task_bddl_file_path(task), prompt
+                )
             for entry in selected:
                 answer = {
                     "environment": "libero",
@@ -91,7 +108,7 @@ def write_libero_tasks(args: argparse.Namespace) -> None:
                 }
                 rows.append(
                     {
-                        "prompt": bench.get_task(task).language,
+                        "prompt": prompt,
                         "answer": json.dumps(answer, sort_keys=True),
                         "query_id": f"{suite}-t{task}-state{entry['init_state_id']}",
                     }
@@ -124,6 +141,8 @@ def write_robotwin_tasks(args: argparse.Namespace) -> None:
                 "task_config": task_config,
                 "seed": seed,
             }
+            if "fallback_seeds" in entry:
+                answer["fallback_seeds"] = entry["fallback_seeds"]
             rows.append(
                 {
                     "query_id": f"{task_config}-{task}-{seed}",
@@ -295,9 +314,10 @@ def write_robodojo_tasks(args: argparse.Namespace) -> None:
         raise ValueError(f"RoboDojo layouts must be in [0, 19], got {layouts}")
     env_cfg_type = str(args.robodojo_env_cfg_type)
     rows = []
-    for task_name in task_names:
-        pretty = task_name.replace("_", " ")
-        for seed in seeds:
+    # The released training split groups tasks by seed before shuffling.
+    for seed in seeds:
+        for task_name in task_names:
+            pretty = task_name.replace("_", " ")
             for layout in layouts:
                 answer = {
                     "environment": "robodojo",
@@ -412,6 +432,11 @@ def write_robopaint_tasks(args: argparse.Namespace) -> None:
             continue
         try:
             query_id, task = _robopaint_catalog_task(json.loads(line))
+            if (
+                args.robopaint_stage is not None
+                and task.get("stage") != args.robopaint_stage
+            ):
+                continue
             if query_id in query_ids:
                 raise ValueError(f"duplicate task identity {query_id}")
         except ValueError as exc:
@@ -508,10 +533,16 @@ def main() -> None:
     mode.add_argument(
         "--libero-10",
         action="store_true",
-        help="Prepare LIBERO-Long (libero_10) suite tasks",
+        help="Write LIBERO-Long training tasks to libero_10.jsonl for Stage 2",
     )
     mode.add_argument(
         "--robopaint-catalog", type=Path, help="RPent RoboPaint JSONL catalog"
+    )
+    parser.add_argument(
+        "--robopaint-stage",
+        type=int,
+        choices=(1, 2, 3),
+        help="Select one tier from a combined RoboPaint catalog",
     )
     parser.add_argument(
         "--layouts",
@@ -530,6 +561,8 @@ def main() -> None:
         "--split", choices=("train", "dev", "test", "eval"), default="train"
     )
     args = parser.parse_args()
+    if args.robopaint_stage is not None and args.robopaint_catalog is None:
+        parser.error("--robopaint-stage requires --robopaint-catalog")
     if args.metaworld:
         write_metaworld_tasks(args)
     elif args.robolab_catalog is not None:
@@ -556,6 +589,8 @@ def main() -> None:
     else:
         if args.libero_10:
             args.suites = ("libero_10",)
+            if args.split == "train":
+                args.split = "libero_10"
         write_libero_tasks(args)
 
 
