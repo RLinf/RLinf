@@ -179,10 +179,9 @@ rollout
        ``null``) whose tensors remain in FP32 when syncing weights from an FSDP
        actor to an SGLang rollout engine (for example ``["visual", "A_log"]`` to
        preserve VLM vision towers and Mamba/GDN ``A_log`` decay parameters).
-       Unlike ``actor.fsdp_config.mixed_precision.fp32_modules`` (which matches
-       ``nn.Module`` paths), this matches full HF parameter names (so leaf
-       parameters such as ``A_log`` are supported). Supported only when
-       ``rollout.rollout_backend: sglang`` and ``actor.training_backend: fsdp``.
+       Matches full HF parameter names (so leaf parameters such as ``A_log``
+       are supported). Supported only when ``rollout.rollout_backend: sglang``
+       and ``actor.training_backend: fsdp``.
 
 **SGLang backend (``rollout.sglang``):**
 
@@ -444,9 +443,6 @@ actor
         param_dtype: ${actor.model.precision}
         reduce_dtype: ${actor.model.precision}
         buffer_dtype: ${actor.model.precision}
-        fp32_modules: null
-        fp32_modules_tf32: null
-        fp32_residual: False
 
       amp_autocast:
         enabled: False
@@ -756,32 +752,6 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Reduction dtype.
    * - ``actor.fsdp_config.mixed_precision.buffer_dtype``
      - Buffer dtype.
-   * - ``actor.fsdp_config.mixed_precision.fp32_modules``
-     - Optional list of dot-delimited ``nn.Module`` path names (default
-       ``null``, requires ``strategy: fsdp2``) kept in FP32 with AMP autocast
-       disabled and SDPA attention enabled (e.g., ``["model.visual"]`` for VLM
-       vision encoders). Unmatched targets or targets with tied weights
-       crossing the sharding boundary fail fast at wrap time.
-   * - ``actor.fsdp_config.mixed_precision.fp32_modules_tf32``
-     - Optional boolean (default ``null``). When explicitly set alongside
-       ``fp32_modules``, updates process-wide
-       ``torch.backends.cuda.matmul.allow_tf32`` and
-       ``torch.backends.cudnn.allow_tf32`` (``true`` keeps fast TF32 matmuls on
-       FP32 modules; ``false`` enforces strict IEEE FP32; ``null`` leaves
-       PyTorch's process defaults unchanged).
-   * - ``actor.fsdp_config.mixed_precision.fp32_residual``
-     - Boolean, default ``false`` (requires ``strategy: fsdp2``). Keeps the
-       text backbone's residual stream in FP32 while running linear projections
-       in ``param_dtype`` (e.g., BF16), scoping ``cast_forward_inputs=False``
-       to ``text_backbone`` FSDP2 units so non-text towers such as BF16 VLM
-       vision blocks continue casting inputs normally. Recommended VLM
-       precision recipe: ``actor.model.precision: fp32`` (keeps sharded storage
-       weights in FP32 so HF VLMs such as Qwen3-VL/Qwen3.5 do not downcast
-       ``pixel_values`` via ``visual.dtype``), ``strategy: fsdp2``,
-       ``param_dtype: bf16``, ``reduce_dtype: fp32``,
-       ``fp32_modules: ["model.visual"]``, ``fp32_modules_tf32: True``,
-       ``fp32_residual: True``, ``actor.use_fp32_head: True``, and
-       ``rollout.sync_fp32_modules: ["visual", "A_log"]``.
    * - ``actor.fsdp_config.amp_autocast.enabled``
      - Enable automatic mixed-precision (AMP) training.
    * - ``actor.fsdp_config.amp_autocast.precision``

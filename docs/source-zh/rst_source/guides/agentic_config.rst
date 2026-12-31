@@ -164,7 +164,7 @@ rollout
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
    * - ``rollout.sync_fp32_modules``
-     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。与按 ``nn.Module`` 路径匹配的 ``actor.fsdp_config.mixed_precision.fp32_modules`` 不同，此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数）。仅支持 ``rollout.rollout_backend: sglang`` 且 ``actor.training_backend: fsdp``。
+     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数），仅支持 ``rollout.rollout_backend: sglang`` 且 ``actor.training_backend: fsdp``。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -425,9 +425,6 @@ actor
         param_dtype: ${actor.model.precision}
         reduce_dtype: ${actor.model.precision}
         buffer_dtype: ${actor.model.precision}
-        fp32_modules: null
-        fp32_modules_tf32: null
-        fp32_residual: False
 
       amp_autocast:
         enabled: False
@@ -713,12 +710,6 @@ actor
      - 规约数据类型。
    * - ``actor.fsdp_config.mixed_precision.buffer_dtype``
      - 缓冲区数据类型。
-   * - ``actor.fsdp_config.mixed_precision.fp32_modules``
-     - 可选的点分隔 ``nn.Module`` 路径列表（默认 ``null``，要求 ``strategy: fsdp2``），将匹配的子模块保持在 FP32 并禁用 AMP autocast、启用 SDPA 注意力（例如 VLM 视觉编码器配置 ``["model.visual"]``）。未命中任何子模块或存在跨分片边界共享（tied）权重时将在 wrap 阶段直接报错。
-   * - ``actor.fsdp_config.mixed_precision.fp32_modules_tf32``
-     - 可选布尔值（默认 ``null``）。与 ``fp32_modules`` 配合显式设置时，会修改进程级 ``torch.backends.cuda.matmul.allow_tf32`` 与 ``torch.backends.cudnn.allow_tf32``\ （``true`` 保留 FP32 模块的 TF32 加速；``false`` 强制严格 IEEE FP32；``null`` 保持 PyTorch 默认不变）。
-   * - ``actor.fsdp_config.mixed_precision.fp32_residual``
-     - 布尔值，默认 ``false``\ （要求 ``strategy: fsdp2``）。在保持线性层以 ``param_dtype``\ （如 BF16）计算的同时，将文本主干的残差流保持在 FP32；仅对 ``text_backbone`` 内的 FSDP2 单元设置 ``cast_forward_inputs=False``，非文本分支（如 BF16 VLM 视觉模块）继续正常转换输入。推荐 VLM 混合精度配置：``actor.model.precision: fp32``\ （保持分片存储权重为 FP32，避免 HF VLM 通过 ``visual.dtype`` 提前将 ``pixel_values`` 截断为 BF16）、``strategy: fsdp2``、``param_dtype: bf16``、``reduce_dtype: fp32``、``fp32_modules: ["model.visual"]``、``fp32_modules_tf32: True``、``fp32_residual: True``、``actor.use_fp32_head: True`` 与 ``rollout.sync_fp32_modules: ["visual", "A_log"]``。
    * - ``actor.fsdp_config.amp_autocast.enabled``
      - 启用自动混合精度（AMP）训练。
    * - ``actor.fsdp_config.amp_autocast.precision``

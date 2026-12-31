@@ -56,23 +56,9 @@ from rlinf.hybrid_engines.fsdp import (
     fully_shard,
     to_local_if_dtensor,
 )
-from rlinf.hybrid_engines.fsdp.fp32_precision import (
-    _wrap_fp32_disable_autocast as _wrap_fp32_disable_autocast,
-)
-from rlinf.hybrid_engines.fsdp.fp32_precision import (
-    apply_fsdp2_precision_plan,
-    build_fsdp2_precision_plan,
-)
-from rlinf.hybrid_engines.fsdp.fp32_precision import (
-    get_fp32_residual_text_modules as get_fp32_residual_text_modules,
-)
-from rlinf.hybrid_engines.fsdp.fp32_precision import (
-    install_fp32_residual_stream as install_fp32_residual_stream,
-)
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster, ClusterEnvVar
 from rlinf.utils.logging import get_logger
-from rlinf.utils.precision import matches_fp32_module as matches_fp32_module
 
 
 class FSDPVersion(str, Enum):
@@ -498,11 +484,6 @@ def apply_fsdp2_to_model(
     mp_policy: MixedPrecisionPolicy,
     offload_policy: CPUOffloadPolicy,
     reshard_after_forward: bool,
-    fp32_modules: tuple[str, ...] = (),
-    fp32_mp_policy: Optional[MixedPrecisionPolicy] = None,
-    residual_fp32_norms: Optional[Iterable[torch.nn.Module]] = None,
-    residual_text_modules: Optional[Iterable[torch.nn.Module]] = None,
-    fp32_residual: bool = False,
 ):
     """
     FSDP2 version of module sharding application, corresponding to FSDP1's auto_wrap_policy logic
@@ -563,46 +544,46 @@ def apply_fsdp2_to_model(
         module, "_fsdp_wrap_embeddings", True
     )
 
-    ignored_params: set[torch.nn.Parameter] = set()
-    supports_ignored_params = _fsdp2_fully_shard_supports_ignored_params()
-    if supports_ignored_params:
+    modules_to_shard = []
+
+    for name, submodule in module.named_modules():
+        if (
+            submodule.__class__.__name__ in transformer_cls_names
+            or (custom_module_classes and isinstance(submodule, custom_module_classes))
+            or (
+                no_split_name_set
+                and getattr(submodule, "_fsdp_wrap_name", None) in no_split_name_set
+            )
+            or (isinstance(submodule, torch.nn.Embedding) and wrap_embeddings)
+        ):
+            modules_to_shard.append((name, submodule, "transformer_or_embedding"))
+
+    # named_modules() returns submodules outermost-first, but fully_shard should
+    # be applied inside-out. Reversing ensures child modules are wrapped first,
+    # so the parent only shards the remaining (non-wrapped) parameters.
+    for name, submodule, module_type in reversed(modules_to_shard):
+        fully_shard(
+            submodule,
+            mesh=device_mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=reshard_after_forward,
+        )
+
+    root_kwargs = {
+        "mesh": device_mesh,
+        "mp_policy": mp_policy,
+        "offload_policy": offload_policy,
+        "reshard_after_forward": False,
+    }
+
+    if _fsdp2_fully_shard_supports_ignored_params():
         ignored_module_classes = config.get(
             "ignored_module_classes"
         ) or wrap_policy_config.get("ignored_module_classes")
         ignored_params = _collect_ignored_params_for_fsdp2(
             module, ignored_module_classes
         )
-
-    plan = build_fsdp2_precision_plan(
-        module,
-        transformer_cls_names=transformer_cls_names,
-        custom_module_classes=custom_module_classes,
-        no_split_name_set=no_split_name_set,
-        wrap_embeddings=wrap_embeddings,
-        mp_policy=mp_policy,
-        fp32_modules=fp32_modules,
-        fp32_mp_policy=fp32_mp_policy,
-        residual_fp32_norms=residual_fp32_norms,
-        residual_text_modules=residual_text_modules,
-        fp32_residual=fp32_residual,
-        ignored_params=ignored_params,
-    )
-    apply_fsdp2_precision_plan(
-        plan,
-        device_mesh=device_mesh,
-        offload_policy=offload_policy,
-        reshard_after_forward=reshard_after_forward,
-        shard_fn=fully_shard,
-    )
-
-    root_kwargs = {
-        "mesh": device_mesh,
-        "mp_policy": plan.root_mp_policy,
-        "offload_policy": offload_policy,
-        "reshard_after_forward": False,
-    }
-
-    if supports_ignored_params:
         root_kwargs["ignored_params"] = ignored_params
     elif (
         "ignored_module_classes" in config

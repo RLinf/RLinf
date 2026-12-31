@@ -27,11 +27,6 @@ from rlinf.hybrid_engines.fsdp import (
     MixedPrecisionPolicy,
     OffloadPolicy,
 )
-from rlinf.hybrid_engines.fsdp.fp32_precision import (
-    get_fp32_residual_text_modules,
-    install_fp32_residual_stream,
-    uninstall_fp32_residual_stream,
-)
 from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
@@ -40,7 +35,6 @@ from rlinf.hybrid_engines.fsdp.utils import (
     clip_grad_by_total_norm_,
     get_grad_norm,
 )
-from rlinf.utils.precision import normalize_fp32_modules
 from rlinf.utils.utils import clear_memory
 
 
@@ -74,58 +68,12 @@ class FSDP2Strategy(FSDPStrategyBase):
         mixed_precision_config = self.cfg.fsdp_config.mixed_precision
         param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
         reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)
-        fp32_residual = bool(mixed_precision_config.get("fp32_residual", False))
-        # Preserve configured cast_forward_inputs on non-text modules (such as
-        # BF16 VLM vision towers); text_backbone units receive
-        # cast_forward_inputs=False via residual_text_modules inside
-        # apply_fsdp2_to_model so the text residual stream stays in FP32.
         cast_forward_inputs = mixed_precision_config.get("cast_forward_inputs", True)
-        fp32_modules = normalize_fp32_modules(
-            mixed_precision_config.get("fp32_modules", None),
-            field_name="fsdp_config.mixed_precision.fp32_modules",
-        )
-        residual_fp32_norms: set[nn.Module] = set()
-        residual_text_modules: set[nn.Module] = set()
-        installed_residual_here = False
-        if fp32_residual:
-            was_installed = bool(
-                getattr(model, "_rlinf_fp32_residual_installed", False)
-            )
-            residual_compute_dtype = param_dtype
-            if residual_compute_dtype is None:
-                amp_cfg = self.cfg.fsdp_config.get("amp_autocast", None)
-                if amp_cfg is not None and bool(amp_cfg.get("enabled", False)):
-                    residual_compute_dtype = torch_dtype_from_precision(
-                        amp_cfg.get("precision", None)
-                    )
-            if residual_compute_dtype is None:
-                residual_compute_dtype = next(
-                    (p.dtype for p in model.parameters() if p.is_floating_point()),
-                    torch.float32,
-                )
-            residual_fp32_norms = install_fp32_residual_stream(
-                model,
-                compute_dtype=residual_compute_dtype,
-                fp32_modules=fp32_modules,
-            )
-            installed_residual_here = not was_installed
-            residual_text_modules = get_fp32_residual_text_modules(model)
 
         mp_policy = MixedPrecisionPolicy(
             param_dtype=param_dtype,
             reduce_dtype=reduce_dtype,
             cast_forward_inputs=cast_forward_inputs,
-        )
-        # FP32 modules always cast incoming bf16 activations (e.g. pixel_values)
-        # up to fp32 on entry so vision encoders stay numerically stable.
-        fp32_mp_policy = (
-            MixedPrecisionPolicy(
-                param_dtype=torch.float32,
-                reduce_dtype=torch.float32,
-                cast_forward_inputs=True,
-            )
-            if fp32_modules
-            else None
         )
 
         offload_policy = (
@@ -134,39 +82,14 @@ class FSDP2Strategy(FSDPStrategyBase):
             else OffloadPolicy()
         )
 
-        try:
-            fsdp2_model: FSDPModule = apply_fsdp2_to_model(
-                module=model,
-                config=self.cfg.fsdp_config,
-                device_mesh=device_mesh,
-                mp_policy=mp_policy,
-                offload_policy=offload_policy,
-                reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
-                fp32_modules=fp32_modules,
-                fp32_mp_policy=fp32_mp_policy,
-                residual_fp32_norms=residual_fp32_norms,
-                residual_text_modules=residual_text_modules,
-                fp32_residual=fp32_residual,
-            )
-        except BaseException:
-            if installed_residual_here:
-                uninstall_fp32_residual_stream(model)
-            raise
-
-        fp32_modules_tf32 = mixed_precision_config.get("fp32_modules_tf32", None)
-        if fp32_modules and fp32_modules_tf32 is not None:
-            allow_tf32 = bool(fp32_modules_tf32)
-            if self.logger is not None:
-                self.logger.info(
-                    f"[FSDP2] Setting process-wide CUDA/cuDNN allow_tf32={allow_tf32} "
-                    "from fsdp_config.mixed_precision.fp32_modules_tf32."
-                )
-            if hasattr(torch.backends, "cuda") and hasattr(
-                torch.backends.cuda, "matmul"
-            ):
-                torch.backends.cuda.matmul.allow_tf32 = allow_tf32
-            if hasattr(torch.backends, "cudnn"):
-                torch.backends.cudnn.allow_tf32 = allow_tf32
+        fsdp2_model: FSDPModule = apply_fsdp2_to_model(
+            module=model,
+            config=self.cfg.fsdp_config,
+            device_mesh=device_mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
+        )
 
         return fsdp2_model
 
