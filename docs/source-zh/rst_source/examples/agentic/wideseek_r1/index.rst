@@ -65,6 +65,7 @@ WideSeek-R1
       .. code-block:: bash
 
          hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         chmod +x ./Wiki-2018-Corpus/qdrant/qdrant
          hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
 
       如需在多次任务间或跨节点共享常驻检索服务，在 ``8000`` 端口启动一次即可：

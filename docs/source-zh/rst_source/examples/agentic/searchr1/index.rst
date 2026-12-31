@@ -63,6 +63,7 @@ Search-R1 强化学习训练
       .. code-block:: bash
 
          hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         chmod +x ./Wiki-2018-Corpus/qdrant/qdrant
          hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
 
       单机运行 ``rlinf train`` 或 ``rlinf eval`` 时，RLinf 自动读取 ``./Wiki-2018-Corpus`` 与 ``./e5-base-v2`` 拉起 Qdrant 和编码器，并在退出时清理进程。

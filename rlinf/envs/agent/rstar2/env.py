@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 import uuid
@@ -38,6 +39,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import traceback
@@ -168,6 +170,7 @@ def _main() -> None:
 
     raw_timeout = os.environ.get("RLINF_TIMEOUT_S")
     timer = None
+    has_sigalrm = hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer")
     if raw_timeout:
         try:
             timeout_s = float(raw_timeout)
@@ -177,6 +180,10 @@ def _main() -> None:
             timer = threading.Timer(timeout_s, lambda: _finish(124))
             timer.daemon = True
             timer.start()
+            # OS-level fallback kills GIL-bound C code before outer sandbox exec timeout.
+            if has_sigalrm:
+                signal.signal(signal.SIGALRM, signal.SIG_DFL)
+                signal.setitimer(signal.ITIMER_REAL, timeout_s + 0.25)
 
     try:
         sys.stdin = io.StringIO(stdin_text)
@@ -184,6 +191,8 @@ def _main() -> None:
     finally:
         if timer is not None:
             timer.cancel()
+        if has_sigalrm:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
         _flush()
 
 
@@ -303,7 +312,15 @@ class Rstar2CodeEnv(AgentEnv):
                 )
             finally:
                 if sb.workdir is not None:
-                    CoWWorkspaceMixin.remove_workspace(sb.workdir / call_dir)
+                    call_path = sb.workdir / call_dir
+                    CoWWorkspaceMixin.remove_workspace(call_path)
+                    # Fallback for root-owned files created inside a container on a non-root host.
+                    if call_path.exists():
+                        with contextlib.suppress(Exception):
+                            await sb.exec(["rm", "-rf", call_dir], timeout_s=5.0)
+                else:
+                    with contextlib.suppress(Exception):
+                        await sb.exec(["rm", "-rf", call_dir], timeout_s=5.0)
 
         if not res.timed_out and res.exit_code == 0:
             parts = ["Tool call success"]
@@ -316,7 +333,7 @@ class Rstar2CodeEnv(AgentEnv):
 
         # Include "error" in failure reasons so rStar2's roc_error_ratio filter
         # detects failed tool responses consistently across timeouts and crashes.
-        if res.timed_out or res.exit_code == 124:
+        if res.timed_out or res.exit_code in (124, 142, -14):
             reason = "Timeout error"
         else:
             reason = "Runtime error"

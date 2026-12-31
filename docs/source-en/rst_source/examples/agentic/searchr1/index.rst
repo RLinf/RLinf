@@ -63,6 +63,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         chmod +x ./Wiki-2018-Corpus/qdrant/qdrant
          hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
 
       Single-node ``rlinf train`` and ``rlinf eval`` launch Qdrant and the E5 encoder automatically from ``./Wiki-2018-Corpus`` and ``./e5-base-v2``, and stop them on exit.

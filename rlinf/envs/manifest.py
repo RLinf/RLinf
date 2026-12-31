@@ -74,6 +74,7 @@ class LazyEnvLoader:
     """
 
     resolve: Callable[[Any], type[Any]] | str
+    explicit_max_clients: bool = True
 
 
 EnvLoaderRef = type[Any] | LazyEnvLoader | Callable[..., Any] | str

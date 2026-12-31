@@ -65,6 +65,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
       .. code-block:: bash
 
          hf download --repo-type dataset RLinf/Wiki-2018-Corpus --local-dir ./Wiki-2018-Corpus
+         chmod +x ./Wiki-2018-Corpus/qdrant/qdrant
          hf download intfloat/e5-base-v2 --local-dir ./e5-base-v2
 
       To share one resident retrieval server across jobs or nodes, start it on port ``8000``:

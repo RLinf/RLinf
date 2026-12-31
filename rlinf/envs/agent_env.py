@@ -1009,6 +1009,14 @@ class AgentEnv(Env):
                 f"{cls.__name__} missing required sandbox roles {missing}; "
                 f"got {sorted(validated)}."
             )
+        allowed_roles = set(cls.required_sandboxes) | set(cls.optional_sandboxes)
+        if allowed_roles:
+            unknown = sorted(set(validated) - allowed_roles)
+            if unknown:
+                raise ValueError(
+                    f"{cls.__name__} got unknown sandbox role(s) {unknown}; "
+                    f"allowed roles: {sorted(allowed_roles)}."
+                )
         return validated
 
     @classmethod
@@ -1055,6 +1063,15 @@ class AgentEnv(Env):
                 raise ValueError(
                     f"Environment {label!r} requires sandbox roles {missing}; "
                     f"configured roles: {sorted(normalized)}."
+                )
+
+        allowed_roles = set(cls.required_sandboxes) | set(cls.optional_sandboxes)
+        if allowed_roles:
+            unknown = sorted(set(normalized) - allowed_roles)
+            if unknown:
+                raise ValueError(
+                    f"Environment {label!r} got unknown sandbox role(s) {unknown}; "
+                    f"allowed roles: {sorted(allowed_roles)}."
                 )
 
         for role, sb in normalized.items():

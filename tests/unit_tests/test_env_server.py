@@ -16893,30 +16893,132 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                                     == 3
                                 )
 
-        # 6b. Shared _post_op fails over cleanly to a healthy shard when its pinned shard goes down.
-        srv_a = EnvServer(_ConcurrentSharedEnv, num_envs=1)
-        srv_b = EnvServer(_ConcurrentSharedEnv, num_envs=1)
-        await srv_a.start()
-        await srv_b.start()
-        try:
-            async with EnvServer.from_endpoints([srv_a.url, srv_b.url]) as head_fo:
-                async with head_fo.client() as fo_client:
-                    await fo_client.allocate()
-                    assert fo_client._allocation is not None
-                    first_url = fo_client._allocation.url
-                    victim = srv_a if first_url == srv_a.url else srv_b
-                    survivor = srv_b if victim is srv_a else srv_a
-                    await victim.close()
-                    assert (
-                        await fo_client.call_tool(
-                            "slow_echo", {"value": "failover", "delay_s": 0.0}
-                        )
-                        == "echo:failover"
-                    )
-                    assert fo_client._allocation.url == survivor.url
-        finally:
-            await srv_a.close()
-            await srv_b.close()
+                    # 6b. Shared _post_op recovers once from HTTP 404 (server restart on same port)
+                    #     and preserves allocate(group_id=...) across shard failover.
+                    srv_a = EnvServer(_ConcurrentSharedEnv, num_envs=1)
+                    srv_b = EnvServer(_ConcurrentSharedEnv, num_envs=1)
+                    await srv_a.start()
+                    await srv_b.start()
+                    try:
+                        async with EnvServer.from_endpoints(
+                            [srv_a.url, srv_b.url]
+                        ) as head_fo:
+                            async with head_fo.client() as fo_client:
+                                await fo_client.allocate(group_id="job-1")
+                                assert fo_client._allocation is not None
+                                first_url = fo_client._allocation.url
+                                # Simulate server-side eviction (404) without shard outage.
+                                target_srv = srv_a if first_url == srv_a.url else srv_b
+                                async with target_srv._pool.lock:
+                                    target_srv._pool.detach_client_locked(
+                                        fo_client.client_id
+                                    )
+                                assert (
+                                    await fo_client.call_tool(
+                                        "slow_echo",
+                                        {"value": "rebound", "delay_s": 0.0},
+                                    )
+                                    == "echo:rebound"
+                                )
+                                assert first_url not in fo_client._unhealthy_urls
+                                # Also verify single-shard 404 eviction rebinds on the same URL.
+                                async with srv_a.client() as single_404:
+                                    await single_404.allocate(group_id="job-single")
+                                    async with srv_a._pool.lock:
+                                        srv_a._pool.detach_client_locked(
+                                            single_404.client_id
+                                        )
+                                    assert (
+                                        await single_404.call_tool(
+                                            "slow_echo",
+                                            {"value": "same-url", "delay_s": 0.0},
+                                        )
+                                        == "echo:same-url"
+                                    )
+                                # Now shut down the active shard and verify failover keeps group_id="job-1".
+                                active_url = fo_client._allocation.url
+                                victim = srv_a if active_url == srv_a.url else srv_b
+                                survivor = srv_b if victim is srv_a else srv_a
+                                await victim.close()
+                                assert (
+                                    await fo_client.call_tool(
+                                        "slow_echo",
+                                        {"value": "failover", "delay_s": 0.0},
+                                    )
+                                    == "echo:failover"
+                                )
+                                assert fo_client._allocation.url == survivor.url
+                                async with survivor.client() as ctrl:
+                                    assert await ctrl.cancel_group("job-1") >= 1
+                                with pytest.raises(RPCError) as cancelled_err:
+                                    await fo_client.call_tool(
+                                        "slow_echo",
+                                        {"value": "after-cancel", "delay_s": 0.0},
+                                    )
+                                assert cancelled_err.value.status == 410
+                    finally:
+                        await srv_a.close()
+                        await srv_b.close()
+
+        # 6c. Shared /stop is rejected with HTTP 400; ephemeral /mcp calls survive idle_timeout_s;
+        #     failed shared startup list_tools() cleans up uncommitted env + sandbox.
+        async with EnvServer(
+            _ConcurrentSharedEnv, num_envs=1, idle_timeout_s=0.15
+        ) as idle_srv:
+            async with idle_srv.client() as c_stop:
+                with pytest.raises(RPCError) as stop_exc:
+                    await c_stop.stop()
+                assert stop_exc.value.status == 400
+            async with ClientSession() as http:
+                async with http.post(
+                    f"{idle_srv.url}/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "slow_echo",
+                            "arguments": {"value": "long", "delay_s": 0.35},
+                        },
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["result"]["content"][0]["text"] == "echo:long"
+
+        closed_flags: list[bool] = []
+        created_workdirs: list[Path] = []
+
+        class _FailToolsSharedEnv(AgentEnv):
+            required_sandboxes = ("app",)
+
+            def __init__(self, cfg=None) -> None:
+                del cfg
+                wd = self.sandboxes["app"].workdir
+                if wd is not None:
+                    created_workdirs.append(wd)
+
+            def setup(self, sample):
+                del sample
+                return "ok"
+
+            def evaluate(self, sample=None):
+                del sample
+                return 1.0
+
+            def list_tools(self):
+                raise RuntimeError("boom during tool discovery")
+
+            def close(self) -> None:
+                closed_flags.append(True)
+
+        fail_srv = EnvServer(
+            _FailToolsSharedEnv, num_envs=1, sandbox={"app": LocalSandbox()}
+        )
+        with pytest.raises(RuntimeError, match="boom during tool discovery"):
+            await fail_srv.start()
+        assert closed_flags == [True]
+        assert created_workdirs and not created_workdirs[0].exists()
 
         # 7. Bounded max_clients=2 admits 2 concurrent clients, rejects 3rd with 409, then admits after release,
         #    and allocate_batch_locked handles uneven load + 409 without corrupting entry state.
@@ -16948,13 +17050,96 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                         == "echo:ok"
                     )
 
-        # 8. Explicit EnvManifest(max_clients=1) is honored on AgentEnv, and raw max_clients=None overrides base.
+        # 7b. Temporary 409 saturation by an independent client does not permanently bias another root.
+        async with (
+            EnvServer(_BoundedSharedEnv, num_envs=1) as bs1,
+            EnvServer(_BoundedSharedEnv, num_envs=1) as bs2,
+        ):
+            async with EnvServer.from_endpoints([bs1.url, bs2.url]) as b_head:
+                async with (
+                    bs1.client() as ext1,
+                    bs1.client() as ext2,
+                    b_head.client() as b_root,
+                ):
+                    await ext1.allocate()
+                    await ext2.allocate()
+                    # bs1 is full; b_root falls over to bs2.
+                    async with b_root.new_session() as s_sat:
+                        assert (
+                            await s_sat.call_tool(
+                                "slow_echo", {"value": "sat", "delay_s": 0.0}
+                            )
+                            == "echo:sat"
+                        )
+                    await ext1.release()
+                    await ext2.release()
+                    c1_b = bs1._pool.envs[0].env.calls
+                    c2_b = bs2._pool.envs[0].env.calls
+                    for idx in range(4):
+                        async with b_root.new_session() as s_rec:
+                            await s_rec.call_tool(
+                                "slow_echo", {"value": f"r{idx}", "delay_s": 0.0}
+                            )
+                    assert bs1._pool.envs[0].env.calls - c1_b == 2
+                    assert bs2._pool.envs[0].env.calls - c2_b == 2
+
+        # 8. Ownership consistency: explicit EnvManifest(max_clients=1) resets AgentEnv sandboxes,
+        #    lazy=True omitting max_clients fails fast on shared AgentEnv, physical+shared is rejected,
+        #    and raw max_clients=None overrides base.
+        class _ResetCheckAgentEnv(AgentEnv):
+            required_sandboxes = ("app",)
+
+            async def setup(self, sample):
+                del sample
+                return "ok"
+
+            def evaluate(self, sample=None):
+                del sample
+                return 1.0
+
         forced_manifest = EnvManifest(
-            name="forced_excl_shared", loader=_ConcurrentSharedEnv, max_clients=1
+            name="forced_excl_shared", loader=_ResetCheckAgentEnv, max_clients=1
         )
-        async with EnvServer.from_manifest(forced_manifest, num_envs=1) as excl_srv:
+        async with EnvServer.from_manifest(
+            forced_manifest, num_envs=1, sandbox={"app": LocalSandbox()}
+        ) as excl_srv:
             assert excl_srv._pool.max_clients == 1
             assert excl_srv._pool.is_exclusive
+            async with excl_srv.client() as ec:
+                await ec.reset()
+                await ec.put_file("marker.txt", b"hello")
+                await ec.reset()
+                with pytest.raises(RPCError) as missing_exc:
+                    await ec.get_file("marker.txt")
+                assert missing_exc.value.status == 404
+
+        class _PhysicalRejectEnv(Env):
+            physical = True
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {}, {}
+
+            def step(self, action):
+                del action
+                return {}, 0.0, True, False, {}
+
+        bad_phys_manifest = EnvManifest(
+            name="bad_phys_shared", loader=_PhysicalRejectEnv, max_clients=None
+        )
+        with pytest.raises(ValueError, match="Physical environment"):
+            async with EnvServer.from_manifest(bad_phys_manifest, num_envs=1):
+                pass
+
+        lazy_bad_name = f"tmp_lazy_bad_{uuid.uuid4().hex[:8]}"
+        register_env(lazy_bad_name, lazy=True)(lambda _cfg=None: _ConcurrentSharedEnv)
+        try:
+            with pytest.raises(ValueError, match="omitted max_clients"):
+                async with EnvServer.from_name(lazy_bad_name, num_envs=1):
+                    pass
+        finally:
+            with EnvRegistry._LOCK:
+                EnvRegistry._MANIFESTS.pop(lazy_bad_name, None)
         with EnvRegistry._LOCK:
             prev_reg = EnvRegistry._MANIFESTS.get("tmp_max_clients_base")
             EnvRegistry._MANIFESTS["tmp_max_clients_base"] = EnvManifest(
@@ -17012,6 +17197,12 @@ def test_agent_env_optional_sandboxes():
     proc_sb = ProcessSandbox()
     sbs_host, mode_host = _OptionalSbEnv.resolve_sandboxes({"default": proc_sb})
     assert sbs_host == {"default": proc_sb} and mode_host is SandboxMode.HOST
+
+    # Unknown / misspelled sandbox roles fail fast in both direct construction and resolve_sandboxes.
+    with pytest.raises(ValueError, match="unknown sandbox role"):
+        _OptionalSbEnv.resolve_sandboxes({"svcc": local_sb})
+    with pytest.raises(ValueError, match="unknown sandbox role"):
+        _OptionalSbEnv(sandboxes={"svcc": local_sb})
 
     async def _run():
         async with EnvServer(_OptionalSbEnv, num_envs=1) as srv_bare:
@@ -17168,7 +17359,8 @@ def test_searchr1_and_wideseek_envs_backends():
                 assert c._is_shared
                 res = await c.call_tool("search", {"keyword": "anything"})
                 assert (
-                    res == "<information>\nNo search results are found.\n</information>"
+                    res
+                    == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
                 )
                 ev_ok = await c.evaluate(
                     {

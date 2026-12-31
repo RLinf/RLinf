@@ -581,6 +581,8 @@ In-tree simulators use the same ``@register_env`` decorator inside ``rlinf/envs/
 
 ``EnvRegistry`` discovers every package under ``rlinf/envs/sim/`` automatically. Keep ``__init__.py`` free of simulator or ``torch`` top-level imports.
 
+For a lazy-registered shared ``AgentEnv``, pass ``max_clients=None`` alongside ``lazy=True`` so the manifest matches the class before loading.
+
 Config and Launch
 ~~~~~~~~~~~~~~~~~
 

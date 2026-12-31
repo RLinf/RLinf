@@ -18,6 +18,7 @@ import typing
 from collections.abc import Mapping
 from typing import Any, Optional, Union
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -386,6 +387,7 @@ class AgentRunner(ReasoningRunner):
         # A SessionProxy exists only on runners launched with a session server.
         session_proxy = self._start_session_servers()
         env_endpoint = self._env_server.start()
+        env_group_namespace = uuid4().hex[:12] if env_endpoint is not None else None
         try:
             self.agent_loop.init_worker(
                 self.generate_input_channel,
@@ -396,6 +398,7 @@ class AgentRunner(ReasoningRunner):
                 self.solid_generate_input_channels,
                 session_proxy=session_proxy,
                 env_endpoint=env_endpoint,
+                env_group_namespace=env_group_namespace,
             ).wait()
         except BaseException:
             self._env_server.stop()

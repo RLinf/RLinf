@@ -240,7 +240,8 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     with pytest.raises(json.JSONDecodeError):
         _FaissBackend._load_corpus(bad_corpus)
 
-    # 4. Explicit qdrant_prefer_grpc=False is not overwritten by an injected qdrant sandbox.
+    # 4. Explicit qdrant_prefer_grpc=False is not overwritten by an injected qdrant sandbox,
+    #    external HTTP qdrant_url defaults prefer_grpc=False without grpc_port (True with grpc_port).
     from rlinf.envs import LocalSandbox
     from rlinf.envs.agent.retrieval import service as svc_mod
 
@@ -248,6 +249,7 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
 
     class _CaptureQdrantBackend:
         def __init__(self, **kwargs):
+            captured_qdrant.clear()
             captured_qdrant.update(kwargs)
 
     monkeypatch.setattr(svc_mod, "_QdrantBackend", _CaptureQdrantBackend)
@@ -260,6 +262,118 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     assert captured_qdrant["qdrant_url"] == "http://127.0.0.1:16333"
     assert captured_qdrant["grpc_port"] == 16334
     assert captured_qdrant["prefer_grpc"] is False
+
+    RetrievalService.from_cfg(
+        {"retriever_model": "e5", "qdrant_url": "http://127.0.0.1:55375"}
+    )
+    assert captured_qdrant["prefer_grpc"] is False
+    RetrievalService.from_cfg(
+        {
+            "retriever_model": "e5",
+            "qdrant_url": "http://127.0.0.1:55375",
+            "qdrant_grpc_port": 37631,
+        }
+    )
+    assert captured_qdrant["prefer_grpc"] is True
+
+    # 5. Non-executable downloaded qdrant binary (0644) is auto-chmod +x during discovery.
+    import os
+
+    corpus_dir = tmp_path / "wiki_corpus"
+    qbin = corpus_dir / "qdrant" / "qdrant"
+    qbin.parent.mkdir(parents=True)
+    qbin.write_text("#!/bin/sh\nexit 0\n")
+    qbin.chmod(0o644)
+    assert not os.access(qbin, os.X_OK)
+    found_bin, _ = RetrievalService._resolve_qdrant_paths({}, corpus_dir)
+    assert found_bin == qbin
+    assert os.access(qbin, os.X_OK)
+
+    # 6. _OnlineBackend.access() does not persist transient Jina failure messages into WebPageCache.
+    import aiohttp
+    from aiohttp import web
+
+    monkeypatch.setenv("SERPER_API_KEY", "test-serper")
+    monkeypatch.setenv("JINA_API_KEY", "test-jina")
+
+    async def _test_online_cache_no_poison() -> None:
+        async def _fail_handler(_request):
+            return web.Response(status=500, text="upstream down")
+
+        app = web.Application()
+        app.router.add_get("/{tail:.*}", _fail_handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            cache_file = tmp_path / "webpage_cache.json"
+            backend = svc_mod._OnlineBackend(
+                {
+                    "use_jina": True,
+                    "cache_file": str(cache_file),
+                    "max_retries": 1,
+                    "retry_delay_base": 0.01,
+                }
+            )
+            real_session = aiohttp.ClientSession()
+            orig_get = real_session.get
+            real_session.get = lambda _url, **kw: orig_get(
+                f"http://127.0.0.1:{port}/fail", **kw
+            )
+            backend._session = real_session
+            try:
+                out = await backend.access("https://example.org/transient-500")
+                assert "cannot be searched" in out
+                assert backend._cache is not None
+                assert not backend._cache.has("https://example.org/transient-500")
+            finally:
+                await backend.close()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(_test_online_cache_no_poison())
+
+    # 7. _QdrantBackend startup failure never instantiates _BatchEncoder (zero leaked threads).
+    encoder_created: list[bool] = []
+    monkeypatch.setattr(
+        svc_mod,
+        "_BatchEncoder",
+        lambda **kwargs: encoder_created.append(True),
+    )
+    monkeypatch.undo()  # restore real _QdrantBackend while re-patching _BatchEncoder
+    monkeypatch.setattr(
+        svc_mod,
+        "_BatchEncoder",
+        lambda **kwargs: encoder_created.append(True),
+    )
+    fail_qbin = tmp_path / "fail_qdrant"
+    fail_qbin.write_text("#!/bin/sh\nexit 101\n")
+    fail_qbin.chmod(0o755)
+    fail_storage = tmp_path / "qstorage"
+    (fail_storage / "collections").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="exited early with code 101"):
+        svc_mod._QdrantBackend(
+            qdrant_url=None,
+            grpc_port=None,
+            prefer_grpc=True,
+            qdrant_binary=fail_qbin,
+            qdrant_storage_path=fail_storage,
+            collection_name="wiki",
+            search_param={},
+            quant_param=None,
+            pages_path=None,
+            retriever_name="e5",
+            retriever_model="e5",
+            pooling_method="mean",
+            query_max_length=32,
+            use_fp16=False,
+            encoder_devices=["cpu"],
+            connect_timeout_s=2.0,
+        )
+    assert encoder_created == []
+    assert not svc_mod._QdrantBackend._MANAGED_PROCS
 
 
 def test_index_and_env_server_retrieval(model_path, device, tmp_path):

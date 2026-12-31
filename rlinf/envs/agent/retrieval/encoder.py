@@ -165,8 +165,6 @@ class DenseEncoder:
 
         emb_np = query_emb.detach().cpu().numpy().astype(np.float32, order="C")
         del inputs, output
-        if self.device.type != "cpu":
-            self.torch_platform.empty_cache()
         return emb_np
 
 

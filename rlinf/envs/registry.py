@@ -337,7 +337,11 @@ def register_env(
             resolved_batched = issubclass(target_cls, VectorEnv)
         else:
             resolved_batched = False
-        loader: Any = LazyEnvLoader(target_obj) if lazy else target_obj
+        loader: Any = (
+            LazyEnvLoader(target_obj, explicit_max_clients=(max_clients is not _UNSET))
+            if lazy
+            else target_obj
+        )
         resolved_physical = bool(
             physical
             or (

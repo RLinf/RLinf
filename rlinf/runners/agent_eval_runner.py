@@ -16,6 +16,7 @@ import itertools
 import logging
 import typing
 from typing import Optional, Union
+from uuid import uuid4
 
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
@@ -135,6 +136,7 @@ class AgentEvalRunner(ReasoningEvalRunner):
         for rollout_handle in rollout_handles:
             rollout_handle.wait()
         env_endpoint = self._env_server.start()
+        env_group_namespace = uuid4().hex[:12] if env_endpoint is not None else None
         try:
             self.agent_loop.init_worker(
                 self.generate_input_channel,
@@ -144,6 +146,7 @@ class AgentEvalRunner(ReasoningEvalRunner):
                 self.tool_output_channel,
                 self.solid_generate_input_channels,
                 env_endpoint=env_endpoint,
+                env_group_namespace=env_group_namespace,
             ).wait()
         except BaseException:
             self._env_server.stop()

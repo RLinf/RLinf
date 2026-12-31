@@ -1638,6 +1638,8 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_stop(self, payload: Any) -> dict[str, Any]:
         """Invoke cooperative ``request_stop()`` out-of-band outside the env executor."""
+        if self._pool.is_shared:
+            raise RPCError(400, f"Cannot stop shared environment {self.name!r}.")
         _, client_id, env_index = self._pool.parse_client_request(payload)
         async with self._pool.lock:
             target_envs = self._pool.select_controlled_envs_locked(
@@ -1873,7 +1875,9 @@ class EnvServer(Generic[EnvT]):
             )
         tmp_cid = f"mcp-{uuid.uuid4().hex[:12]}"
         async with self._pool.lock:
-            self._pool.allocate_locked(tmp_cid, require_initialized=True)
+            self._pool.allocate_locked(
+                tmp_cid, require_initialized=True, ephemeral=True
+            )
         try:
             return await self._dispatch_mcp_post(payload, tmp_cid)
         finally:

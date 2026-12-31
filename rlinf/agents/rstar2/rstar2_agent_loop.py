@@ -162,13 +162,13 @@ class Rstar2AgentLoopWorker(AgentLoopWorker):
         if not tool_requests:
             return False, [], [], empty_logprobs
 
-        async with self.open_env() as env:
-            tool_messages = await self.call_env_tools(
-                env,
-                tool_requests[: self.max_parallel_calls],
-                max_response_chars=self.max_tool_response_length,
-                truncate_side=self.tool_response_truncate_side,
-            )
+        env = self.get_trajectory_env(generate_context)
+        tool_messages = await self.call_env_tools(
+            env,
+            tool_requests[: self.max_parallel_calls],
+            max_response_chars=self.max_tool_response_length,
+            truncate_side=self.tool_response_truncate_side,
+        )
 
         tool_response_ids = self.tokenizer.apply_chat_template(
             tool_messages,

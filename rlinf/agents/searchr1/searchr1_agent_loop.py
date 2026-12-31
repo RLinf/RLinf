@@ -193,8 +193,8 @@ class Searchr1AgentLoopWorker(MultiAgentLoopWorker):
         if not tool_requests:
             return False, None
 
-        async with self.open_env() as env:
-            tool_messages = await self.call_env_tools(env, tool_requests)
+        env = self.get_trajectory_env(generate_context)
+        tool_messages = await self.call_env_tools(env, tool_requests)
         assert len(tool_messages) == 1, (
             "search-r1 expects exactly one tool response per turn; "
             f"got {len(tool_messages)}. A multi-call toolcall_parser changes "

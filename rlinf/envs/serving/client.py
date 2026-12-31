@@ -134,6 +134,7 @@ class _ClientAllocation:
     url: str
     env_index: int
     num_envs: int
+    group_id: str | int | None = None
     endpoints: dict[str, dict[str, str]] = field(default_factory=dict)
     tools: tuple[dict[str, Any], ...] = ()
     mcp_path: str | None = None
@@ -1451,6 +1452,7 @@ class EnvClient(Generic[EnvT]):
                         url=cached.url,
                         env_index=int(confirm_reply["env_index"]),
                         num_envs=int(confirm_reply.get("num_envs", cached.num_envs)),
+                        group_id=group_id if group_id is not None else cached.group_id,
                         endpoints=cached.endpoints,
                         tools=cached.tools,
                         mcp_path=cached.mcp_path,
@@ -1506,7 +1508,8 @@ class EnvClient(Generic[EnvT]):
                         continue
                     if isinstance(attempt_err, RPCError) and attempt_err.status == 409:
                         saw_busy_409 = True
-                    self._shard_free_envs[target_url] = 0
+                    if not self._is_shared:
+                        self._shard_free_envs[target_url] = 0
                     if idx + 1 >= len(candidates):
                         break
 
@@ -1571,6 +1574,7 @@ class EnvClient(Generic[EnvT]):
                         self._target.num_envs if self._target is not None else 1,
                     )
                 ),
+                group_id=group_id,
             ).with_runtime_info(reply)
             self._allocation = alloc
             self._unhealthy_urls.discard(chosen_url)
@@ -1716,7 +1720,14 @@ class EnvClient(Generic[EnvT]):
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
         if self._allocation is alloc:
-            self._allocation = alloc.with_runtime_info(reply)
+            self._allocation = replace(
+                alloc.with_runtime_info(reply),
+                group_id=(
+                    effective_group_id
+                    if effective_group_id is not None
+                    else alloc.group_id
+                ),
+            )
         return self._decode_tool_result_obs(reply["obs"], reply), reply["info"]
 
     async def _post_op(
@@ -1755,18 +1766,25 @@ class EnvClient(Generic[EnvT]):
             except BaseException as exc:
                 if isinstance(exc, RPCError) and exc.status == STOPPED_HTTP_STATUS:
                     raise KeyboardInterrupt(str(exc)) from None
+                is_stale_404 = isinstance(exc, RPCError) and exc.status == 404
+                is_unavail = self._target is None and _is_shard_unavailable_error(exc)
                 if (
                     self._is_shared
-                    and self._target is None
                     and alloc is not None
                     and not retried_failover
-                    and _is_shard_unavailable_error(exc)
+                    and (is_stale_404 or is_unavail)
                 ):
-                    self._unhealthy_urls.add(target_url)
-                    if target_url in self._shard_free_envs:
-                        self._shard_free_envs[target_url] = 0
+                    if is_unavail:
+                        self._unhealthy_urls.add(target_url)
+                        if target_url in self._shard_free_envs:
+                            self._shard_free_envs[target_url] = 0
+                    effective_group_id = (
+                        alloc.group_id
+                        if alloc.group_id is not None
+                        else self._default_group_id
+                    )
                     await self._ensure_allocated(
-                        group_id=self._default_group_id,
+                        group_id=effective_group_id,
                         stale_allocation=alloc,
                     )
                     retried_failover = True

@@ -283,6 +283,7 @@ class _Allocation:
     env_index: int
     group_id: str | None = None
     last_heartbeat: float = field(default_factory=time.monotonic)
+    ephemeral: bool = False
 
 
 @dataclass(frozen=True)
@@ -497,6 +498,7 @@ class EnvPool:
         *,
         group_id: Any = None,
         require_initialized: bool = False,
+        ephemeral: bool = False,
     ) -> tuple[_Allocation, _HostedEnv]:
         """Allocate or confirm one hosted environment for ``client_id`` under ``lock``."""
         if self.closed:
@@ -572,6 +574,7 @@ class EnvPool:
             client_id=client_id,
             env_index=chosen.env_index,
             group_id=gid_str,
+            ephemeral=ephemeral,
         )
         self.allocations[client_id] = alloc
         return alloc, chosen
@@ -1005,7 +1008,7 @@ class EnvPool:
                 expired = [
                     cid
                     for cid, alloc in self.allocations.items()
-                    if (now - alloc.last_heartbeat) > timeout
+                    if not alloc.ephemeral and (now - alloc.last_heartbeat) > timeout
                 ]
                 for cid in expired:
                     logger.warning(

@@ -449,6 +449,7 @@ class _OnlineBackend(_RetrievalBackend):
             "Content-Type": "application/json",
         }
         page = _ONLINE_ACCESS_ERROR_MSG
+        fetched_ok = False
         for attempt in range(self._max_retries):
             try:
                 if attempt > 0:
@@ -463,7 +464,10 @@ class _OnlineBackend(_RetrievalBackend):
                         timeout=aiohttp.ClientTimeout(total=200),
                     ) as response:
                         if response.status == 200:
-                            page = await response.text()
+                            text = await response.text()
+                            if text:
+                                page = text
+                                fetched_ok = True
                             break
                         if response.status != 429:
                             page = _ONLINE_ACCESS_ERROR_MSG
@@ -472,7 +476,7 @@ class _OnlineBackend(_RetrievalBackend):
             except Exception:
                 if attempt + 1 >= self._max_retries:
                     page = _ONLINE_ACCESS_ERROR_MSG
-        if self._cache is not None and page:
+        if self._cache is not None and fetched_ok and page:
             self._cache.put(url, page)
         return page
 
@@ -606,8 +610,118 @@ class _FaissBackend(_RetrievalBackend):
         await self._encoder.close()
 
 
+@dataclass
+class _ManagedQdrantProcess:
+    """Refcounted local Qdrant daemon shared across same-process instances."""
+
+    storage_path: Path
+    proc: subprocess.Popen[bytes]
+    stderr_file: Any
+    http_url: str
+    grpc_port: int
+    refcount: int = 1
+
+    def read_stderr_tail(self, max_bytes: int = 1024) -> str:
+        try:
+            self.stderr_file.flush()
+            self.stderr_file.seek(0, os.SEEK_END)
+            size = self.stderr_file.tell()
+            self.stderr_file.seek(max(0, size - max_bytes))
+            return self.stderr_file.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    def stop(self) -> None:
+        try:
+            if self.proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    ProcessGroupMixin.terminate_pgid(self.proc.pid)
+                    with contextlib.suppress(Exception):
+                        self.proc.wait(timeout=2.0)
+            ProcessGroupMixin.terminate_pgid(self.proc.pid)
+        finally:
+            with contextlib.suppress(Exception):
+                self.stderr_file.close()
+
+
 class _QdrantBackend(_RetrievalBackend):
     """Qdrant vector-search backend supporting sandboxed, external, or auto-launched Qdrant."""
+
+    _MANAGED_LOCK: threading.Lock = threading.Lock()
+    _MANAGED_PROCS: dict[Path, _ManagedQdrantProcess] = {}
+
+    @classmethod
+    def _acquire_managed_proc(
+        cls, qdrant_binary: Path, storage_path: Path
+    ) -> _ManagedQdrantProcess:
+        key = storage_path.resolve()
+        stale: _ManagedQdrantProcess | None = None
+        with cls._MANAGED_LOCK:
+            existing = cls._MANAGED_PROCS.get(key)
+            if existing is not None and existing.proc.poll() is None:
+                existing.refcount += 1
+                return existing
+            if existing is not None:
+                stale = cls._MANAGED_PROCS.pop(key, None)
+
+            http_port = _pick_free_port()
+            managed_grpc = _pick_free_port()
+            while managed_grpc == http_port:
+                managed_grpc = _pick_free_port()
+            env = dict(os.environ)
+            env["QDRANT__STORAGE__STORAGE_PATH"] = str(key)
+            env["QDRANT__SERVICE__HOST"] = "127.0.0.1"
+            env["QDRANT__SERVICE__HTTP_PORT"] = str(http_port)
+            env["QDRANT__SERVICE__GRPC_PORT"] = str(managed_grpc)
+            env.setdefault("QDRANT__TELEMETRY_DISABLED", "true")
+            logger.info(
+                "Starting managed Qdrant (%s) on http://127.0.0.1:%d (grpc=%d, storage=%s)",
+                qdrant_binary,
+                http_port,
+                managed_grpc,
+                key,
+            )
+            stderr_file = tempfile.TemporaryFile(mode="w+b")
+            try:
+                proc = subprocess.Popen(
+                    [str(qdrant_binary)],
+                    cwd=str(key.parent),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    start_new_session=True,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    stderr_file.close()
+                raise
+            managed = _ManagedQdrantProcess(
+                storage_path=key,
+                proc=proc,
+                stderr_file=stderr_file,
+                http_url=f"http://127.0.0.1:{http_port}",
+                grpc_port=managed_grpc,
+            )
+            cls._MANAGED_PROCS[key] = managed
+        if stale is not None:
+            stale.stop()
+        return managed
+
+    @classmethod
+    def _release_managed_proc(cls, managed: _ManagedQdrantProcess) -> None:
+        to_stop: _ManagedQdrantProcess | None = None
+        with cls._MANAGED_LOCK:
+            managed.refcount -= 1
+            if managed.refcount <= 0:
+                if cls._MANAGED_PROCS.get(managed.storage_path) is managed:
+                    cls._MANAGED_PROCS.pop(managed.storage_path, None)
+                to_stop = managed
+        if to_stop is not None:
+            to_stop.stop()
 
     def __init__(
         self,
@@ -663,55 +777,18 @@ class _QdrantBackend(_RetrievalBackend):
             self._search_params = SearchParams(**search_param)
         self._async_client: Any = None
         self._pages = _PageStore(pages_path)
-        self._encoder = _BatchEncoder(
-            model_name=retriever_name,
-            model_path=retriever_model,
-            pooling_method=pooling_method,
-            max_length=query_max_length,
-            use_fp16=use_fp16,
-            devices=encoder_devices,
-        )
-
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._stderr_file: Any = None
+        self._managed: _ManagedQdrantProcess | None = None
         self._prefer_grpc = bool(prefer_grpc)
         self._grpc_port = grpc_port
 
-        # Phase 2: launch managed Qdrant binary on ephemeral ports when no URL/sandbox was given.
+        # Phase 1: launch or share a managed Qdrant binary when no URL/sandbox was given.
         if qdrant_url is None:
             assert qdrant_binary is not None and qdrant_storage_path is not None
-            http_port = _pick_free_port()
-            managed_grpc = _pick_free_port()
-            while managed_grpc == http_port:
-                managed_grpc = _pick_free_port()
-            env = dict(os.environ)
-            env["QDRANT__STORAGE__STORAGE_PATH"] = str(qdrant_storage_path)
-            env["QDRANT__SERVICE__HOST"] = "127.0.0.1"
-            env["QDRANT__SERVICE__HTTP_PORT"] = str(http_port)
-            env["QDRANT__SERVICE__GRPC_PORT"] = str(managed_grpc)
-            env.setdefault("QDRANT__TELEMETRY_DISABLED", "true")
-            logger.info(
-                "Starting managed Qdrant (%s) on http://127.0.0.1:%d (grpc=%d, storage=%s)",
-                qdrant_binary,
-                http_port,
-                managed_grpc,
-                qdrant_storage_path,
+            self._managed = self._acquire_managed_proc(
+                qdrant_binary, qdrant_storage_path
             )
-            self._stderr_file = tempfile.TemporaryFile(mode="w+b")
-            try:
-                self._proc = subprocess.Popen(
-                    [str(qdrant_binary)],
-                    cwd=str(qdrant_storage_path.parent),
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=self._stderr_file,
-                    start_new_session=True,
-                )
-            except BaseException:
-                self._close_stderr_file()
-                raise
-            qdrant_url = f"http://127.0.0.1:{http_port}"
-            self._grpc_port = managed_grpc
+            qdrant_url = self._managed.http_url
+            self._grpc_port = self._managed.grpc_port
 
         self._qdrant_url = _normalize_http_url(qdrant_url)
         client_kwargs: dict[str, Any] = {
@@ -723,18 +800,23 @@ class _QdrantBackend(_RetrievalBackend):
             client_kwargs["grpc_port"] = int(self._grpc_port)
         self._client_kwargs = client_kwargs
 
-        # Phase 3: wait for Qdrant readiness, validate/auto-select collection, and ensure GREEN.
+        # Phase 2: wait for Qdrant readiness, validate/auto-select collection, and ensure GREEN.
         sync_client: Any = None
         try:
             sync_client = QdrantClient(**client_kwargs)
             deadline = time.monotonic() + float(connect_timeout_s)
             while True:
-                if self._proc is not None and self._proc.poll() is not None:
-                    detail = self._read_stderr_tail()
+                if self._managed is not None and self._managed.proc.poll() is not None:
+                    detail = self._managed.read_stderr_tail()
                     suffix = f": {detail}" if detail else ""
+                    lock_hint = (
+                        f" If another Qdrant process is already locking "
+                        f"{self._managed.storage_path}, run a single shared instance "
+                        "per host or pass an external qdrant_url."
+                    )
                     raise RuntimeError(
                         f"Managed Qdrant process exited early with code "
-                        f"{self._proc.returncode}{suffix}."
+                        f"{self._managed.proc.returncode}{suffix}.{lock_hint}"
                     )
                 try:
                     collections = [
@@ -743,7 +825,11 @@ class _QdrantBackend(_RetrievalBackend):
                     break
                 except Exception as exc:
                     if time.monotonic() >= deadline:
-                        detail = self._read_stderr_tail()
+                        detail = (
+                            self._managed.read_stderr_tail()
+                            if self._managed is not None
+                            else ""
+                        )
                         suffix = f" (stderr: {detail})" if detail else ""
                         raise TimeoutError(
                             f"Timed out waiting {connect_timeout_s:g}s for Qdrant at "
@@ -785,6 +871,17 @@ class _QdrantBackend(_RetrievalBackend):
                             f"(status={coll_info.status})."
                         )
                     time.sleep(2.0)
+
+            # Phase 3: load the encoder only after Qdrant is verified ready so startup
+            # failures never leak encoder worker threads or accelerator memory.
+            self._encoder = _BatchEncoder(
+                model_name=retriever_name,
+                model_path=retriever_model,
+                pooling_method=pooling_method,
+                max_length=query_max_length,
+                use_fp16=use_fp16,
+                devices=encoder_devices,
+            )
         except BaseException:
             if sync_client is not None:
                 with contextlib.suppress(Exception):
@@ -803,43 +900,11 @@ class _QdrantBackend(_RetrievalBackend):
             encoder_devices,
         )
 
-    def _read_stderr_tail(self, max_bytes: int = 1024) -> str:
-        if self._stderr_file is None:
-            return ""
-        try:
-            self._stderr_file.flush()
-            self._stderr_file.seek(0, os.SEEK_END)
-            size = self._stderr_file.tell()
-            self._stderr_file.seek(max(0, size - max_bytes))
-            return self._stderr_file.read().decode("utf-8", errors="replace").strip()
-        except Exception:
-            return ""
-
-    def _close_stderr_file(self) -> None:
-        fp = self._stderr_file
-        self._stderr_file = None
-        if fp is not None:
-            with contextlib.suppress(Exception):
-                fp.close()
-
     def _stop_proc(self) -> None:
-        proc = self._proc
-        self._proc = None
-        try:
-            if proc is None:
-                return
-            if proc.poll() is None:
-                with contextlib.suppress(OSError):
-                    proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    ProcessGroupMixin.terminate_pgid(proc.pid)
-                    with contextlib.suppress(Exception):
-                        proc.wait(timeout=2.0)
-            ProcessGroupMixin.terminate_pgid(proc.pid)
-        finally:
-            self._close_stderr_file()
+        managed = self._managed
+        self._managed = None
+        if managed is not None:
+            self._release_managed_proc(managed)
 
     def _get_async_client(self) -> Any:
         if self._async_client is None:
@@ -888,16 +953,34 @@ class RetrievalService:
         self._backend = backend
         self.is_dummy = bool(is_dummy)
 
+    @staticmethod
+    def _ensure_executable(path: Path) -> Path:
+        if not os.access(path, os.X_OK):
+            try:
+                path.chmod(path.stat().st_mode | 0o111)
+            except OSError as exc:
+                raise PermissionError(
+                    f"Qdrant binary {path} is not executable and could not be chmod +x "
+                    f"({exc}); run 'chmod +x {path}' first."
+                ) from exc
+            if not os.access(path, os.X_OK):
+                raise PermissionError(
+                    f"Qdrant binary {path} is not executable; run 'chmod +x {path}' first."
+                )
+        return path
+
     @classmethod
     def _resolve_qdrant_paths(
         cls, cfg: Any, corpus_dir: Path | None
     ) -> tuple[Path | None, Path | None]:
         raw_bin = cfg_get(cfg, "qdrant_binary", None)
         qdrant_bin = Path(str(raw_bin)).expanduser().resolve() if raw_bin else None
+        if qdrant_bin is not None and qdrant_bin.is_file():
+            qdrant_bin = cls._ensure_executable(qdrant_bin)
         if qdrant_bin is None and corpus_dir is not None:
             for cand in (corpus_dir / "qdrant" / "qdrant", corpus_dir / "qdrant"):
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    qdrant_bin = cand
+                if cand.is_file():
+                    qdrant_bin = cls._ensure_executable(cand)
                     break
         if qdrant_bin is None:
             which_bin = shutil.which("qdrant")
@@ -1075,15 +1158,22 @@ class RetrievalService:
             qdrant_url: str | None = cfg_get(cfg, "qdrant_url", None)
             grpc_port: int | None = cfg_get(cfg, "qdrant_grpc_port", None)
             raw_prefer_grpc = cfg_get(cfg, "qdrant_prefer_grpc", None)
-            prefer_grpc = True if raw_prefer_grpc is None else bool(raw_prefer_grpc)
             if "qdrant" in sbs and qdrant_url is None:
                 qdrant_url, sb_grpc_port, sb_prefer_grpc = cls._parse_qdrant_sandbox(
                     sbs["qdrant"]
                 )
                 if grpc_port is None:
                     grpc_port = sb_grpc_port
-                if raw_prefer_grpc is None:
-                    prefer_grpc = sb_prefer_grpc
+                default_prefer_grpc = sb_prefer_grpc
+            elif qdrant_url is None:
+                default_prefer_grpc = True
+            else:
+                default_prefer_grpc = grpc_port is not None
+            prefer_grpc = (
+                default_prefer_grpc
+                if raw_prefer_grpc is None
+                else bool(raw_prefer_grpc)
+            )
             qdrant_bin, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
             raw_search_param = cfg_get(cfg, "qdrant_search_param", None)
             raw_quant_param = cfg_get(cfg, "qdrant_search_quant_param", None)

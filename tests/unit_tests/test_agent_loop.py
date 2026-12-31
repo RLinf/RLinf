@@ -24,6 +24,7 @@ skip when those are absent.
 
 import asyncio
 import contextvars
+import uuid
 import weakref
 from types import SimpleNamespace
 from unittest import mock
@@ -73,6 +74,7 @@ def _make_worker() -> AgentLoopWorker:
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker._agentloop_task = None
     worker._agent_metric_channel = None
     worker._producer_error = None
@@ -103,6 +105,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker.print_outputs = False
     worker.return_logprobs = False
     worker.cfg = OmegaConf.create(
@@ -443,6 +446,7 @@ class TestGroupDiscarded:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
         worker.print_outputs = False
         worker.return_logprobs = False
         worker.cfg = OmegaConf.create(
@@ -649,6 +653,7 @@ def _make_multi_worker():
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker.print_outputs = False
     worker.return_logprobs = True
     return worker
@@ -722,6 +727,7 @@ class TestIdleStats:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
         worker._agentloop_task = None
         worker._agent_metric_channel = None
         worker._producer_error = None
@@ -1648,6 +1654,7 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
         worker._env_root_clients = weakref.WeakKeyDictionary()
         worker._group_env_targets = {}
         worker._group_id_binding = contextvars.ContextVar("test_gid", default=None)
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
         return worker
 
     async def _run():
@@ -1694,11 +1701,13 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
             finally:
                 await worker.aclose_env_clients()
 
-        # 2. Search-R1 parser -> call_env_tools against stateless SearchR1Env.
+        # 2. Search-R1 parser -> call_env_tools against shared SearchR1Env,
+        #    plus per-run group_id namespace isolation and trajectory session reuse.
         async with EnvServer.from_name(
             "searchr1", env_cfg={"topk": 3, "dummy_mode": True}
         ) as srv:
             worker = _make_worker(srv.url)
+            other_worker = _make_worker(srv.url)
             try:
                 _, reqs = await Searchr1QwenToolCallParser()("<search>planet</search>")
                 async with worker.open_env() as env:
@@ -1706,10 +1715,40 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
                 assert len(msgs) == 1
                 assert (
                     msgs[0]["content"]
-                    == "<information>\nNo search results are found.\n</information>"
+                    == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
                 )
+
+                # Two independent workers using group_id=0 do not cancel each other on a shared server.
+                tok_a = worker._group_id_binding.set(0)
+                tok_b = other_worker._group_id_binding.set(0)
+                try:
+                    async with (
+                        worker.open_env() as env_a,
+                        other_worker.open_env() as env_b,
+                    ):
+                        await env_a.call_tool("search", {"keyword": "a"})
+                        await env_b.call_tool("search", {"keyword": "b"})
+                        await worker._cancel_env_group(0)
+                        # Worker B's group 0 remains untouched and usable.
+                        assert (
+                            await env_b.call_tool("search", {"keyword": "still-alive"})
+                            == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
+                        )
+                finally:
+                    worker._group_id_binding.reset(tok_a)
+                    other_worker._group_id_binding.reset(tok_b)
+
+                # get_trajectory_env reuses the same session across turns.
+                ctx: dict[str, object] = {}
+                env_t1 = worker.get_trajectory_env(ctx)
+                env_t2 = worker.get_trajectory_env(ctx)
+                assert env_t1 is env_t2
+                await env_t1.call_tool("search", {"keyword": "turn1"})
+                await env_t2.call_tool("search", {"keyword": "turn2"})
+                await env_t1.close()
             finally:
                 await worker.aclose_env_clients()
+                await other_worker.aclose_env_clients()
 
         # 3. WideSeek-R1 parser -> call_env_tools against stateless WideSeekR1Env.
         async with EnvServer.from_name(

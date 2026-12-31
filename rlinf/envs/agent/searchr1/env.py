@@ -85,10 +85,11 @@ class SearchR1Env(AgentEnv):
         keyword: Annotated[str, "Search query string."],
     ) -> str:
         """Retrieve top-k passages for ``keyword`` formatted in Search-R1 ``<information>`` tags."""
-        if self._retrieval.is_dummy:
-            return "<information>\nNo search results are found.\n</information>"
-
-        hits = await self._retrieval.search(keyword, topk=self._topk)
+        hits = (
+            []
+            if self._retrieval.is_dummy
+            else await self._retrieval.search(keyword, topk=self._topk)
+        )
         hits = hits[: self._topk]
         if hits:
             body = "\n\n".join(

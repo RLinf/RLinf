@@ -579,6 +579,8 @@ Vector Env
 
 ``EnvRegistry`` 会自动扫描发现 ``rlinf/envs/sim/`` 下的环境包。请保持 ``__init__.py`` 顶层不导入模拟器或 ``torch``。
 
+延迟注册共享 ``AgentEnv`` 时，需同时传入 ``max_clients=None`` 与 ``lazy=True``，让清单与类属性在加载前保持一致。
+
 配置与启动
 ~~~~~~~~~~
 

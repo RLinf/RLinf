@@ -12,8 +12,8 @@
 #
 # Requires the same cluster prerequisites as the parent config (unique
 # RLINF_NODE_RANK per node before `ray start`, entry script from the head
-# node):
-#   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server
+# node, plus a resident retrieval server from `rlinf env serve`):
+#   rlinf train searchr1/train_qwen2.5_async_session_server env.train.endpoint=http://127.0.0.1:8000
 #
 # With session_server.enable, the entry script additionally launches one
 # multi-rank session server worker group (session_server.num_servers ranks,
