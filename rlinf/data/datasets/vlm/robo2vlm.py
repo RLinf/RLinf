@@ -126,6 +126,12 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
     ) -> None:
         super().__init__(data_paths, config, tokenizer, eval_dataset)
         self.apply_chat_template = config.data.apply_chat_template
+        raw_eval_mode = config.actor.get("eval_mode", None)
+        self.eval_mode = (
+            "generate" if raw_eval_mode is None else str(raw_eval_mode)
+        ).lower()
+        raw_trust = config.actor.model.get("trust_remote_code", None)
+        self.trust_remote_code = True if raw_trust is None else bool(raw_trust)
 
     def _process_raw_record(self, raw: dict[str, Any], idx: int) -> DatasetItem:
         images = self.get_image_list(raw)
@@ -157,14 +163,19 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
         self,
         prompt: dict[str, Any],
         images_inputs: list[Any],
+        *,
+        add_generation_prompt: bool = True,
     ):
         if self._processor is None:
             self._processor = AutoProcessor.from_pretrained(
-                self.cfg.actor.model.model_path
+                self.cfg.actor.model.model_path,
+                trust_remote_code=self.trust_remote_code,
             )
 
         prompt_text = self._processor.apply_chat_template(
-            prompt, tokenize=False, add_generation_prompt=True
+            prompt,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
         )
 
         assert isinstance(prompt_text[0], str), (
@@ -231,8 +242,11 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
             image_obj = None
             if isinstance(image, Image.Image):
                 image_obj = image.convert("RGB")
-            if isinstance(image, (bytes, bytearray)):
+            elif isinstance(image, (bytes, bytearray)):
                 image_obj = Image.open(BytesIO(image)).convert("RGB")
+            elif isinstance(image, str):
+                with Image.open(image) as img:
+                    image_obj = img.convert("RGB")
             images_inputs.append(image_obj)
 
         # Handle both letter format (A, B, C, D) and index format (0, 1, 2, 3)
@@ -283,22 +297,37 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
 
         # get the vlm model prompt inputs
         # prompt_inputs = input_ids, attention_mask, pixel_values, image_grid_thw
-        prompt_inputs = self.vlm_vision_convert(prompt, images_inputs)
+        prompt_inputs = self.vlm_vision_convert(
+            prompt, images_inputs, add_generation_prompt=False
+        )
         # get the vlm model prompt inputs without assistant for label
         label_prompt_inputs = self.vlm_vision_convert(
-            without_assistant_prompt, images_inputs
+            without_assistant_prompt, images_inputs, add_generation_prompt=True
         )
 
-        if self.eval_dataset:
-            # for eval dataset, we need to use the label prompt inputs
+        use_prompt_only = self.eval_dataset and self.eval_mode == "generate"
+        if use_prompt_only:
+            # for generate eval mode, feed only the prompt without the assistant answer
             input_ids = label_prompt_inputs.pop("input_ids")
             attention_mask = label_prompt_inputs.pop("attention_mask")
+            label_prompt_inputs.pop("token_type_ids", None)
             label_mask = attention_mask
         else:
-            # for train dataset, we need to use the prompt prompt inputs
+            # for train or loss-eval mode, keep the full prompt + answer with prompt masked
             input_ids = prompt_inputs.pop("input_ids")
             attention_mask = prompt_inputs.pop("attention_mask")
-            label_mask = label_prompt_inputs.pop("attention_mask")
+            prompt_inputs.pop("token_type_ids", None)
+            label_ids = label_prompt_inputs.pop("input_ids")
+            label_attn = label_prompt_inputs.pop("attention_mask")
+            prompt_ids_flat = input_ids.reshape(-1)
+            label_ids_flat = label_ids.reshape(-1)
+            limit = min(int(prompt_ids_flat.numel()), int(label_ids_flat.numel()))
+            prefix_len = 0
+            while prefix_len < limit and int(prompt_ids_flat[prefix_len]) == int(
+                label_ids_flat[prefix_len]
+            ):
+                prefix_len += 1
+            label_mask = torch.ones((1, prefix_len), dtype=label_attn.dtype)
 
         if isinstance(input_ids, torch.Tensor):
             if input_ids.dim() == 2 and input_ids.size(0) == 1:
@@ -308,7 +337,7 @@ class Robo2VLMSFTDataset(Robo2VLMDataset):
             input_ids = torch.tensor(input_ids, dtype=torch.long)
 
         multi_modal_inputs = {}
-        if self.eval_dataset:
+        if use_prompt_only:
             for k, v in label_prompt_inputs.items():
                 multi_modal_inputs[k] = v
         else:
