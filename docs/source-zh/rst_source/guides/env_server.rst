@@ -217,14 +217,15 @@ RLinf 内置了基于工具调用的具身操作会话环境 ``robot_use_libero`
 
 .. code-block:: python
 
-   from rlinf.envs import EnvClient, EnvServer
+   from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
 
-   # LIBERO Robot-Use 服务（自动封装在 ProcessSandbox 中）
+   # LIBERO Robot-Use 服务（按 worker 隔离 GPU/EGL 设备）
    libero_server = EnvServer.from_name(
        "robot_use_libero",
        num_envs=8,
+       device=["cuda:0", "cuda:1"],
+       sandbox=ProcessSandbox(isolate_device=True),
        env_cfg={
-           "egl_device_ids": [0, 1],
            "camera_height": 512,
            "camera_width": 512,
            "enable_depth_tools": True,
@@ -250,27 +251,21 @@ RLinf 内置了基于工具调用的具身操作会话环境 ``robot_use_libero`
    finally:
        libero_server.stop_background()
 
+``robot_use_libero`` 支持的配置项如下：
+
 .. list-table::
    :header-rows: 1
-   :widths: 22 26 52
+   :widths: 32 68
 
-   * - 环境
-     - 配置项
+   * - 配置项
      - 说明与默认值
-   * - ``robot_use_libero``
-     - ``egl_device_ids``
-     - 可选 EGL 设备 ID 列表（或逗号分隔字符串）；启用 ``MUJOCO_GL=egl`` 且未显式设置 EGL 设备环境变量时，按 worker 轮询分配。
-   * - ``robot_use_libero``
-     - ``camera_height`` / ``camera_width``
+   * - ``camera_height`` / ``camera_width``
      - RGB-D 渲染分辨率（默认 ``512`` x ``512``）。
-   * - ``robot_use_libero``
-     - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+   * - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
      - 回合重置稳定化选项（默认 ``True``、``10`` 与 ``7``）。
-   * - ``robot_use_libero``
-     - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+   * - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
      - 控制 ``pixel_to_3d`` 深度渲染、``zoom_crop`` 局部放大与坐标标尺叠加开关（均默认 ``True``）。
-   * - ``robot_use_libero``
-     - ``reset(options=...)``
+   * - ``reset(options=...)``
      - 必选 ``task_suite_name``、``task_id`` 与 ``trial_id``\ （可选 ``source_suite`` 与 ``instruction``）。
 
 .. note::

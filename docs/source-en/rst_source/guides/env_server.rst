@@ -217,14 +217,15 @@ RLinf includes a built-in tool-driven manipulation environment, ``robot_use_libe
 
 .. code-block:: python
 
-   from rlinf.envs import EnvClient, EnvServer
+   from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
 
-   # LIBERO Robot-Use server (auto-wrapped in ProcessSandbox)
+   # LIBERO Robot-Use server with per-worker GPU/EGL isolation
    libero_server = EnvServer.from_name(
        "robot_use_libero",
        num_envs=8,
+       device=["cuda:0", "cuda:1"],
+       sandbox=ProcessSandbox(isolate_device=True),
        env_cfg={
-           "egl_device_ids": [0, 1],
            "camera_height": 512,
            "camera_width": 512,
            "enable_depth_tools": True,
@@ -250,27 +251,21 @@ RLinf includes a built-in tool-driven manipulation environment, ``robot_use_libe
    finally:
        libero_server.stop_background()
 
+Configuration keys for ``robot_use_libero``:
+
 .. list-table::
    :header-rows: 1
-   :widths: 22 26 52
+   :widths: 32 68
 
-   * - Environment
-     - Key
+   * - Key
      - Purpose and Default
-   * - ``robot_use_libero``
-     - ``egl_device_ids``
-     - Optional list (or comma-separated string) of EGL device IDs assigned round-robin across worker processes when ``MUJOCO_GL=egl`` and no explicit EGL device env var is set.
-   * - ``robot_use_libero``
-     - ``camera_height`` / ``camera_width``
+   * - ``camera_height`` / ``camera_width``
      - RGB-D render resolution (default ``512`` x ``512``).
-   * - ``robot_use_libero``
-     - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+   * - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
      - Episode settling options (defaults ``True``, ``10``, and ``7``).
-   * - ``robot_use_libero``
-     - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+   * - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
      - Toggle ``pixel_to_3d`` depth rendering, ``zoom_crop`` queries, and coordinate-ruler overlays (all default ``True``).
-   * - ``robot_use_libero``
-     - ``reset(options=...)``
+   * - ``reset(options=...)``
      - Requires ``task_suite_name``, ``task_id``, and ``trial_id`` (optional ``source_suite`` and ``instruction``).
 
 .. note::

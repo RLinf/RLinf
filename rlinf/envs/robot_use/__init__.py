@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 EnvRegistry.discover_subpackages(__path__, __name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "LiberoRobotUseEnv": ("rlinf.envs.robot_use.libero.env", "LiberoRobotUseEnv"),
+    "LiberoRobotUseEnv": ("rlinf.envs.robot_use.libero", "LiberoRobotUseEnv"),
     "crop_zoom_region": ("rlinf.envs.robot_use.geometry", "crop_zoom_region"),
     "draw_coord_ruler": ("rlinf.envs.robot_use.overlay", "draw_coord_ruler"),
     "encode_rgb_to_png_b64": ("rlinf.envs.robot_use.overlay", "encode_rgb_to_png_b64"),

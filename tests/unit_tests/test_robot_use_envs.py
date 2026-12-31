@@ -274,11 +274,21 @@ def test_libero_aggregated_benchmarks_and_controller_primitives(monkeypatch):
     assert none_res["done"] is True and none_res["outcome"] == "parse"
 
 
-def test_libero_backend_guards_egl_and_env_server_lifecycle(monkeypatch):
+def test_libero_backend_guards_and_env_server_lifecycle(monkeypatch):
     b_default = LiberoEpisodeBackend(
         {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0}, seed=7
     )
     assert b_default._seed == 7
+    b_none_seed = LiberoEpisodeBackend(
+        {
+            "task_suite_name": "libero_spatial",
+            "task_id": 0,
+            "trial_id": 0,
+            "seed": None,
+        },
+        seed=7,
+    )
+    assert b_none_seed._seed == 7
     b_override = LiberoEpisodeBackend(
         {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0, "seed": 42},
         seed=7,
@@ -292,13 +302,13 @@ def test_libero_backend_guards_egl_and_env_server_lifecycle(monkeypatch):
     assert "pixel_to_3d" not in spec_no_depth["query_tools"]
     assert "zoom_crop" in spec_no_depth["query_tools"]
 
-    # Explicit egl_device_ids sets MUJOCO_EGL_DEVICE_ID when MUJOCO_GL=egl and unset.
+    # LiberoRobotUseEnv does not mutate process-wide EGL env vars (ProcessSandbox owns device isolation).
     monkeypatch.setenv("MUJOCO_GL", "egl")
     monkeypatch.delenv("MUJOCO_EGL_DEVICE_ID", raising=False)
     monkeypatch.delenv("EGL_DEVICE_ID", raising=False)
-    env_inst = LiberoRobotUseEnv(cfg={"egl_device_ids": [4, 5, 6]}, seed_offset=1)
-    assert os.environ["MUJOCO_EGL_DEVICE_ID"] == "5"
-    assert os.environ["EGL_DEVICE_ID"] == "5"
+    env_inst = LiberoRobotUseEnv(cfg={}, seed_offset=1)
+    assert "MUJOCO_EGL_DEVICE_ID" not in os.environ
+    assert "EGL_DEVICE_ID" not in os.environ
 
     with pytest.raises(TypeError, match="does not support fork"):
         copy.deepcopy(env_inst)
@@ -403,7 +413,11 @@ def test_libero_backend_guards_egl_and_env_server_lifecycle(monkeypatch):
 
                 obs, info = await client.reset(
                     seed=99,
-                    options={"task_suite_name": "libero_spatial", "task_id": 3},
+                    options={
+                        "task_suite_name": "libero_spatial",
+                        "task_id": 3,
+                        "seed": None,
+                    },
                 )
                 assert info["embodiment"] == "libero"
                 assert obs["cameras"] == list(LIBERO_CAMERAS)
@@ -772,3 +786,353 @@ def test_libero_reset_gripper_open_false_does_not_report_holding_object(monkeypa
         assert infer_gripper_status(4.1, backend._last_gripper_cmd) == "open"
     finally:
         backend.close()
+
+
+def test_libero_seeded_open_determinism_and_lazy_export_route(monkeypatch):
+    """open() seeds RNG before OffScreenRenderEnv(..., hard_reset=False); top-level export routes through loader."""
+    import rlinf.envs.robot_use as ru
+    from rlinf.envs.sim.libero import utils as libero_utils
+
+    assert ru._LAZY_EXPORTS["LiberoRobotUseEnv"] == (
+        "rlinf.envs.robot_use.libero",
+        "LiberoRobotUseEnv",
+    )
+
+    import random
+
+    init_draws: list[tuple[float, float]] = []
+
+    class _SeedProbeOffScreenEnv:
+        def __init__(self, **_kwargs: Any) -> None:
+            # Simulates _load_model() consuming Python & NumPy RNG during __init__.
+            init_draws.append((random.random(), float(np.random.rand())))
+            self.env = SimpleNamespace(
+                _get_observations=lambda: {},
+                sim=SimpleNamespace(
+                    forward=lambda: None, render=lambda *_a, **_kw: None
+                ),
+                robots=[],
+            )
+
+        def seed(self, _seed: int) -> None:
+            pass
+
+        def reset(self) -> None:
+            pass
+
+        def set_init_state(self, _state: Any) -> None:
+            pass
+
+        def step(self, _action: np.ndarray) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _FakeSuite:
+        task_suite_names = ["libero_spatial"]
+
+        def get_task(self, _task_id: int) -> Any:
+            return SimpleNamespace(
+                problem_folder="spatial", bddl_file="t0.bddl", language="pick cup"
+            )
+
+        def get_task_init_states(self, _task_id: int) -> list[Any]:
+            return [object()]
+
+    fake_base = types.ModuleType("fake_libero_seed")
+    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
+    fake_envs = types.ModuleType("fake_libero_seed.envs")
+    fake_envs.OffScreenRenderEnv = _SeedProbeOffScreenEnv  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fake_libero_seed", fake_base)
+    monkeypatch.setitem(sys.modules, "fake_libero_seed.envs", fake_envs)
+    monkeypatch.setattr(
+        libero_utils, "ensure_libero_config_before_import", lambda: None
+    )
+    monkeypatch.setattr(libero_utils, "repoint_libero_config", lambda _mod: None)
+    monkeypatch.setattr(libero_utils, "import_libero_module", lambda _name: fake_envs)
+    monkeypatch.setattr(libero_utils, "get_benchmark_overridden", lambda _s: _FakeSuite)
+
+    for _ in range(2):
+        # Advance global Python & NumPy RNG differently before each episode open.
+        _ = [random.random() for _ in range(13)]
+        _ = np.random.rand(17)
+        backend = LiberoEpisodeBackend(
+            {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
+            seed=1234,
+            enable_depth_tools=False,
+            num_steps_wait=0,
+        )
+        monkeypatch.setattr(
+            backend,
+            "_capture_obs",
+            lambda: ({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["a", "b"]),
+        )
+        try:
+            backend.open()
+        finally:
+            backend.close()
+
+    assert len(init_draws) == 2 and init_draws[0] == init_draws[1]
+
+
+def test_libero_pixel_to_3d_roundtrip_and_query_validation():
+    """Verify 180-deg displayed-frame unprojection math and malformed query guards."""
+    h, w = 100, 120
+    backend = LiberoEpisodeBackend(
+        {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
+        camera_height=h,
+        camera_width=w,
+        enable_depth_tools=True,
+    )
+    backend._env = object()
+    backend._done = False
+    backend._base_pos = np.array([0.1, -0.2, 0.05], dtype=np.float64)
+    backend._base_rot = rpy_to_matrix(np.array([0.0, 0.0, np.pi / 2]))
+    backend._last_state = {
+        "arm": {
+            "x": 10.0,
+            "y": -5.0,
+            "z": 20.0,
+            "roll": 0.0,
+            "pitch": 0.0,
+            "yaw": 0.0,
+        },
+        "gripper": {"width": 8.0},
+    }
+
+    K = np.array(
+        [[100.0, 0.0, w / 2.0], [0.0, 100.0, h / 2.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    T = np.eye(4, dtype=np.float64)
+    T[:3, :3] = rpy_to_matrix(np.array([0.1, -0.2, 0.3]))
+    T[:3, 3] = np.array([0.5, 0.1, 0.8], dtype=np.float64)
+
+    # Pick a displayed pixel and ground-truth depth in meters.
+    u_disp, v_disp = 300.0, 700.0
+    c_disp = int(round(u_disp / 1000.0 * (w - 1)))
+    r_disp = int(round(v_disp / 1000.0 * (h - 1)))
+    r_cv = r_disp
+    c_cv = (w - 1) - c_disp
+    r_raw = (h - 1) - r_disp
+    c_raw = (w - 1) - c_disp
+    z_m = 0.75
+
+    depth_map = np.full((h, w), np.nan, dtype=np.float64)
+    depth_map[r_raw, c_raw] = z_m
+    backend._depth_m_raw = {"agentview": depth_map}
+    backend._cam_K = {"agentview": K}
+    backend._cam_T_world_from_cam = {"agentview": T}
+
+    p_cam = np.array(
+        [(c_cv - K[0, 2]) * z_m / K[0, 0], (r_cv - K[1, 2]) * z_m / K[1, 1], z_m, 1.0],
+        dtype=np.float64,
+    )
+    p_world = (T @ p_cam)[:3]
+    expected_cm = backend._base_rot.T @ (p_world - backend._base_pos) * 100.0
+
+    res = backend.query(
+        {
+            "tool": "pixel_to_3d",
+            "points": [
+                {"camera": "agentview", "u": u_disp, "v": v_disp, "label": "cup"}
+            ],
+        }
+    )
+    pts = res["payload"]["points"]
+    assert len(pts) == 1
+    pt = pts[0]
+    assert pt["label"] == "cup"
+    assert pt["depth_cm"] == 75.0
+    assert abs(pt["pos_cm"]["x"] - expected_cm[0]) <= 0.1
+    assert abs(pt["pos_cm"]["y"] - expected_cm[1]) <= 0.1
+    assert abs(pt["pos_cm"]["z"] - expected_cm[2]) <= 0.1
+    assert abs(pt["delta_from_eef_cm"]["dx"] - (expected_cm[0] - 10.0)) <= 0.1
+
+    # Malformed query inputs return structured error dicts instead of raising.
+    assert "error" in backend.query(None)  # type: ignore[arg-type]
+    assert "error" in backend.query({"tool": "pixel_to_3d", "points": 123})
+    assert "error" in backend.query(
+        {"tool": "pixel_to_3d", "points": [{"camera": "agentview", "u": 1500, "v": 0}]}
+    )
+    assert "error" in backend.query(
+        {"tool": "pixel_to_3d", "points": [{"camera": "agentview", "u": 0, "v": 0}]}
+    )
+    assert "error" in backend.query({"tool": "unknown_tool"})
+
+
+def test_libero_controller_closed_loop_and_backend_step(monkeypatch):
+    """Exercise MotionController.move(), ActionProgress, execute_command(), and LiberoEpisodeBackend.step()."""
+    from scipy.spatial.transform import Rotation
+
+    fake_transform = types.ModuleType("robosuite.utils.transform_utils")
+    fake_transform.quat2mat = lambda q: Rotation.from_quat(q).as_matrix()
+    fake_transform.mat2quat = lambda m: Rotation.from_matrix(m).as_quat()
+    fake_transform.quat_inverse = lambda q: np.array([-q[0], -q[1], -q[2], q[3]])
+    fake_transform.quat_multiply = lambda q1, q2: (
+        Rotation.from_quat(q1) * Rotation.from_quat(q2)
+    ).as_quat()
+    fake_transform.quat2axisangle = lambda q: Rotation.from_quat(q).as_rotvec()
+    fake_control = types.ModuleType("robosuite.utils.control_utils")
+    fake_control.opspace_matrices = lambda *a: (
+        np.eye(6),
+        np.eye(3),
+        np.eye(3),
+        np.eye(6),
+    )
+    fake_utils = types.ModuleType("robosuite.utils")
+    fake_utils.transform_utils = fake_transform
+    fake_utils.control_utils = fake_control
+    fake_rs = types.ModuleType("robosuite")
+    fake_rs.utils = fake_utils
+    monkeypatch.setitem(sys.modules, "robosuite", fake_rs)
+    monkeypatch.setitem(sys.modules, "robosuite.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "robosuite.utils.transform_utils", fake_transform)
+    monkeypatch.setitem(sys.modules, "robosuite.utils.control_utils", fake_control)
+
+    class _KinematicScene:
+        def __init__(
+            self,
+            *,
+            base_yaw: float = 0.0,
+            blocked: bool = False,
+            succeed_on_step: int | None = None,
+            min_gap: float = 0.0,
+        ) -> None:
+            self.pos = np.array([0.2, 0.0, 0.3], dtype=np.float64)
+            self.quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+            self.gap = 0.08
+            self.blocked = blocked
+            self.succeed_on_step = succeed_on_step
+            self.min_gap = min_gap
+            self.steps = 0
+            self.vel = np.zeros(3, dtype=np.float64)
+            self.ang_vel = np.zeros(3, dtype=np.float64)
+            base_rot = rpy_to_matrix(np.array([0.0, 0.0, base_yaw]))
+            self.gripper = SimpleNamespace(current_action=np.array([1.0]))
+            self.robots = [
+                SimpleNamespace(
+                    gripper=self.gripper,
+                    controller=SimpleNamespace(eef_name="eef", uncoupling=False),
+                    _ref_joint_pos_indexes=np.arange(7),
+                    _ref_joint_indexes=np.arange(7),
+                )
+            ]
+            self.sim = SimpleNamespace(
+                model=SimpleNamespace(
+                    body_name2id=lambda _name: 0,
+                    jnt_range=np.column_stack([np.full(7, -3.0), np.full(7, 3.0)]),
+                ),
+                data=SimpleNamespace(
+                    body_xpos=np.zeros((1, 3), dtype=np.float64),
+                    body_xmat=base_rot.reshape(1, 9),
+                    qpos=np.zeros(7, dtype=np.float64),
+                    get_site_xvelp=lambda _s: self.vel,
+                    get_site_xvelr=lambda _s: self.ang_vel,
+                ),
+                forward=lambda: None,
+                render=lambda *_a, **_kw: None,
+            )
+
+        def _get_observations(self, force_update: bool = True) -> dict[str, Any]:
+            del force_update
+            return {
+                "robot0_eef_pos": self.pos.copy(),
+                "robot0_eef_quat": self.quat.copy(),
+                "robot0_gripper_qpos": np.array([self.gap / 2.0, -self.gap / 2.0]),
+            }
+
+        def step(self, action: np.ndarray):
+            self.steps += 1
+            if not self.blocked:
+                self.pos = self.pos + action[:3] * 0.05
+                rot_delta = action[3:6] * 0.5
+                if np.linalg.norm(rot_delta) > 1e-8:
+                    self.quat = (
+                        Rotation.from_rotvec(rot_delta) * Rotation.from_quat(self.quat)
+                    ).as_quat()
+            grip_cmd = float(action[6])
+            if grip_cmd != 0.0:
+                self.gripper.current_action = np.array(
+                    [
+                        np.clip(
+                            self.gripper.current_action[0] - grip_cmd * 0.25, -1.0, 1.0
+                        )
+                    ]
+                )
+                self.gap = max(
+                    self.min_gap,
+                    min(0.08, self.gap - grip_cmd * 0.015),
+                )
+            done = (
+                self.succeed_on_step is not None and self.steps >= self.succeed_on_step
+            )
+            return self._get_observations(), (1.0 if done else 0.0), done, {}
+
+    # 1. move_delta in rotated base frame (+pi/2 yaw -> base +x maps to world +y).
+    scene = _KinematicScene(base_yaw=np.pi / 2)
+    res_move = libero_execute_command(
+        scene, {"tool": "move_delta", "dx": 5.0}, native_budget=50
+    )
+    assert res_move["outcome"] == "reached" and res_move["done"] is False
+    assert abs(res_move["feedback"]["actual_delta_cm"]["dx"] - 5.0) <= 0.3
+    assert scene.pos[1] > 0.04
+
+    # 2. Whitespace-padded set_gripper closes onto an object (gap stops at 3 cm -> holding_object).
+    scene_grip = _KinematicScene(min_gap=0.03)
+    res_grip = libero_execute_command(
+        scene_grip,
+        {"tool": " set_gripper ", "state": "close"},
+        native_budget=50,
+        last_gripper_cmd="open",
+    )
+    assert res_grip["outcome"] == "reached"
+    assert res_grip["last_gripper_cmd"] == "close"
+    assert res_grip["feedback"]["gripper_status"] == "holding_object"
+
+    # 3. Blocked arm stops cleanly via ActionProgress stall detector.
+    scene_blocked = _KinematicScene(blocked=True)
+    res_blocked = libero_execute_command(
+        scene_blocked, {"tool": "move_delta", "dx": 10.0}, native_budget=50
+    )
+    assert res_blocked["outcome"] == "stopped" and res_blocked["done"] is False
+    assert res_blocked["native_steps"] < 10
+
+    # 4. Early task_done success and budget exhaustion.
+    scene_succ = _KinematicScene(succeed_on_step=2)
+    res_succ = libero_execute_command(
+        scene_succ, {"tool": "move_delta", "dx": 10.0}, native_budget=50
+    )
+    assert res_succ["done"] is True and res_succ["success"] is True
+    assert res_succ["reward"] == 1.0 and res_succ["outcome"] == "done"
+
+    res_zero = libero_execute_command(
+        _KinematicScene(), {"tool": "move_delta", "dx": 1.0}, native_budget=0
+    )
+    assert res_zero["done"] is True and res_zero["outcome"] == "budget"
+
+    # 5. LiberoEpisodeBackend.step() decrements budget, drops images on done, and guards already_done.
+    backend = LiberoEpisodeBackend(
+        {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
+        enable_depth_tools=False,
+    )
+    backend._env = _KinematicScene(succeed_on_step=2)
+    backend._initial_native_budget = 20
+    backend._remaining_native_budget = 20
+    backend._done = False
+    monkeypatch.setattr(
+        backend,
+        "_capture_obs",
+        lambda: ({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["img0", "img1"]),
+    )
+
+    step1 = backend.step({"tool": "move_delta", "dx": 10.0})
+    assert step1["done"] is True and step1["success"] is True
+    assert step1["image_data"] is None
+    assert step1["remaining_native_budget"] == 18
+    assert step1["budget_left_pct"] == 90
+
+    step2 = backend.step({"tool": "move_delta", "dx": 1.0})
+    assert step2["done"] is True and step2["outcome"] == "already_done"
+    assert step2["native_steps"] == 0

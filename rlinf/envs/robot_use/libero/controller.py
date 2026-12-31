@@ -518,7 +518,7 @@ def execute_command(
     curr_state = _round_state(measure_quantities(scene, observation))
     eff_cmd = (
         str(cmd.get("state", "")).strip().lower()
-        if cmd.get("tool") == "set_gripper"
+        if str(cmd.get("tool", "")).strip() == "set_gripper"
         else last_gripper_cmd
     )
     prev_arm = prev_state["arm"]

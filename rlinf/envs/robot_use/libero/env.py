@@ -80,15 +80,6 @@ def mirror_instruction(text: str) -> str:
     )
 
 
-def _parse_explicit_egl_device_ids(raw: Any) -> list[int]:
-    if raw is None:
-        return []
-    if isinstance(raw, str):
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        return [int(p) for p in parts]
-    return [int(x) for x in raw]
-
-
 class LiberoEpisodeBackend:
     """One stateful LIBERO simulator instance driven by unified JSON tool commands."""
 
@@ -110,7 +101,8 @@ class LiberoEpisodeBackend:
         self._camera_width = int(camera_width)
         self._reset_gripper_open = bool(reset_gripper_open)
         self._num_steps_wait = num_steps_wait
-        self._seed = int(self._spec.get("seed", seed))
+        raw_seed = self._spec.get("seed")
+        self._seed = int(seed if raw_seed is None else raw_seed)
         self._enable_depth_tools = bool(enable_depth_tools)
         self._enable_zoom_crop = bool(enable_zoom_crop)
         self._overlay_coord_ruler = bool(overlay_coord_ruler)
@@ -253,6 +245,12 @@ class LiberoEpisodeBackend:
         task = suite.get_task(task_id)
         bddl_path = os.path.join(bddl_root, task.problem_folder, task.bddl_file)
 
+        # Seed RNG before OffScreenRenderEnv(..., hard_reset=False) so _load_model()
+        # in __init__ builds static fixtures deterministically across warm episodes.
+        import random
+
+        random.seed(self._seed)
+        np.random.seed(self._seed)
         self._env = OffScreenRenderEnv(
             bddl_file_name=bddl_path,
             camera_heights=self._camera_height,
@@ -311,11 +309,19 @@ class LiberoEpisodeBackend:
 
         if self._env is None or self._done:
             return {"error": "episode_closed"}
+        if not isinstance(request, Mapping):
+            return {"error": "query request must be a mapping"}
         tool = str(request.get("tool", "")).strip()
         if tool == "pixel_to_3d":
             if not self._enable_depth_tools or not self._depth_m_raw:
                 return {"error": "depth_tools_disabled"}
-            points_in = request.get("points") or []
+            raw_points = request.get("points")
+            if raw_points is None:
+                points_in: list[Any] = []
+            elif isinstance(raw_points, (list, tuple)):
+                points_in = list(raw_points)
+            else:
+                return {"error": "points must be a list of point dicts"}
             results = []
             h, w = self._camera_height, self._camera_width
             eef = self._last_state["arm"]
@@ -512,17 +518,8 @@ class LiberoRobotUseEnv(RobotUseEnv):
         *,
         seed_offset: int | None = None,
     ) -> None:
+        del seed_offset
         super().__init__(cfg)
-        egl_ids = _parse_explicit_egl_device_ids(cfg_get(cfg, "egl_device_ids", None))
-        if (
-            egl_ids
-            and os.environ.get("MUJOCO_GL", "egl").lower() == "egl"
-            and not os.environ.get("MUJOCO_EGL_DEVICE_ID", "").strip()
-            and not os.environ.get("EGL_DEVICE_ID", "").strip()
-        ):
-            egl_device_id = egl_ids[int(seed_offset or 0) % len(egl_ids)]
-            os.environ["MUJOCO_EGL_DEVICE_ID"] = str(egl_device_id)
-            os.environ["EGL_DEVICE_ID"] = str(egl_device_id)
         self._init_kwargs: dict[str, Any] = {
             "camera_height": int(cfg_get(cfg, "camera_height", 512)),
             "camera_width": int(cfg_get(cfg, "camera_width", 512)),
@@ -542,7 +539,7 @@ class LiberoRobotUseEnv(RobotUseEnv):
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         episode_spec = dict(options or {})
-        if seed is not None and "seed" not in episode_spec:
+        if seed is not None and episode_spec.get("seed") is None:
             episode_spec["seed"] = int(seed)
         if self._backend is not None:
             self._backend.close()
