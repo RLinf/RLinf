@@ -39,11 +39,14 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
+import random
 import threading
+import time
 import uuid
 import zlib
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
@@ -58,6 +61,7 @@ from rlinf.scheduler.connection.http import (
 from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.scheduler.transport.errors import TransportError
 
+from ..agent_env import ToolArgumentError, ToolResult, ToolSpec
 from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
@@ -125,11 +129,39 @@ class _ClientTarget:
 
 @dataclass(frozen=True)
 class _ClientAllocation:
-    """Confirmed server allocation currently owned by an :class:`EnvClient`."""
+    """Confirmed server allocation and runtime metadata owned by an :class:`EnvClient`."""
 
     url: str
     env_index: int
     num_envs: int
+    endpoints: dict[str, dict[str, str]] = field(default_factory=dict)
+    tools: tuple[dict[str, Any], ...] = ()
+    mcp_path: str | None = None
+
+    def with_runtime_info(self, reply: Mapping[str, Any]) -> _ClientAllocation:
+        """Return a copy updated with any endpoints, tools, or MCP path in ``reply``."""
+        endpoints = self.endpoints
+        raw_endpoints = reply.get("endpoints")
+        if isinstance(raw_endpoints, Mapping):
+            endpoints = {
+                str(role): {str(k): str(v) for k, v in ports.items()}
+                for role, ports in raw_endpoints.items()
+                if isinstance(ports, Mapping)
+            }
+        tools = self.tools
+        raw_tools = reply.get("tools")
+        if isinstance(raw_tools, list):
+            tools = tuple(dict(item) for item in raw_tools if isinstance(item, Mapping))
+        mcp_path = self.mcp_path
+        if "mcp_path" in reply:
+            raw_mcp = reply.get("mcp_path")
+            mcp_path = str(raw_mcp) if raw_mcp else None
+        return replace(
+            self,
+            endpoints=endpoints,
+            tools=tools,
+            mcp_path=mcp_path,
+        )
 
 
 _DEFAULT_TIMEOUT: Any = object()
@@ -193,6 +225,8 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         timeout_s: float | None = None,
         heartbeat_interval_s: float | None = None,
+        default_group_id: str | int | None = None,
+        allocate_wait_s: float = 0.0,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
 
@@ -226,6 +260,8 @@ class EnvClient(Generic[EnvT]):
             meta=None,
             target=None,
             allocation=None,
+            default_group_id=default_group_id,
+            allocate_wait_s=allocate_wait_s,
         )
 
     def _init_state(
@@ -250,7 +286,18 @@ class EnvClient(Generic[EnvT]):
         allocation: _ClientAllocation | None,
         server_idle_timeout_s: float | None = None,
         wrappers: Sequence[str] | None = None,
+        default_group_id: str | int | None = None,
+        allocate_wait_s: float = 0.0,
     ) -> None:
+        if (
+            isinstance(allocate_wait_s, bool)
+            or not isinstance(allocate_wait_s, (int, float))
+            or not math.isfinite(allocate_wait_s)
+            or allocate_wait_s < 0
+        ):
+            raise ValueError(
+                f"Expected finite non-negative allocate_wait_s, got {allocate_wait_s!r}."
+            )
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
             int(env_index) if env_index is not None else None
@@ -259,12 +306,12 @@ class EnvClient(Generic[EnvT]):
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
-        self._timeout_s: float | None = (
-            float(timeout_s) if timeout_s is not None else None
-        )
+        self._timeout_s: float | None = self._validate_timeout_s(timeout_s)
         self._heartbeat_interval_s: float | None = (
             float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
         )
+        self._default_group_id: str | int | None = default_group_id
+        self._allocate_wait_s: float = float(allocate_wait_s)
         self._server_idle_timeout_s: float | None = (
             float(server_idle_timeout_s) if server_idle_timeout_s is not None else None
         )
@@ -383,6 +430,8 @@ class EnvClient(Generic[EnvT]):
             allocation=allocation,
             server_idle_timeout_s=parent._server_idle_timeout_s,
             wrappers=parent._wrappers,
+            default_group_id=parent._default_group_id,
+            allocate_wait_s=parent._allocate_wait_s,
         )
         return inst
 
@@ -396,7 +445,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -426,7 +475,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -455,7 +504,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -484,7 +533,7 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | Mapping[str, Sandbox] | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
         placement: PlacementStrategy | None = None,
@@ -604,6 +653,11 @@ class EnvClient(Generic[EnvT]):
             yield self[idx]
 
     @property
+    def closed(self) -> bool:
+        """Whether this client handle has been closed."""
+        return self._closed
+
+    @property
     def url(self) -> str:
         """Active shard URL (or primary discovery URL before allocation)."""
         if self._allocation is not None:
@@ -680,6 +734,36 @@ class EnvClient(Generic[EnvT]):
         """Cached cooperative-stop capability flag (zero network RPC)."""
         return bool(self._meta.get("supports_cooperative_stop", False))
 
+    @property
+    def endpoints(self) -> dict[str, dict[str, str]]:
+        """Published ``{role: {port_name: host:port}}`` map for this allocated env."""
+        alloc = self._allocation
+        if alloc is None:
+            return {}
+        return {role: dict(ports) for role, ports in alloc.endpoints.items()}
+
+    @property
+    def tools(self) -> tuple[dict[str, Any], ...]:
+        """MCP tool schemas advertised by the allocated environment."""
+        alloc = self._allocation
+        return tuple(dict(spec) for spec in alloc.tools) if alloc is not None else ()
+
+    @property
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """OpenAI / HuggingFace ``apply_chat_template(tools=...)`` schemas for this env."""
+        alloc = self._allocation
+        if alloc is None:
+            return []
+        return [ToolSpec.from_mcp_dict(spec).to_openai_dict() for spec in alloc.tools]
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
+        alloc = self._allocation
+        if alloc is None or not alloc.mcp_path:
+            return None
+        return f"{alloc.url}{alloc.mcp_path}"
+
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
 
@@ -706,7 +790,7 @@ class EnvClient(Generic[EnvT]):
                     transport=self._transport,
                     compression=self._compression,
                     device=self._device if HTTPServer.has_torch() else None,
-                    timeout_s=self._timeout_s,
+                    timeout_s=self._root_client._timeout_s,
                 )
             self._shared_clients[normalized] = client
         return client
@@ -922,8 +1006,10 @@ class EnvClient(Generic[EnvT]):
             self._meta = merge_env_meta(self._meta, snapshot.meta)
         self._server_idle_timeout_s = snapshot.idle_timeout_s
         self._ordered_shard_urls = list(snapshot.ordered_shard_urls)
-        self._shard_free_envs = dict(snapshot.shard_free_envs)
-        self._unhealthy_urls = set(snapshot.unhealthy_urls)
+        self._shard_free_envs.clear()
+        self._shard_free_envs.update(snapshot.shard_free_envs)
+        self._unhealthy_urls.clear()
+        self._unhealthy_urls.update(snapshot.unhealthy_urls)
 
         if self._requested_env_index is not None:
             if self._requested_env_index < 0 or self._requested_env_index >= len(
@@ -948,6 +1034,59 @@ class EnvClient(Generic[EnvT]):
         }
         await self._evict_stale_http_clients(active_urls)
 
+    def _sync_from_root(self) -> None:
+        """Mirror discovered topology and bind shared health/free-count state from ``_root_client``."""
+        root = self._root_client
+        self._env_table = list(root._env_table)
+        self._ordered_shard_urls = list(root._ordered_shard_urls)
+        self._methods = root._methods
+        self._wrappers = root._wrappers
+        self._meta = dict(root._meta)
+        self._server_idle_timeout_s = root._server_idle_timeout_s
+        self._unhealthy_urls = root._unhealthy_urls
+        self._shard_free_envs = root._shard_free_envs
+        self._discovered = root._discovered
+
+    def new_session(
+        self,
+        *,
+        group_id: str | int | None = None,
+        timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
+    ) -> EnvClient[EnvT]:
+        """Spawn a lightweight independent-allocation handle sharing this client's transports and topology."""
+        root = self._root_client
+        if root._closed:
+            raise RuntimeError("EnvClient has been closed.")
+        inst = cast(EnvClient[EnvT], type(self).__new__(type(self)))
+        inst._init_state(
+            seed_urls=list(root._seed_urls),
+            env_index=None,
+            client_id=None,
+            transport=root._transport,
+            compression=root._compression,
+            device=root._device,
+            timeout_s=timeout_s if timeout_s is not None else root._timeout_s,
+            heartbeat_interval_s=root._heartbeat_interval_s,
+            managed_server=None,
+            shared_clients=root._shared_clients,
+            root_owner=False,
+            root_client=root,
+            env_table=None,
+            methods=None,
+            meta=None,
+            target=None,
+            allocation=None,
+            default_group_id=group_id,
+            allocate_wait_s=(
+                root._allocate_wait_s if allocate_wait_s is None else allocate_wait_s
+            ),
+        )
+        if root._discovered:
+            inst._sync_from_root()
+        root._child_views.add(inst)
+        return inst
+
     async def connect(
         self,
         *,
@@ -959,6 +1098,14 @@ class EnvClient(Generic[EnvT]):
         if self._closed:
             raise RuntimeError("EnvClient has been closed.")
         if self._discovered:
+            return self
+        if not self._root_owner and self._target is None:
+            await self._root_client.connect(
+                expected_env_name=expected_env_name,
+                expected_seed_offset=expected_seed_offset,
+                expected_total_num_processes=expected_total_num_processes,
+            )
+            self._sync_from_root()
             return self
         if self._connect_lock is None:
             self._connect_lock = asyncio.Lock()
@@ -1008,6 +1155,10 @@ class EnvClient(Generic[EnvT]):
         """Re-query seed endpoints to refresh live shard URLs, health, and free counts."""
         if self._closed:
             raise RuntimeError("EnvClient has been closed.")
+        if not self._root_owner and self._target is None:
+            await self._root_client.refresh()
+            self._sync_from_root()
+            return self
         if not self._root_owner and self._parent_view_index is not None:
             await self._root_client.refresh()
             self._unhealthy_urls = set(self._root_client._unhealthy_urls)
@@ -1101,11 +1252,13 @@ class EnvClient(Generic[EnvT]):
             if not self._unique_shard_urls(include_unhealthy=True):
                 raise RuntimeError("No EnvServer shard URLs available.")
             return []
-        start = self._rr_counter % len(urls)
-        self._rr_counter += 1
+        rr_owner = self._root_client
+        start = rr_owner._rr_counter % len(urls)
+        rr_owner._rr_counter += 1
         rotated = urls[start:] + urls[:start]
-        if self._shard_free_envs:
-            rotated.sort(key=lambda u: -self._shard_free_envs.get(u, 1))
+        free_envs = rr_owner._shard_free_envs
+        if free_envs:
+            rotated.sort(key=lambda u: -free_envs.get(u, 1))
         return rotated
 
     def _require_target_url(self) -> str:
@@ -1220,8 +1373,19 @@ class EnvClient(Generic[EnvT]):
         require_initialized: bool = False,
         refresh_existing: bool = False,
         stale_allocation: _ClientAllocation | None = None,
+        wait_s: float | None = None,
     ) -> tuple[_ClientAllocation, bool]:
         """Ensure this client owns a confirmed server allocation and return ``(alloc, created)``."""
+        if wait_s is not None and (
+            isinstance(wait_s, bool)
+            or not isinstance(wait_s, (int, float))
+            or not math.isfinite(wait_s)
+            or wait_s < 0
+        ):
+            raise ValueError(
+                f"Expected finite non-negative wait_s or None, got {wait_s!r}."
+            )
+        effective_wait_s = self._allocate_wait_s if wait_s is None else float(wait_s)
         if self._is_closing():
             raise RuntimeError("EnvClient has been closed.")
         if self._alloc_lock is None:
@@ -1265,7 +1429,10 @@ class EnvClient(Generic[EnvT]):
                         url=cached.url,
                         env_index=int(confirm_reply["env_index"]),
                         num_envs=int(confirm_reply.get("num_envs", cached.num_envs)),
-                    )
+                        endpoints=cached.endpoints,
+                        tools=cached.tools,
+                        mcp_path=cached.mcp_path,
+                    ).with_runtime_info(confirm_reply)
                     self._allocation = refreshed_alloc
                     self._unhealthy_urls.discard(cached.url)
                     self._ensure_heartbeat_running()
@@ -1294,6 +1461,11 @@ class EnvClient(Generic[EnvT]):
             tried_urls: set[str] = set()
             unavailable_tried_urls: set[str] = set()
             refreshed = False
+            saw_busy_409 = False
+            wait_deadline = (
+                time.monotonic() + effective_wait_s if effective_wait_s > 0.0 else None
+            )
+            backoff_s = 0.05
 
             while True:
                 saw_unavailable = not candidates
@@ -1310,6 +1482,8 @@ class EnvClient(Generic[EnvT]):
                         unavailable_tried_urls.add(target_url)
                         saw_unavailable = True
                         continue
+                    if isinstance(attempt_err, RPCError) and attempt_err.status == 409:
+                        saw_busy_409 = True
                     self._shard_free_envs[target_url] = 0
                     if idx + 1 >= len(candidates):
                         break
@@ -1318,23 +1492,45 @@ class EnvClient(Generic[EnvT]):
                     break
                 if self._is_closing():
                     raise RuntimeError("EnvClient has been closed.")
-                if refreshed or not self._seed_urls or not saw_unavailable:
-                    break
-                refreshed = True
-                try:
-                    await self.refresh()
-                except Exception:
-                    break
-                if self._target is not None:
-                    payload["env_index"] = self._target.env_index
-                candidates = [
-                    u
-                    for u in self._candidate_allocation_urls(group_id=group_id)
-                    if (u not in tried_urls)
-                    or (u in unavailable_tried_urls and u not in self._unhealthy_urls)
-                ]
-                if not candidates:
-                    break
+                if not refreshed and self._seed_urls and saw_unavailable:
+                    refreshed = True
+                    try:
+                        await self.refresh()
+                    except Exception:
+                        break
+                    if self._target is not None:
+                        payload["env_index"] = self._target.env_index
+                    candidates = [
+                        u
+                        for u in self._candidate_allocation_urls(group_id=group_id)
+                        if (u not in tried_urls)
+                        or (
+                            u in unavailable_tried_urls
+                            and u not in self._unhealthy_urls
+                        )
+                    ]
+                    if candidates:
+                        continue
+                # Optional jittered backoff on 409 slot saturation (including group_pinned
+                # shards and mixed busy+unavailable multi-shard clusters).
+                if wait_deadline is not None and saw_busy_409:
+                    remaining_wait = wait_deadline - time.monotonic()
+                    if remaining_wait > 0.0:
+                        sleep_s = min(
+                            backoff_s * random.uniform(0.7, 1.3), remaining_wait
+                        )
+                        await asyncio.sleep(sleep_s)
+                        if self._is_closing():
+                            raise RuntimeError("EnvClient has been closed.")
+                        backoff_s = min(backoff_s * 1.5, 2.0)
+                        tried_urls.clear()
+                        unavailable_tried_urls.clear()
+                        refreshed = False
+                        saw_busy_409 = False
+                        candidates = self._candidate_allocation_urls(group_id=group_id)
+                        if candidates:
+                            continue
+                break
 
             if reply is None:
                 if last_retryable is not None:
@@ -1353,7 +1549,7 @@ class EnvClient(Generic[EnvT]):
                         self._target.num_envs if self._target is not None else 1,
                     )
                 ),
-            )
+            ).with_runtime_info(reply)
             self._allocation = alloc
             self._unhealthy_urls.discard(chosen_url)
             if chosen_url in self._shard_free_envs:
@@ -1367,11 +1563,38 @@ class EnvClient(Generic[EnvT]):
         self,
         *,
         group_id: str | int | None = None,
+        wait_s: float | None = None,
     ) -> EnvClient[EnvT]:
         """Explicitly allocate or confirm a hosted environment instance and return ``self``."""
         await self.connect()
-        await self._ensure_allocated(group_id=group_id, refresh_existing=True)
+        effective_group_id = (
+            group_id if group_id is not None else self._default_group_id
+        )
+        await self._ensure_allocated(
+            group_id=effective_group_id, refresh_existing=True, wait_s=wait_s
+        )
         return self
+
+    @staticmethod
+    def _validate_timeout_s(timeout_s: Any) -> float | None:
+        if timeout_s is None:
+            return None
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
+            raise ValueError(
+                f"Expected finite positive timeout_s or None, got {timeout_s!r}."
+            )
+        return float(timeout_s)
+
+    def _resolve_call_timeout(self, timeout_s: float | None) -> float | None:
+        """Resolve an optional per-call HTTP timeout against the client default."""
+        if timeout_s is None:
+            return self._timeout_s
+        return self._validate_timeout_s(timeout_s)
 
     async def reset(
         self,
@@ -1381,6 +1604,8 @@ class EnvClient(Generic[EnvT]):
         env_ids: Any = None,
         group_id: str | int | None = None,
         is_start: bool | None = None,
+        timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         """Reset this client's environment, allocating an instance first if needed.
@@ -1391,6 +1616,7 @@ class EnvClient(Generic[EnvT]):
         effective ``group_id`` drives deterministic shard routing and is
         propagated into ``options["group_id"]`` when omitted there.
         """
+        effective_timeout = self._resolve_call_timeout(timeout_s)
         await self.connect()
         opt_group_id = options.get("group_id") if isinstance(options, Mapping) else None
         if (
@@ -1402,7 +1628,11 @@ class EnvClient(Generic[EnvT]):
                 f"Conflicting group_id ({group_id!r}) and options['group_id'] "
                 f"({opt_group_id!r}) in EnvClient.reset()."
             )
-        effective_group_id = group_id if group_id is not None else opt_group_id
+        effective_group_id = (
+            group_id
+            if group_id is not None
+            else (opt_group_id if opt_group_id is not None else self._default_group_id)
+        )
         effective_options = options
         if (
             self._is_group_pinned()
@@ -1420,7 +1650,9 @@ class EnvClient(Generic[EnvT]):
                 "group_id": str(effective_group_id),
             }
 
-        alloc, allocated_now = await self._ensure_allocated(group_id=effective_group_id)
+        alloc, allocated_now = await self._ensure_allocated(
+            group_id=effective_group_id, wait_s=allocate_wait_s
+        )
         base_payload: dict[str, Any] = {"client_id": self._client_id}
         if seed is not None:
             base_payload["seed"] = seed
@@ -1439,7 +1671,7 @@ class EnvClient(Generic[EnvT]):
             payload = {**base_payload, "env_index": alloc.env_index}
             http = self._get_http_client(alloc.url)
             try:
-                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
+                reply = await http.post("/reset", payload, timeout_s=effective_timeout)
                 break
             except RPCError as exc:
                 if exc.status == STOPPED_HTTP_STATUS:
@@ -1451,6 +1683,7 @@ class EnvClient(Generic[EnvT]):
                         alloc, allocated_now = await self._ensure_allocated(
                             group_id=effective_group_id,
                             stale_allocation=alloc,
+                            wait_s=allocate_wait_s,
                         )
                         continue
                     await self._clear_stale_allocation(alloc)
@@ -1460,7 +1693,9 @@ class EnvClient(Generic[EnvT]):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
-        return reply["obs"], reply["info"]
+        if self._allocation is alloc:
+            self._allocation = alloc.with_runtime_info(reply)
+        return self._decode_tool_result_obs(reply["obs"], reply), reply["info"]
 
     async def _post_op(
         self,
@@ -1492,10 +1727,43 @@ class EnvClient(Generic[EnvT]):
                 raise KeyboardInterrupt(str(exc)) from None
             raise
 
-    async def step(self, action: Any) -> Any:
+    @staticmethod
+    def _decode_tool_result_obs(obs: Any, reply: Mapping[str, Any]) -> Any:
+        """Reconstruct ``ToolResult`` observations encoded by ``EnvServer``."""
+        obs_kind = reply.get("obs_kind")
+        if obs_kind == "tool_result" and isinstance(obs, Mapping):
+            return ToolResult.from_dict(obs)
+        if obs_kind == "tool_result_list" and isinstance(obs, list):
+            raw_indices = reply.get("obs_tool_result_indices")
+            indices = (
+                set(raw_indices)
+                if isinstance(raw_indices, (list, tuple))
+                else set(range(len(obs)))
+            )
+            return [
+                ToolResult.from_dict(item)
+                if idx in indices and isinstance(item, Mapping)
+                else item
+                for idx, item in enumerate(obs)
+            ]
+        return obs
+
+    @classmethod
+    def _decode_step_reply(cls, reply: Mapping[str, Any]) -> Any:
+        """Reconstruct ``ToolResult`` observations inside a ``step`` / ``chunk_step`` reply."""
+        result = reply["result"]
+        if not (reply.get("obs_kind") and isinstance(result, (tuple, list)) and result):
+            return result
+        return (cls._decode_tool_result_obs(result[0], reply), *result[1:])
+
+    async def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
         """Step the allocated environment with ``action``."""
-        reply = await self._post_op("/step", {"action": action})
-        return reply["result"]
+        reply = await self._post_op(
+            "/step",
+            {"action": action},
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
+        return self._decode_step_reply(reply)
 
     async def prepare_actions(
         self, raw_chunk_actions: Any, context: ActionContext
@@ -1515,6 +1783,7 @@ class EnvClient(Generic[EnvT]):
         actions: Any,
         *,
         action_context: ActionContext | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         """Step an action chunk on the allocated environment.
 
@@ -1524,22 +1793,29 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"actions": actions}
         if action_context is not None:
             payload["action_context"] = action_context.to_dict()
-        reply = await self._post_op("/chunk_step", payload)
-        return reply["result"]
+        reply = await self._post_op(
+            "/chunk_step",
+            payload,
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
+        return self._decode_step_reply(reply)
 
     async def exec(
         self,
         command: str | Sequence[str],
         *,
+        sandbox: str | None = None,
         timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        """Execute a command inside the allocated sandbox."""
+        """Execute a command inside the allocated sandbox (or named ``sandbox`` role)."""
         payload: dict[str, Any] = {
             "command": command,
             "timeout_s": float(timeout_s) if timeout_s is not None else None,
         }
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
         if cwd is not None:
             payload["cwd"] = cwd
         if env is not None:
@@ -1553,24 +1829,97 @@ class EnvClient(Generic[EnvT]):
         reply = await self._post_op("/exec", payload, timeout_s=req_timeout)
         return ExecResult.from_dict(reply)
 
-    async def put_file(self, path: str, content: bytes | str) -> None:
+    async def put_file(
+        self, path: str, content: bytes | str, *, sandbox: str | None = None
+    ) -> None:
         """Write ``content`` to ``path`` relative to the allocated sandbox workspace."""
         raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-        await self._post_op("/put_file", {"path": path, "content": raw})
+        payload: dict[str, Any] = {"path": path, "content": raw}
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
+        await self._post_op("/put_file", payload)
 
-    async def get_file(self, path: str) -> bytes:
+    async def get_file(self, path: str, *, sandbox: str | None = None) -> bytes:
         """Read bytes from ``path`` relative to the allocated sandbox workspace."""
-        reply = await self._post_op("/get_file", {"path": path})
+        payload: dict[str, Any] = {"path": path}
+        if sandbox is not None:
+            payload["sandbox"] = sandbox
+        reply = await self._post_op("/get_file", payload)
         data = reply["content"]
         return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
-    async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+    async def evaluate(
+        self,
+        sample: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> EvalResult:
         """Evaluate the allocated environment and return a structured :class:`EvalResult`."""
         payload: dict[str, Any] = {}
         if sample is not None:
             payload["sample"] = sample
-        reply = await self._post_op("/evaluate", payload)
+        reply = await self._post_op(
+            "/evaluate",
+            payload,
+            timeout_s=self._resolve_call_timeout(timeout_s),
+        )
         return EvalResult.from_dict(reply)
+
+    async def list_tools(self, *, timeout_s: float | None = None) -> list[ToolSpec]:
+        """Query fresh tool descriptors from the allocated environment and refresh caches."""
+        effective_timeout = self._resolve_call_timeout(timeout_s)
+        reply = await self._post_op(
+            "/list_tools",
+            {},
+            timeout_s=effective_timeout,
+        )
+        if self._allocation is not None and isinstance(reply, Mapping):
+            self._allocation = self._allocation.with_runtime_info(reply)
+        raw_tools = reply.get("tools") if isinstance(reply, Mapping) else ()
+        return [
+            ToolSpec.from_mcp_dict(spec)
+            for spec in (raw_tools or ())
+            if isinstance(spec, Mapping)
+        ]
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | str | None = None,
+        *,
+        timeout_s: float | None = None,
+        raise_on_error: bool = True,
+    ) -> Any:
+        """Invoke a tool on the allocated environment.
+
+        Accepts either a keyword mapping or a JSON object string for ``arguments``.
+        When ``raise_on_error=False``, argument validation and tool execution errors
+        are returned as ``ToolResult(..., is_error=True)`` while infrastructure and
+        cancellation errors (:class:`RPCError`, :class:`TransportError`,
+        ``CancelledError``) still propagate.
+        """
+        effective_timeout = self._resolve_call_timeout(timeout_s)
+        if raise_on_error:
+            payload_args: Any = ToolSpec.normalize_arguments(arguments, tool_name=name)
+        else:
+            # Let the server check allocation liveness first so cancelled/released
+            # sessions always raise RPCError instead of returning a synthetic ToolResult.
+            payload_args = arguments
+        reply = await self._post_op(
+            "/call_tool",
+            {"name": name, "arguments": payload_args},
+            timeout_s=effective_timeout,
+        )
+        if not reply.get("ok", True):
+            err_msg = str(reply.get("error") or f"Tool {name!r} failed.")
+            if not raise_on_error:
+                return ToolResult.text(err_msg, is_error=True)
+            if reply.get("error_kind") == "invalid_arguments":
+                raise ToolArgumentError(err_msg)
+            raise RuntimeError(err_msg)
+        if reply.get("result_kind") == "tool_result":
+            return ToolResult.from_dict(reply["result"])
+        return reply["result"]
 
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
         """Allocate ``n`` branch instances and clone the current episode state/workspace."""
@@ -1653,7 +2002,7 @@ class EnvClient(Generic[EnvT]):
         # Phase 3: hydrate all allocated branches; on any error or cancellation,
         # release every allocated branch via normal branch.close().
         try:
-            await http.post(
+            fork_reply = await http.post(
                 "/fork",
                 {
                     "client_id": self._client_id,
@@ -1672,6 +2021,17 @@ class EnvClient(Generic[EnvT]):
                 raise KeyboardInterrupt(str(exc)) from None
             raise
 
+        branch_infos = fork_reply.get("branches")
+        if isinstance(branch_infos, list):
+            by_cid = {
+                str(item.get("client_id") or ""): item
+                for item in branch_infos
+                if isinstance(item, Mapping)
+            }
+            for branch in branches:
+                info = by_cid.get(branch.client_id)
+                if info is not None and branch._allocation is not None:
+                    branch._allocation = branch._allocation.with_runtime_info(info)
         return branches
 
     async def _post_pause_resume(self, route: str) -> None:
@@ -2125,6 +2485,11 @@ class SyncEnvClient(Generic[EnvT]):
             yield SyncEnvClient._wrap_child(child, self._runner)
 
     @property
+    def closed(self) -> bool:
+        """Whether this client handle has been closed."""
+        return self._closed
+
+    @property
     def url(self) -> str:
         return self._client.url
 
@@ -2152,6 +2517,26 @@ class SyncEnvClient(Generic[EnvT]):
     def supports_cooperative_stop(self) -> bool:
         return self._client.supports_cooperative_stop
 
+    @property
+    def endpoints(self) -> dict[str, dict[str, str]]:
+        """Published ``{role: {port_name: host:port}}`` map for this allocated env."""
+        return self._client.endpoints
+
+    @property
+    def tools(self) -> tuple[dict[str, Any], ...]:
+        """MCP tool schemas advertised by the allocated environment."""
+        return self._client.tools
+
+    @property
+    def openai_tools(self) -> list[dict[str, Any]]:
+        """OpenAI / HuggingFace ``apply_chat_template(tools=...)`` schemas for this env."""
+        return self._client.openai_tools
+
+    @property
+    def mcp_url(self) -> str | None:
+        """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
+        return self._client.mcp_url
+
     def connect(
         self,
         *,
@@ -2173,9 +2558,10 @@ class SyncEnvClient(Generic[EnvT]):
         self,
         *,
         group_id: str | int | None = None,
+        wait_s: float | None = None,
     ) -> SyncEnvClient[EnvT]:
         """Explicitly allocate a hosted environment instance and return ``self``."""
-        self._runner.run(self._client.allocate(group_id=group_id))
+        self._runner.run(self._client.allocate(group_id=group_id, wait_s=wait_s))
         return self
 
     def refresh(self) -> SyncEnvClient[EnvT]:
@@ -2194,6 +2580,8 @@ class SyncEnvClient(Generic[EnvT]):
         env_ids: Any = None,
         group_id: str | int | None = None,
         is_start: bool | None = None,
+        timeout_s: float | None = None,
+        allocate_wait_s: float | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         return self._runner.run(
@@ -2203,12 +2591,14 @@ class SyncEnvClient(Generic[EnvT]):
                 env_ids=env_ids,
                 group_id=group_id,
                 is_start=is_start,
+                timeout_s=timeout_s,
+                allocate_wait_s=allocate_wait_s,
                 **kwargs,
             )
         )
 
-    def step(self, action: Any) -> Any:
-        return self._runner.run(self._client.step(action))
+    def step(self, action: Any, *, timeout_s: float | None = None) -> Any:
+        return self._runner.run(self._client.step(action, timeout_s=timeout_s))
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         return self._runner.run(
@@ -2220,31 +2610,66 @@ class SyncEnvClient(Generic[EnvT]):
         actions: Any,
         *,
         action_context: ActionContext | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         return self._runner.run(
-            self._client.chunk_step(actions, action_context=action_context)
+            self._client.chunk_step(
+                actions, action_context=action_context, timeout_s=timeout_s
+            )
         )
 
     def exec(
         self,
         command: str | Sequence[str],
         *,
+        sandbox: str | None = None,
         timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
         return self._runner.run(
-            self._client.exec(command, timeout_s=timeout_s, cwd=cwd, env=env)
+            self._client.exec(
+                command, sandbox=sandbox, timeout_s=timeout_s, cwd=cwd, env=env
+            )
         )
 
-    def put_file(self, path: str, content: bytes | str) -> None:
-        self._runner.run(self._client.put_file(path, content))
+    def put_file(
+        self, path: str, content: bytes | str, *, sandbox: str | None = None
+    ) -> None:
+        self._runner.run(self._client.put_file(path, content, sandbox=sandbox))
 
-    def get_file(self, path: str) -> bytes:
-        return self._runner.run(self._client.get_file(path))
+    def get_file(self, path: str, *, sandbox: str | None = None) -> bytes:
+        return self._runner.run(self._client.get_file(path, sandbox=sandbox))
 
-    def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
-        return self._runner.run(self._client.evaluate(sample))
+    def evaluate(
+        self,
+        sample: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> EvalResult:
+        return self._runner.run(self._client.evaluate(sample, timeout_s=timeout_s))
+
+    def list_tools(self, *, timeout_s: float | None = None) -> list[ToolSpec]:
+        """Query fresh tool descriptors from the allocated environment."""
+        return self._runner.run(self._client.list_tools(timeout_s=timeout_s))
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: Mapping[str, Any] | str | None = None,
+        *,
+        timeout_s: float | None = None,
+        raise_on_error: bool = True,
+    ) -> Any:
+        """Invoke a tool on the allocated environment."""
+        return self._runner.run(
+            self._client.call_tool(
+                name,
+                arguments,
+                timeout_s=timeout_s,
+                raise_on_error=raise_on_error,
+            )
+        )
 
     def fork(self, n: int) -> list[SyncEnvClient[EnvT]]:
         branches = self._runner.run(self._client.fork(n))

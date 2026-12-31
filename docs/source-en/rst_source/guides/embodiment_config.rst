@@ -611,3 +611,33 @@ using LIBERO-10 as an example.
      - Camera image height in pixels.
    * - ``init_params.camera_widths``
      - Camera image width in pixels.
+
+
+Cluster MPS Configuration
+-------------------------
+
+Connect selected worker groups to an existing single-node NVIDIA MPS service.
+See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>` for setup and tuning.
+
+.. code-block:: yaml
+
+   cluster:
+     num_nodes: 1
+     mps:
+       pipe_directory: /tmp/rlinf-mps-1000/default
+       worker_groups:
+         EnvGroup: 100
+         RolloutGroup: 89
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Parameter
+     - Description
+   * - ``pipe_directory``
+     - Absolute path to the running service's pipe directory.
+   * - ``worker_groups``
+     - Map group names to per-process active thread limits from 1 to 100. A list of names or a ``null`` limit gives each affected worker a limit of 100%.
+   * - ``enabled``
+     - Optional. A configured pipe and worker groups enable MPS. Set this to ``false`` or omit ``cluster.mps`` to leave workers' MPS environment variables unchanged.

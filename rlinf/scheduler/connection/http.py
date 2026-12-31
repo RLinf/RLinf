@@ -225,6 +225,10 @@ class _ConnectionRuntime(NamedTuple):
     peer_spec: type[PeerSpec]
 
 
+class _SecondaryPortUnreachableError(OSError):
+    """Raised when a secondary Connection rendezvous port is unreachable or firewalled."""
+
+
 class RPCError(RuntimeError):
     """Transport-agnostic application RPC error with an HTTP-style status code."""
 
@@ -390,6 +394,28 @@ class HTTPServer:
     def has_torch() -> bool:
         """Return ``True`` when PyTorch is importable in this process."""
         return _torch is not None
+
+    @classmethod
+    def _has_connection_runtime(cls) -> bool:
+        """Return ``True`` when 2-rank ``Connection`` dependencies are importable."""
+        if _torch is None:
+            return False
+        try:
+            cls._import_connection_runtime()
+        except ImportError:
+            return False
+        return True
+
+    @staticmethod
+    def _current_accel_device() -> torch.device | None:
+        """Return the active accelerator device when ``AccelPlane`` is importable, else ``None``."""
+        if _torch is None:
+            return None
+        try:
+            from ..transport.accel_plane import AccelPlane
+        except ImportError:
+            return None
+        return AccelPlane.current_device(init_if_needed=False)
 
     @staticmethod
     def _import_connection_runtime() -> _ConnectionRuntime:
@@ -721,9 +747,7 @@ class HTTPServer:
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
             else:
-                from ..transport.accel_plane import AccelPlane
-
-                self._local_device = AccelPlane.current_device(init_if_needed=False)
+                self._local_device = self._current_accel_device()
         self._connection_timeout_s: float | None = (
             float(timeout_s) if timeout_s is not None else None
         )
@@ -893,9 +917,7 @@ class HTTPServer:
             return None
         if self._explicit_device is not None:
             return self._explicit_device
-        from ..transport.accel_plane import AccelPlane
-
-        cur = AccelPlane.current_device(init_if_needed=False)
+        cur = self._current_accel_device()
         if cur is not None:
             self._local_device = cur
         return self._local_device
@@ -956,7 +978,7 @@ class HTTPServer:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
             ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
-            if self.has_torch()
+            if self._has_connection_runtime()
             else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
@@ -1000,6 +1022,30 @@ class HTTPServer:
     @staticmethod
     def _response_to_rpc_envelope(result: Any) -> dict[str, Any]:
         """Convert a route handler return value into a ``ws-stream`` / ``connection`` envelope."""
+        if isinstance(result, HTTPResponse):
+            raw = result.body
+            ct = next(
+                (
+                    v.split(";", 1)[0].strip().lower()
+                    for k, v in result.headers.items()
+                    if k.lower() == "content-type"
+                ),
+                "",
+            )
+            if result.status >= 400:
+                err_msg = _extract_error_text(raw, ct, f"HTTP {result.status}")
+                return {"__err__": err_msg, "__status__": int(result.status)}
+            if _is_msgpack_content_type(ct):
+                return {
+                    "__ok__": (
+                        None
+                        if not raw
+                        else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+                    )
+                }
+            if raw and (ct == "application/json" or ct.endswith("+json")):
+                return {"__ok__": json.loads(raw.decode("utf-8"))}
+            return {"__ok__": raw}
         if isinstance(result, web.Response):
             raw = (
                 bytes(result.body)
@@ -1057,12 +1103,12 @@ class HTTPServer:
             return web.json_response(self.transport_capabilities())
 
         async def _handshake(request: web.Request) -> web.Response:
-            if not self.has_torch():
+            if not self._has_connection_runtime():
                 return web.json_response(
                     {
                         "error": (
-                            "Connection upgrade requires PyTorch on the server; "
-                            "use ws-stream or http-frame."
+                            "Connection upgrade requires the RLinf scheduler "
+                            "connection runtime on the server; use ws-stream or http-frame."
                         )
                     },
                     status=501,
@@ -1735,6 +1781,18 @@ class HTTPServer:
                     {"error": str(exc)},
                     status=500,
                     headers={self.RPC_ERROR_HEADER: "1"},
+                )
+
+            if isinstance(result, HTTPResponse):
+                resp_headers = dict(result.headers)
+                if result.status >= 400:
+                    _set_header_ci(
+                        resp_headers, self.RPC_ERROR_HEADER, "1", overwrite=True
+                    )
+                return web.Response(
+                    status=result.status,
+                    headers=resp_headers,
+                    body=result.body,
                 )
 
             if isinstance(result, web.StreamResponse):
@@ -2641,9 +2699,7 @@ class HTTPClient:
             if self._explicit_device is not None:
                 self._local_device = self._explicit_device
             else:
-                from ..transport.accel_plane import AccelPlane
-
-                self._local_device = AccelPlane.current_device(init_if_needed=False)
+                self._local_device = HTTPServer._current_accel_device()
         self._headers = dict(headers) if headers else {}
 
         self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -2777,9 +2833,7 @@ class HTTPClient:
             and threading.current_thread() is self._sync_thread
         ):
             return self._local_device
-        from ..transport.accel_plane import AccelPlane
-
-        cur = AccelPlane.current_device(init_if_needed=False)
+        cur = HTTPServer._current_accel_device()
         if cur is not None:
             self._local_device = cur
         return self._local_device
@@ -2822,7 +2876,12 @@ class HTTPClient:
             device_uuid=dev_uuid,
         )
 
-    async def _open_connection(self, *, timeout_s: float | None = None) -> Connection:
+    async def _open_connection(
+        self,
+        *,
+        timeout_s: float | None = None,
+        allow_fallback: bool = False,
+    ) -> Connection:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         (
@@ -2892,7 +2951,10 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_deadline = time.monotonic() + min(1.0, remaining)
+            probe_budget = (
+                min(1.0, remaining * 0.5) if allow_fallback else min(1.0, remaining)
+            )
+            probe_deadline = time.monotonic() + probe_budget
             store_host = connect_host
             if (
                 connect_host in ("127.0.0.1", "localhost")
@@ -2909,11 +2971,24 @@ class HTTPClient:
             if store_host == connect_host:
                 rem = probe_deadline - time.monotonic()
                 if rem <= 0:
-                    raise TimeoutError(
+                    err_msg = (
                         f"Connection handshake to {connect_host}:{store_port} timed out"
                     )
-                with socket.create_connection((connect_host, store_port), timeout=rem):
-                    pass
+                    if allow_fallback:
+                        raise _SecondaryPortUnreachableError(err_msg)
+                    raise TimeoutError(err_msg)
+                try:
+                    with socket.create_connection(
+                        (connect_host, store_port), timeout=rem
+                    ):
+                        pass
+                except TimeoutError as exc:
+                    if allow_fallback:
+                        raise _SecondaryPortUnreachableError(
+                            f"Secondary TCPStore port {connect_host}:{store_port} "
+                            "timed out during probe"
+                        ) from exc
+                    raise
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
             store = HTTPServer._create_tcp_store(
@@ -3137,11 +3212,11 @@ class HTTPClient:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
-            if HTTPServer.has_torch():
+            if HTTPServer._has_connection_runtime():
                 try:
                     async with _acquire_lock(conn_lock, deadline, timeout_msg):
                         rem = _remaining_or_timeout(deadline, timeout_msg)
-                        await self._open_connection(timeout_s=rem)
+                        await self._open_connection(timeout_s=rem, allow_fallback=True)
                     self._negotiated_transport = "connection"
                     return "connection"
                 except Exception as exc:
@@ -4052,9 +4127,7 @@ class HTTPClient:
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
         if HTTPServer.has_torch() and self._explicit_device is None:
-            from ..transport.accel_plane import AccelPlane
-
-            cur = AccelPlane.current_device(init_if_needed=False)
+            cur = HTTPServer._current_accel_device()
             if cur is not None:
                 self._local_device = cur
         try:

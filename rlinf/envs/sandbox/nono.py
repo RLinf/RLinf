@@ -45,11 +45,13 @@ class NonoSandbox(LocalWorkspaceSandbox):
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
+        ports: Mapping[str, int] | None = None,
     ) -> None:
         super().__init__(
             network=network,
             env_vars=env_vars,
             warm_size=warm_size,
+            ports=ports,
         )
         self._nono_bin: str = ""
         self._effective_network: bool = False
@@ -117,16 +119,22 @@ class NonoSandbox(LocalWorkspaceSandbox):
         spec: SandboxSpec | None = None,
     ) -> NonoSandbox:
         self._require_unstarted()
+        resolved = self._resolve_spec(manifest, spec)
+        effective_network = self._resolve_network(manifest, resolved)
+        if resolved.ports and not effective_network:
+            raise ValueError(
+                f"NonoSandbox cannot expose ports {sorted(resolved.ports)} "
+                "with network=False; set network=True."
+            )
         caps = self.probe()
         if not caps.available:
             raise RuntimeError(f"nono sandbox unavailable: {caps.reason}")
         nono_bin = shutil.which("nono")
         if nono_bin is None:
             raise RuntimeError("`nono` binary not found in PATH.")
-        resolved = self._resolve_spec(manifest, spec)
         workdir = self._init_local_workspace(resolved)
         self._nono_bin = nono_bin
-        self._effective_network = self._resolve_network(manifest, resolved)
+        self._effective_network = effective_network
         self._runtime_env = self.build_minimal_sandbox_env(
             home_dir=str(workdir),
             manifest_env=manifest.env_vars if manifest is not None else None,

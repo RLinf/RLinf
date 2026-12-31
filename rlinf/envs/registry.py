@@ -193,7 +193,11 @@ class EnvRegistry:
                     overrides[f.name] = getattr(base, f.name)
             overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
-                overrides["sandbox"] = base.sandbox
+                overrides["sandbox"] = (
+                    dict(base.sandbox)
+                    if isinstance(base.sandbox, dict)
+                    else base.sandbox
+                )
             if "env_vars" not in raw or raw["env_vars"] is None:
                 overrides["env_vars"] = dict(base.env_vars)
             elif base.env_vars:
@@ -214,12 +218,15 @@ class EnvRegistry:
             return None
         manifest = cls.from_raw_manifest(raw)
         installed_sb = env_entry.get("sandbox")
-        if (
-            "sandbox" not in raw
-            and installed_sb
-            and str(installed_sb) != manifest.sandbox
-        ):
-            manifest = replace(manifest, sandbox=str(installed_sb))
+        if "sandbox" not in raw and installed_sb:
+            if isinstance(installed_sb, Mapping):
+                parsed_sb: str | dict[str, str] = {
+                    str(k): str(v) for k, v in installed_sb.items()
+                }
+            else:
+                parsed_sb = str(installed_sb)
+            if parsed_sb != manifest.sandbox:
+                manifest = replace(manifest, sandbox=parsed_sb)
         return manifest
 
     @classmethod
@@ -284,7 +291,7 @@ def register_env(
     *,
     batched: bool | None = None,
     lazy: bool = False,
-    sandbox: str | None = None,
+    sandbox: str | Mapping[str, str] | None = None,
     physical: bool = False,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
@@ -334,7 +341,7 @@ def register_env(
         manifest = EnvManifest(
             name=name,
             batched=resolved_batched,
-            sandbox=sandbox,
+            sandbox=dict(sandbox) if isinstance(sandbox, Mapping) else sandbox,
             loader=loader,
             physical=resolved_physical,
             image=image,
