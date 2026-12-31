@@ -11,7 +11,7 @@
 3. **动态采样**：过滤组内全对或全错的无效 prompt 分组。
 4. **过长奖励塑形**：对过长回复施加长度相关的奖励惩罚。
 
-在 RLinf 中，DAPO 的 **Clip-Higher**\ （``clip_ratio_low`` / ``clip_ratio_high``）与 **token 级损失缩放**\ （``use_valid_token_scale``）已直接内置在 ``grpo`` + ``actor`` 训练路径中。
+在 RLinf 中，DAPO 的 **Clip-Higher**\ （``clip_ratio_low`` / ``clip_ratio_high``）与 **token 级损失**\ （``loss_agg_func: "token-mean"``）已直接内置在 ``grpo`` + ``actor`` 训练路径中。
 
 2. 目标函数
 -----------
@@ -48,8 +48,8 @@ RLinf 在推理与 VQA 配方中通过 GRPO actor 配置直接启用已实现的
      # 核心 GRPO / DAPO 设置
      adv_type: grpo
      loss_type: actor
-     loss_agg_func: "token-mean"
-     use_valid_token_scale: True   # 按有效 token 数缩放，启用 token 级损失
+     loss_agg_func: "token-mean"   # 全局有效 token 等权平均（token 级损失）
+     use_valid_token_scale: True   # 流式 pipeline 模式下启用 token 级缩放
 
      # 非对称裁剪（Clip-Higher）
      group_size: 16                # 每个 prompt 采样的回复数
@@ -68,6 +68,6 @@ RLinf 在推理与 VQA 配方中通过 GRPO actor 配置直接启用已实现的
 4. 注意事项
 -----------
 
-- 长 CoT 推理任务建议开启 ``use_valid_token_scale: True``，使不同长度回复按有效 token 数贡献梯度。
+- 长 CoT 推理任务使用 ``loss_agg_func: "token-mean"``，即可让不同长度回复按有效 token 数贡献梯度（流式 pipeline 模式需同时开启 ``use_valid_token_scale: True``）。
 - 将 ``clip_ratio_high`` 设得高于 ``clip_ratio_low``\ （例如 ``0.28`` 与 ``0.20``）即可启用 Clip-Higher；上下界间隔越小更新越保守，间隔越大越鼓励探索。
 - 最大回复长度通过 ``runner.seq_length`` 与 ``algorithm.sampling_params.max_new_tokens`` 控制，详见 :doc:`数学推理 <../../examples/agentic/math_reasoning/reasoning>`。

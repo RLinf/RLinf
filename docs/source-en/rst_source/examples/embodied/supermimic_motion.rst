@@ -41,7 +41,7 @@ Activate ``.venv-supermimic`` and run all commands from the RLinf repository roo
 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/my_clips
-         bash examples/embodiment/run_embodiment.sh supermimic_lafan1_gencoord \
+         rlinf train supermimic_lafan1_gencoord \
              env.train.num_clips=null
 
       To evaluate more than 40 clips, adjust the evaluation capacity settings in :doc:`../../evaluations/guides/supermimic`. If the directory includes a ``manifest.json``, the loader verifies every clip's SHA-256 and rejects unlisted files; without ``manifest.json``, it validates tensor shapes and values only.

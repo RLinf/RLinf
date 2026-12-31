@@ -12,11 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from typing import Any, Callable, Optional
 
 import torch
 
 from rlinf.utils.utils import masked_mean
+
+
+def resolve_clip_ratio_c(clip_ratio_c: Any) -> Optional[float]:
+    """Validate and normalize PPO dual-clip bound ``algorithm.clip_ratio_c``.
+
+    ``None`` disables dual-clip; otherwise a finite number strictly greater than
+    ``1.0`` is required.
+    """
+    if clip_ratio_c is None:
+        return None
+    if (
+        isinstance(clip_ratio_c, bool)
+        or not isinstance(clip_ratio_c, (int, float))
+        or not math.isfinite(clip_ratio_c)
+        or float(clip_ratio_c) <= 1.0
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_ratio_c to be None or a finite number > 1.0, "
+            f"got {clip_ratio_c!r}."
+        )
+    return float(clip_ratio_c)
 
 
 def apply_importance_sampling_correction(
@@ -118,6 +143,7 @@ def preprocess_embodied_advantages_inputs(
     values: Optional[torch.Tensor] = None,
     loss_mask: Optional[torch.Tensor] = None,
     loss_mask_sum: Optional[torch.Tensor] = None,
+    valid_action_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> dict:
     """
@@ -133,6 +159,8 @@ def preprocess_embodied_advantages_inputs(
             loss_mask = loss_mask.max(dim=-1, keepdim=True)[0]
         if loss_mask_sum is not None:
             loss_mask_sum = loss_mask_sum.max(dim=-1, keepdim=True)[0]
+        if valid_action_mask is not None:
+            valid_action_mask = valid_action_mask.any(dim=-1, keepdim=True)
 
     num_chunk, bsz, chunk_size = rewards.shape
     n_steps = num_chunk * chunk_size
@@ -154,6 +182,13 @@ def preprocess_embodied_advantages_inputs(
     if loss_mask is not None:
         loss_mask = loss_mask.transpose(1, 2).reshape(n_steps, bsz)
 
+    if valid_action_mask is not None:
+        valid_action_mask = (
+            valid_action_mask.transpose(1, 2)
+            .reshape(n_steps, bsz)
+            .to(device=rewards.device, dtype=torch.bool)
+        )
+
     # Dones (T+1 steps) [num-chunk+1, bsz, chunk-size]
     flattened_dones_full = dones.transpose(1, 2).reshape(
         (num_chunk + 1) * chunk_size, bsz
@@ -173,6 +208,7 @@ def preprocess_embodied_advantages_inputs(
             "values": values,
             "loss_mask": loss_mask,
             "loss_mask_sum": loss_mask_sum,
+            "valid_action_mask": valid_action_mask,
         }
     )
 
@@ -237,14 +273,15 @@ def preprocess_reasoning_advantages_inputs(
 
     assert rewards.ndim == 1, f"Unsupported reward shape {rewards.shape}"
 
-    if kwargs["adv_type"] == "gae":
+    adv_type = kwargs["adv_type"].lower()
+    if adv_type == "gae":
         expanded_rewards = torch.zeros(
             (seq_len, bsz), dtype=rewards.dtype, device=rewards.device
         )
         expanded_rewards[-1] = rewards  # only last token has reward
         kwargs.update({"rewards": expanded_rewards})
 
-    elif kwargs["adv_type"] == "grpo":
+    elif adv_type == "grpo":
         grouped_rewards = rewards.reshape(-1, kwargs["group_size"]).contiguous()
         kwargs.update(
             {
@@ -252,14 +289,12 @@ def preprocess_reasoning_advantages_inputs(
             }
         )
 
-    elif kwargs["adv_type"] == "reinpp":
+    elif adv_type == "reinpp":
         kwargs.update({"rewards": rewards.unsqueeze(0)})
 
-    elif kwargs["adv_type"] == "raw":
-        kwargs.update({"rewards": rewards})
-
     else:
-        assert False, f"Unsupported adv_type {kwargs['adv_type']}"
+        # "raw" and custom registered reasoning estimators receive 1D rewards [bsz].
+        kwargs.update({"rewards": rewards})
 
     if values is not None:  # [bsz, seq_len]
         assert values.ndim == 2, f"Unsupported values shape {values.shape}"
@@ -315,6 +350,166 @@ def postprocess_reasoning_advantages_outputs(
     return advantages, returns
 
 
+def _to_device(value: Any, device: Optional[torch.device | str]) -> Any:
+    if device is None or value is None:
+        return value
+    if torch.is_tensor(value):
+        return value.to(device)
+    if isinstance(value, list):
+        return [row.to(device) if torch.is_tensor(row) else row for row in value]
+    return value
+
+
+def extract_extra_fields(
+    batch: Mapping[str, Any],
+    device: Optional[torch.device | str] = None,
+) -> dict[str, Any]:
+    """Extract ``extra:<name>`` metadata columns from a dynamic actor batch.
+
+    Keys are returned without the ``extra:`` prefix so custom advantage
+    estimators receive a namespaced dict that cannot collide with core kwargs.
+    """
+    return {
+        key.removeprefix("extra:"): _to_device(value, device)
+        for key, value in batch.items()
+        if key.startswith("extra:")
+    }
+
+
+def build_dynamic_advantage_kwargs(
+    batch: Mapping[str, Any],
+    algorithm_cfg: Mapping[str, Any],
+    *,
+    task_type: str,
+    device: Optional[torch.device | str] = None,
+    kl_beta: float = 0.0,
+    kl_penalty_type: Optional[str] = None,
+    sequence_length: Optional[int] = None,
+    normalize_advantages: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Build ``calculate_adv_and_returns`` kwargs for dynamic multi-turn batches.
+
+    Forwards core ``DynamicActorBatch`` fields, namespaced ``extra:*`` metadata
+    (under ``extra_fields``), and ``algorithm_cfg`` so built-in and out-of-tree
+    dynamic estimators receive a consistent contract across FSDP and Megatron.
+    """
+    logprob = batch.get("recomputed_logprobs")
+    if logprob is None:
+        logprob = batch.get("rollout_logprobs")
+
+    kwargs: dict[str, Any] = {
+        "task_type": task_type,
+        "adv_type": algorithm_cfg["adv_type"],
+        "rewards": _to_device(batch["rewards"], device),
+        "loss_mask": _to_device(batch["response_mask"], device),
+        "num_sequence": len(batch["response_mask"]),
+        "group_size": algorithm_cfg["group_size"],
+        "idx_to_traj": batch["idx_to_traj"],
+        "gamma": algorithm_cfg.get("gamma", 1.0),
+        "kl_beta": kl_beta,
+        "kl_penalty_type": kl_penalty_type,
+        "logprob": _to_device(logprob, device),
+        "ref_logprob": _to_device(batch.get("ref_logprobs"), device),
+        "use_reinpp_baseline": algorithm_cfg.get("use_reinpp_baseline", False),
+        "extra_fields": extract_extra_fields(batch, device=device),
+        "algorithm_cfg": algorithm_cfg,
+    }
+    if "advantage_mode" in algorithm_cfg:
+        kwargs["advantage_mode"] = algorithm_cfg["advantage_mode"]
+    if "gae_lambda" in algorithm_cfg:
+        kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
+    if "prompt_lengths" in batch:
+        kwargs["prompt_lengths"] = _to_device(batch["prompt_lengths"], device)
+    if "is_end" in batch:
+        kwargs["is_end"] = _to_device(batch["is_end"], device)
+    if "values" in batch:
+        kwargs["values"] = _to_device(batch["values"], device)
+    if sequence_length is not None:
+        kwargs["sequence_length"] = sequence_length
+    if normalize_advantages is not None:
+        kwargs["normalize_advantages"] = normalize_advantages
+    return kwargs
+
+
+def normalize_valid_action_mask(
+    valid_action_mask: torch.Tensor,
+    *,
+    batch_size: int,
+    chunk_count: int,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Validate and convert ``valid_action_mask`` to a bool ``[B, C]`` tensor."""
+    action_mask = valid_action_mask.to(
+        device=device if device is not None else valid_action_mask.device,
+        dtype=torch.bool,
+    )
+    if action_mask.shape != (batch_size, chunk_count):
+        raise ValueError(
+            "valid_action_mask shape must match [bsz, num_action_chunks], "
+            f"got {tuple(action_mask.shape)} vs {(batch_size, chunk_count)}."
+        )
+    return action_mask
+
+
+def align_valid_action_mask(
+    valid_action_mask: torch.Tensor,
+    target_shape: tuple[int, ...] | torch.Size,
+    *,
+    device: torch.device | str | None = None,
+    collapse_chunk: bool = False,
+) -> torch.Tensor:
+    """Align a ``[B, C]`` ``valid_action_mask`` to ``target_shape``.
+
+    When ``collapse_chunk`` is True, collapses the chunk axis via ``any(dim=1)``
+    and unsqueezes trailing singleton dimensions to match ``len(target_shape)``.
+    Otherwise validates ``target_shape[:2]`` and unsqueezes trailing dimensions.
+    """
+    if valid_action_mask.ndim != 2 or valid_action_mask.shape[0] != int(
+        target_shape[0]
+    ):
+        raise ValueError(
+            "valid_action_mask shape must match [bsz, num_action_chunks], "
+            f"got {tuple(valid_action_mask.shape)} for target {tuple(target_shape)}."
+        )
+    if collapse_chunk:
+        mask = valid_action_mask.to(
+            device=device if device is not None else valid_action_mask.device,
+            dtype=torch.bool,
+        ).any(dim=1)
+    else:
+        if len(target_shape) < 2:
+            raise ValueError(
+                "Non-collapsed valid_action_mask requires >=2D target shape, "
+                f"got {tuple(target_shape)}."
+            )
+        mask = normalize_valid_action_mask(
+            valid_action_mask,
+            batch_size=int(target_shape[0]),
+            chunk_count=int(target_shape[1]),
+            device=device,
+        )
+    while mask.ndim < len(target_shape):
+        mask = mask.unsqueeze(-1)
+    return mask
+
+
+def _intersect_chunk_loss_mask(
+    loss_mask: Optional[torch.Tensor],
+    action_mask: torch.Tensor,
+    *,
+    bsz: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Intersect an optional chunk/action loss mask with ``action_mask.any(dim=1)``."""
+    chunk_valid = action_mask.any(dim=1)
+    if loss_mask is None:
+        return chunk_valid
+    base_mask = loss_mask.to(device=device, dtype=torch.bool)
+    if base_mask.ndim == 2 and base_mask.shape == action_mask.shape:
+        return (base_mask & action_mask).any(dim=1)
+    return base_mask.reshape(bsz) & chunk_valid
+
+
 def preprocess_loss_inputs(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
@@ -323,6 +518,7 @@ def preprocess_loss_inputs(
     single_action_dim: Optional[int] = None,
     loss_mask: Optional[torch.Tensor] = None,
     loss_mask_ratio: Optional[torch.Tensor] = None,
+    valid_action_mask: Optional[torch.Tensor] = None,
     values: Optional[torch.Tensor] = None,
     prev_values: Optional[torch.Tensor] = None,
     returns: Optional[torch.Tensor] = None,
@@ -331,6 +527,8 @@ def preprocess_loss_inputs(
     logprob_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> dict:
+    has_critic_loss_mask = False
+    critic_loss_mask: Optional[torch.Tensor] = None
     if reward_type == "chunk_level":
         advantages = advantages.flatten()
         if loss_mask is not None:
@@ -345,8 +543,12 @@ def preprocess_loss_inputs(
             returns = returns.flatten()
 
     bsz = logprobs.shape[0]
+    # A 3D logprobs tensor [bsz, num_action_chunks, action_dim] already carries
+    # this batch's action width, which can vary across heterogeneous envs.
+    action_dim = int(logprobs.shape[-1]) if logprobs.ndim == 3 else single_action_dim
     proximal_logprobs = kwargs.get("proximal_logprobs", None)
     rollout_logprobs = kwargs.get("rollout_logprobs", None)
+
     if logprob_type == "sequence_token_level":
         if logprobs.ndim != 2 or old_logprobs.shape != logprobs.shape:
             raise ValueError(
@@ -370,55 +572,112 @@ def preprocess_loss_inputs(
 
     elif logprob_type == "token_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz, num_action_chunks, action_dim]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim)
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim)
+        logprobs = logprobs.reshape(bsz, -1, action_dim)
+        old_logprobs = old_logprobs.reshape(bsz, -1, action_dim)
         if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, single_action_dim)
+            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, action_dim)
         if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim)
+            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim)
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)
-        if kwargs.get("loss_type") == "opd":
+            versions = versions.reshape(bsz, -1, action_dim)
+        if str(kwargs.get("loss_type", "")).lower() == "opd":
             assert advantages.shape == logprobs.shape, (
                 f"OPD advantages shape {advantages.shape} must match "
                 f"logprobs shape {logprobs.shape}."
             )
         else:
             advantages = advantages.unsqueeze(-1)
-        if loss_mask is not None:
+        if valid_action_mask is not None:
+            action_mask = normalize_valid_action_mask(
+                valid_action_mask,
+                batch_size=bsz,
+                chunk_count=logprobs.shape[1],
+                device=logprobs.device,
+            )
+            if reward_type == "chunk_level":
+                has_critic_loss_mask = True
+                critic_loss_mask = _intersect_chunk_loss_mask(
+                    loss_mask, action_mask, bsz=bsz, device=logprobs.device
+                )
+            aligned_mask = align_valid_action_mask(
+                action_mask, logprobs.shape, device=logprobs.device
+            )
+            if loss_mask is None:
+                loss_mask = aligned_mask
+            else:
+                base_mask = loss_mask.to(device=logprobs.device, dtype=torch.bool)
+                while base_mask.ndim < 3:
+                    base_mask = base_mask.unsqueeze(-1)
+                loss_mask = base_mask & aligned_mask
+        elif loss_mask is not None:
             loss_mask = loss_mask.unsqueeze(-1)
         if loss_mask_ratio is not None:
             loss_mask_ratio = loss_mask_ratio.unsqueeze(-1)
 
     elif logprob_type == "action_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz, num_action_chunks]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim).sum(dim=-1)
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim).sum(dim=-1)
+        logprobs = logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
+        old_logprobs = old_logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
         if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(
-                bsz, -1, single_action_dim
-            ).sum(dim=-1)
-        if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim).sum(
+            proximal_logprobs = proximal_logprobs.reshape(bsz, -1, action_dim).sum(
                 dim=-1
             )
+        if rollout_logprobs is not None:
+            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, action_dim).sum(dim=-1)
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)[..., 0]
+            versions = versions.reshape(bsz, -1, action_dim)[..., 0]
+        if valid_action_mask is not None:
+            action_mask = normalize_valid_action_mask(
+                valid_action_mask,
+                batch_size=bsz,
+                chunk_count=logprobs.shape[1],
+                device=logprobs.device,
+            )
+            if reward_type == "chunk_level":
+                has_critic_loss_mask = True
+                critic_loss_mask = _intersect_chunk_loss_mask(
+                    loss_mask, action_mask, bsz=bsz, device=logprobs.device
+                )
+            if loss_mask is None:
+                loss_mask = action_mask
+            else:
+                base_mask = loss_mask.to(device=logprobs.device, dtype=torch.bool)
+                if base_mask.ndim == 1:
+                    base_mask = base_mask.unsqueeze(-1)
+                loss_mask = base_mask & action_mask
 
     elif logprob_type == "chunk_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz]
-        logprobs = logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])
-        old_logprobs = old_logprobs.reshape(bsz, -1, single_action_dim).sum(dim=[1, 2])
-        if proximal_logprobs is not None:
-            proximal_logprobs = proximal_logprobs.reshape(
-                bsz, -1, single_action_dim
-            ).sum(dim=[1, 2])
-        if rollout_logprobs is not None:
-            rollout_logprobs = rollout_logprobs.reshape(bsz, -1, single_action_dim).sum(
-                dim=[1, 2]
+        chunk_count = logprobs.reshape(bsz, -1, action_dim).shape[1]
+        action_mask = (
+            normalize_valid_action_mask(
+                valid_action_mask,
+                batch_size=bsz,
+                chunk_count=chunk_count,
+                device=logprobs.device,
             )
+            if valid_action_mask is not None
+            else None
+        )
+
+        def _sum_chunk_logprobs(tensor: torch.Tensor) -> torch.Tensor:
+            reshaped = tensor.reshape(bsz, -1, action_dim)
+            if action_mask is not None:
+                reshaped = reshaped.masked_fill(~action_mask.unsqueeze(-1), 0.0)
+            return reshaped.sum(dim=[1, 2])
+
+        logprobs = _sum_chunk_logprobs(logprobs)
+        old_logprobs = _sum_chunk_logprobs(old_logprobs)
+        if proximal_logprobs is not None:
+            proximal_logprobs = _sum_chunk_logprobs(proximal_logprobs)
+        if rollout_logprobs is not None:
+            rollout_logprobs = _sum_chunk_logprobs(rollout_logprobs)
         if versions is not None:
-            versions = versions.reshape(bsz, -1, single_action_dim)[:, 0, 0]
+            versions = versions.reshape(bsz, -1, action_dim)[:, 0, 0]
+        if action_mask is not None:
+            loss_mask = _intersect_chunk_loss_mask(
+                loss_mask, action_mask, bsz=bsz, device=logprobs.device
+            )
 
     target_shape = logprobs.shape
     advantages = expand_to_target_dim(advantages, target_shape)
@@ -444,6 +703,10 @@ def preprocess_loss_inputs(
             "returns": returns,
         }
     )
+    if has_critic_loss_mask:
+        kwargs["critic_loss_mask"] = expand_to_target_dim(
+            critic_loss_mask, target_shape
+        )
 
     return kwargs
 
@@ -455,6 +718,83 @@ def postprocess_loss_metric(metrics_data: dict) -> dict:
         elif isinstance(v, (float, int)):
             metrics_data[k] = v
     return metrics_data
+
+
+def build_policy_loss_kwargs(
+    *,
+    task_type: str,
+    algorithm_cfg: Mapping[str, Any],
+    logprobs: torch.Tensor,
+    old_logprobs: torch.Tensor,
+    advantages: torch.Tensor,
+    loss_mask: Optional[torch.Tensor],
+    loss_agg_func: Optional[Callable[..., torch.Tensor]] = None,
+    ref_logprobs: Optional[torch.Tensor] = None,
+    rollout_logprobs: Optional[torch.Tensor] = None,
+    clip_ratio_low: Optional[float] = None,
+    clip_ratio_high: Optional[float] = None,
+    clip_ratio_c: Optional[float] = None,
+    importance_sampling_fix: Optional[bool] = None,
+    importance_sampling_clip: Optional[float] = None,
+    fast_path_zero_loss_mask: bool = True,
+    **extra_kwargs: Any,
+) -> dict[str, Any]:
+    """Build shared ``policy_loss`` kwargs for FSDP, Megatron, and embodied actors.
+
+    Resolves clipping, dual-clip (``clip_ratio_c``: ``None`` disables, finite
+    ``> 1.0`` enables), log-ratio clamping, and importance-sampling options from
+    ``algorithm_cfg`` uniformly across all actor workers and model types.
+    """
+    clip_ratio = algorithm_cfg.get("ratio_clip_eps", None)
+    if clip_ratio_low is None:
+        clip_ratio_low = algorithm_cfg.get("clip_ratio_low", None)
+        if clip_ratio_low is None:
+            clip_ratio_low = clip_ratio
+    if clip_ratio_high is None:
+        clip_ratio_high = algorithm_cfg.get("clip_ratio_high", None)
+        if clip_ratio_high is None:
+            clip_ratio_high = clip_ratio
+    if clip_ratio_c is None:
+        clip_ratio_c = algorithm_cfg.get("clip_ratio_c", None)
+    clip_ratio_c = resolve_clip_ratio_c(clip_ratio_c)
+    if importance_sampling_fix is None:
+        importance_sampling_fix = bool(
+            algorithm_cfg.get("importance_sampling_fix", False)
+        )
+    if importance_sampling_clip is None:
+        importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+
+    log_logprob_diagnostics = bool(
+        extra_kwargs.pop(
+            "log_logprob_diagnostics",
+            algorithm_cfg.get("log_logprob_diagnostics", False),
+        )
+    )
+
+    kwargs: dict[str, Any] = {
+        **extra_kwargs,
+        "task_type": task_type,
+        "loss_type": algorithm_cfg["loss_type"],
+        "logprobs": logprobs,
+        "old_logprobs": old_logprobs,
+        "advantages": advantages,
+        "ref_logprobs": ref_logprobs,
+        "rollout_logprobs": rollout_logprobs,
+        "clip_ratio_c": clip_ratio_c,
+        "clip_ratio_low": clip_ratio_low,
+        "clip_ratio_high": clip_ratio_high,
+        "loss_mask": loss_mask,
+        "clip_log_ratio_min": algorithm_cfg.get("clip_log_ratio_min", None),
+        "clip_log_ratio_max": algorithm_cfg.get("clip_log_ratio_max", None),
+        "importance_sampling_fix": importance_sampling_fix,
+        "importance_sampling_clip": importance_sampling_clip,
+        "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
+        "log_logprob_diagnostics": log_logprob_diagnostics,
+        "algorithm_cfg": algorithm_cfg,
+    }
+    if loss_agg_func is not None:
+        kwargs["loss_agg_func"] = loss_agg_func
+    return kwargs
 
 
 def expand_to_target_dim(tensor, target_shape):
@@ -470,7 +810,13 @@ def safe_normalize(array, loss_mask):
     valid_array = array[loss_mask]
     if len(valid_array) > 0:
         mean = valid_array.mean()
-        std = valid_array.std()
+        # Sample std is NaN for a single element, which happens when one env
+        # contributes only one chunk. That sample is already at the mean.
+        std = (
+            valid_array.std()
+            if valid_array.numel() > 1
+            else torch.zeros((), device=valid_array.device, dtype=valid_array.dtype)
+        )
         array = (array - mean) / (std + 1e-5)
 
     return array
@@ -497,7 +843,10 @@ def reshape_entropy(
     """
     if entropy is not None:
         if entropy_type == "action_level":
-            entropy = entropy.reshape(batch_size, -1, action_dim).sum(dim=-1)
+            if entropy.ndim == 3:
+                entropy = entropy.sum(dim=-1)
+            else:
+                entropy = entropy.reshape(batch_size, -1, action_dim).sum(dim=-1)
         elif entropy_type == "chunk_level":
             entropy = entropy.sum(dim=-1)
     return entropy
@@ -509,6 +858,7 @@ def compute_entropy_loss(
     loss_mask: Optional[torch.Tensor],
     action_dim: int = 7,
     batch_size: int = 1,
+    valid_action_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     Reshape entropy for ``entropy_type`` and average it over the valid entries.
@@ -530,6 +880,9 @@ def compute_entropy_loss(
         loss_mask(Optional[torch.Tensor]): valid-entry mask, or None to average all.
         action_dim(int): action dimension, default is 7.
         batch_size(int): batch size used to reshape action-level entropy.
+        valid_action_mask(Optional[torch.Tensor]): executed-action mask of shape
+            ``[bsz, num_action_chunks]``; applied whenever ``entropy`` has a
+            matching chunk axis.
 
     Returns:
         torch.Tensor: scalar mean entropy over the valid entries.
@@ -543,19 +896,102 @@ def compute_entropy_loss(
             "Set algorithm.entropy_bonus to 0 for this model."
         )
 
+    if (
+        valid_action_mask is not None
+        and entropy_type == "chunk_level"
+        and entropy.ndim == 2
+        and valid_action_mask.ndim == 2
+        and valid_action_mask.shape[0] == entropy.shape[0]
+    ):
+        raw_action_mask = normalize_valid_action_mask(
+            valid_action_mask,
+            batch_size=entropy.shape[0],
+            chunk_count=valid_action_mask.shape[1],
+            device=entropy.device,
+        )
+        if entropy.shape[1] == raw_action_mask.shape[1] * action_dim:
+            entropy = entropy.masked_fill(
+                ~raw_action_mask.repeat_interleave(action_dim, dim=1), 0.0
+            )
+        elif entropy.shape == raw_action_mask.shape:
+            entropy = entropy.masked_fill(~raw_action_mask, 0.0)
+
     entropy = reshape_entropy(
         entropy,
         entropy_type=entropy_type,
         action_dim=action_dim,
         batch_size=batch_size,
     )
-    if loss_mask is None:
-        return masked_mean(entropy, mask=None)
 
-    while entropy.dim() < loss_mask.dim():
-        entropy = entropy.unsqueeze(-1)
-    if loss_mask.shape != entropy.shape:
-        loss_mask = loss_mask.expand(
-            torch.broadcast_shapes(loss_mask.shape, entropy.shape)
-        )
-    return masked_mean(entropy, mask=loss_mask)
+    def _align_entropy_mask(
+        target: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mask_bool = mask.to(device=target.device, dtype=torch.bool)
+        if (
+            entropy_type == "token_level"
+            and target.ndim == 2
+            and mask_bool.ndim == 2
+            and action_dim > 1
+            and mask_bool.shape[0] == target.shape[0]
+            and mask_bool.shape[1] > 1
+            and mask_bool.shape[1] * action_dim == target.shape[1]
+        ):
+            mask_bool = mask_bool.repeat_interleave(action_dim, dim=1)
+        while target.dim() < mask_bool.dim():
+            target = target.unsqueeze(-1)
+        while mask_bool.dim() < target.dim():
+            mask_bool = mask_bool.unsqueeze(-1)
+        if mask_bool.shape != target.shape:
+            broadcast_shape = torch.broadcast_shapes(mask_bool.shape, target.shape)
+            mask_bool = mask_bool.expand(broadcast_shape)
+            target = target.expand(broadcast_shape)
+        return target, mask_bool
+
+    action_mask: Optional[torch.Tensor] = None
+    if (
+        valid_action_mask is not None
+        and valid_action_mask.ndim == 2
+        and valid_action_mask.shape[0] == entropy.shape[0]
+    ):
+        if entropy.ndim == 1 or (entropy.ndim == 2 and entropy.shape[1] == 1):
+            action_mask = align_valid_action_mask(
+                valid_action_mask,
+                entropy.shape,
+                device=entropy.device,
+                collapse_chunk=True,
+            )
+        elif entropy.ndim >= 2 and valid_action_mask.shape == entropy.shape[:2]:
+            action_mask = align_valid_action_mask(
+                valid_action_mask, entropy.shape, device=entropy.device
+            )
+        elif (
+            entropy_type == "token_level"
+            and entropy.ndim == 2
+            and action_dim > 1
+            and valid_action_mask.shape[1] * action_dim == entropy.shape[1]
+        ):
+            action_mask = normalize_valid_action_mask(
+                valid_action_mask,
+                batch_size=entropy.shape[0],
+                chunk_count=valid_action_mask.shape[1],
+                device=entropy.device,
+            ).repeat_interleave(action_dim, dim=1)
+
+    effective_mask: Optional[torch.Tensor] = None
+    for candidate in (loss_mask, action_mask):
+        if candidate is None:
+            continue
+        entropy, aligned = _align_entropy_mask(entropy, candidate)
+        if effective_mask is None:
+            effective_mask = aligned
+        else:
+            if effective_mask.shape != aligned.shape:
+                broadcast_shape = torch.broadcast_shapes(
+                    effective_mask.shape, aligned.shape
+                )
+                effective_mask = effective_mask.expand(broadcast_shape)
+                aligned = aligned.expand(broadcast_shape)
+                entropy = entropy.expand(broadcast_shape)
+            effective_mask = effective_mask & aligned
+
+    return masked_mean(entropy, mask=effective_mask)

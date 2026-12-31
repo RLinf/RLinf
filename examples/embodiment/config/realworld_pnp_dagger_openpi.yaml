@@ -2,7 +2,7 @@ defaults:
   - env/realworld_bin_relocation@env.train
   - env/realworld_bin_relocation@env.eval
   - model/pi0@actor.model
-  - hybrid_engines/fsdp@actor.fsdp_config
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
 
@@ -139,7 +139,7 @@ rollout:
 
   model:
     model_path: ${actor.model.model_path}
-    precision: ${actor.model.precision}
+    precision: null
 
 actor:
   group_name: "ActorGroup"
@@ -150,12 +150,13 @@ actor:
   enable_offload: False
 
   model:
-    precision: null
+    precision: fp32
     model_path: "/path/to/model"
     num_action_chunks: 10
     action_dim: 7
     add_value_head: False
     openpi:
+      embed_dtype: bf16
       task: dagger
       config_name: "pi0_realworld"
       num_images_in_input: 2
@@ -173,18 +174,25 @@ actor:
     adam_eps: 1.0e-08
     weight_decay: 1.0e-10
     clip_grad: 4.0
-    warmup_style: "cosine"
+    lr_scheduler: "constant"
     lr_warmup_steps: 20
     total_training_steps: 1000
 
   fsdp_config:
     strategy: "fsdp"
     sharding_strategy: "no_shard"
-    gradient_checkpointing: False
+    use_orig_params: True
+    gradient_checkpointing: True
+    gradient_checkpointing_use_reentrant: False
+    wrappers:
+      state_projection:
+        module_names: [state_proj]
+    mixed_precision_rules:
+      state_projection: fp32
     mixed_precision:
-      param_dtype: ${actor.model.precision}
-      reduce_dtype: ${actor.model.precision}
-      buffer_dtype: ${actor.model.precision}
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
 
 reward:
   use_reward_model: False

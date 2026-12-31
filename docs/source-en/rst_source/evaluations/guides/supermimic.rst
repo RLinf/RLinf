@@ -1,7 +1,7 @@
 SuperMimic Evaluation
 =====================
 
-Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``evaluations/run_eval.sh`` and export JSON and CSV summaries.
+Evaluate a trained SuperMimic checkpoint on the Unitree G1 in MuJoCo Warp across two protocols: **LAFAN1 motion tracking** and **standing push recovery**. Both run through ``rlinf eval`` and export JSON and CSV summaries.
 
 Related docs: :doc:`SuperMimic training recipe <../../examples/embodied/supermimic>` · :doc:`G1 Motion Tracking Environment <../../examples/embodied/g1_mimic>` · :doc:`Motion data preparation <../../examples/embodied/supermimic_motion>`.
 
@@ -54,7 +54,7 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
          export MUJOCO_GL=disabled
          export SUPERMIMIC_MOTION_PATH=./data/lafan1_g1
 
-         bash evaluations/run_eval.sh supermimic_lafan1_eval \
+         rlinf eval supermimic_lafan1_eval \
              runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt \
              runner.eval_export.output_dir=./eval_results/supermimic_6000
 
@@ -74,7 +74,7 @@ Activate ``.venv-supermimic`` from the repository root and choose an evaluation 
          source .venv-supermimic/bin/activate
          export MUJOCO_GL=disabled
 
-         bash evaluations/run_eval.sh supermimic_push_recovery \
+         rlinf eval supermimic_push_recovery \
              runner.ckpt_path=./logs/<timestamp>-supermimic_lafan1_gencoord/supermimic_lafan1_gencoord/checkpoints/global_step_6000/actor/model_state_dict/full_weights.pt \
              runner.eval_export.output_dir=./eval_results/supermimic_push_6000
 

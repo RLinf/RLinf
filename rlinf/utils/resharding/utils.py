@@ -96,7 +96,7 @@ def reshard_tensor_by_rank(tensor, dim, rank, world_size):
     """Slice tensor on dim to rank's 1/world_size share.
 
     narrow() returns a view; for a dim>0 slice (row-parallel weights) the view
-    is non-contiguous, which P2P send (collective_group._check_tensor_contiguous)
+    is non-contiguous, which P2P send (Connection._check_contiguous)
     rejects. .contiguous() makes row-parallel slices contiguous; for dim=0
     slices (column-parallel) and 1-D tensors narrow already yields a contiguous
     block so .contiguous() is a no-op.

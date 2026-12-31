@@ -165,7 +165,7 @@ def worker_configs(cluster: Cluster, label: str, ranks_list: list) -> list:
     try:
         return group.configs().wait()
     finally:
-        group._close()
+        group.shutdown()
 
 
 # Scenarios

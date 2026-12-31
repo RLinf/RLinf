@@ -2,9 +2,16 @@ name: Docker Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
   build-reason-torch26:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).reason == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -64,6 +71,7 @@ jobs:
           tags: rlinf:reason
 
   build-embodied-maniskill_libero:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -123,6 +131,7 @@ jobs:
           tags: rlinf:embodied
 
   build-embodied-behavior-openvlaoft:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -182,6 +191,7 @@ jobs:
           tags: rlinf:embodied-behavior-openvlaoft
 
   build-embodied-behavior-openpi:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -241,6 +251,7 @@ jobs:
           tags: rlinf:embodied-behavior-openpi
 
   build-embodied-metaworld:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -300,6 +311,7 @@ jobs:
           tags: rlinf:embodied-metaworld
 
   build-embodied-calvin:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -359,6 +371,7 @@ jobs:
           tags: rlinf:embodied-calvin
 
   build-embodied-robocasa:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -418,6 +431,7 @@ jobs:
           tags: rlinf:embodied-robocasa
 
   build-embodied-isaaclab:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -477,6 +491,7 @@ jobs:
           tags: rlinf:embodied-isaaclab
 
   build-embodied-franka:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).franka == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -536,6 +551,7 @@ jobs:
           tags: rlinf:embodied-franka
 
   build-embodied-opensora:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).opensora == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -595,6 +611,7 @@ jobs:
           tags: rlinf:embodied-opensora
 
   build-embodied-wan:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).wan == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -654,6 +671,7 @@ jobs:
           tags: rlinf:embodied-wan
 
   build-embodied-frankasim:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -713,6 +731,7 @@ jobs:
           tags: rlinf:embodied-frankasim
 
   build-embodied-embodichain:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -772,6 +791,7 @@ jobs:
           tags: rlinf:embodied-embodichain
 
   build-embodied-liberopro:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -820,6 +840,7 @@ jobs:
           tags: rlinf:embodied-liberopro
 
   build-embodied-liberoplus:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -868,6 +889,7 @@ jobs:
           tags: rlinf:embodied-liberoplus
 
   build-embodied-roboverse:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -927,6 +949,7 @@ jobs:
           tags: rlinf:embodied-roboverse
 
   build-embodied-polaris:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -986,6 +1009,7 @@ jobs:
           tags: rlinf:embodied-polaris
 
   build-embodied-robolab:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1045,6 +1069,7 @@ jobs:
           tags: rlinf:embodied-robolab
 
   build-embodied-genesis:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1104,6 +1129,7 @@ jobs:
           tags: rlinf:embodied-genesis
 
   build-embodied-supermimic:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).supermimic == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1163,6 +1189,7 @@ jobs:
           tags: rlinf:embodied-supermimic
 
   build-embodied-mujoco-warp:
+    if: ${{ fromJSON(inputs.filters).all == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1222,6 +1249,7 @@ jobs:
           tags: rlinf:embodied-mujoco_warp
 
   build-embodied-dexjoco:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1281,6 +1309,7 @@ jobs:
           tags: rlinf:embodied-dexjoco
 
   build-embodied-maniskill_libero-ascend-amd64:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' || fromJSON(inputs.filters).fastwam == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space
@@ -1342,6 +1371,7 @@ jobs:
           tags: rlinf:embodied-maniskill_libero-ascend-amd64
 
   build-embodied-maniskill_libero-ascend-arm64:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' || fromJSON(inputs.filters).fastwam == 'true' || fromJSON(inputs.filters).ascend == 'true' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Maximize storage space
@@ -1403,6 +1433,7 @@ jobs:
           tags: rlinf:embodied-maniskill_libero-ascend-arm64
 
   build-embodied-maniskill_libero-rocm:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' || fromJSON(inputs.filters).gr00t == 'true' || fromJSON(inputs.filters).fastwam == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Maximize storage space

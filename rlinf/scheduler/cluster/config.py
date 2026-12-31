@@ -19,11 +19,14 @@ import yaml
 from omegaconf import DictConfig, ListConfig
 
 if TYPE_CHECKING:
-    from ..collective.tensor_compression import TensorCodecProvider
+    from ..transport.compression import TensorCodecProvider
 
 from ..hardware import HardwareConfig, NodeHardwareConfig
 from ..hardware.accelerators.accelerator import AcceleratorManager, ProfileConfig
-from ..hardware.accelerators.nvidia_gpu import NsightConfig  # noqa: F401 – re-exported
+from ..hardware.accelerators.nvidia_gpu import (  # noqa: F401 – re-exported
+    MPSConfig,
+    NsightConfig,
+)
 from .utils import dataclass_arg_check, parse_rank_config
 
 
@@ -343,7 +346,7 @@ class CollectiveConfig:
                 f"But got {type(self.tensor_compression)}: {self.tensor_compression}"
             )
             # Import the concrete codec configs for their registrations.
-            from ..collective import tensor_compression  # noqa: F401
+            from ..transport import compression  # noqa: F401
 
             codec = str(self.tensor_compression.get("codec", ""))
             if not codec:
@@ -526,6 +529,9 @@ class ClusterConfig:
     collective: Optional[CollectiveConfig] = None
     """Optional job-wide configuration for collective communication."""
 
+    mps: Optional[MPSConfig] = None
+    """Worker groups connecting to an existing NVIDIA MPS service."""
+
     @staticmethod
     def from_dict_cfg(cfg_dict: DictConfig) -> "ClusterConfig":
         """Create a ClusterConfig instance from a dictionary configuration.
@@ -645,6 +651,11 @@ class ClusterConfig:
                 error_suffix="in cluster collective yaml config",
             )
             self.collective = CollectiveConfig(**self.collective)
+
+        if self.mps is not None and not isinstance(self.mps, MPSConfig):
+            self.mps = MPSConfig.parse(self.mps)
+        if self.mps is not None and self.num_nodes != 1:
+            raise ValueError("cluster.mps requires a single node (cluster.num_nodes=1)")
 
         if self.node_groups is not None:
             # Arg check

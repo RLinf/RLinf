@@ -24,11 +24,11 @@ from rlinf.data.datasets.vlm import VLM_DATA_TYPE, create_vlm_datasets
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.scheduler import Cluster, NodePlacementStrategy
-from rlinf.scheduler.dynamic_scheduler.scheduler_worker import SchedulerWorker
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor import get_actor_worker
 from rlinf.workers.critic import get_critic_worker
+from rlinf.workers.dynamic_scheduler.scheduler_worker import SchedulerWorker
 from rlinf.workers.inference.utils import get_inference_backend_worker
 from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
@@ -45,6 +45,18 @@ def main(cfg) -> None:
 
     cluster = Cluster(cluster_cfg=cfg.cluster)
     component_placement = ModelParallelComponentPlacement(cfg, cluster)
+
+    # Launch DynamicScheduler before rollout/inference/actor because their
+    # __init__ connects to the scheduler channels it creates.
+    if component_placement._placement_mode == PlacementMode.AUTO:
+        scheduler_placement_strategy = NodePlacementStrategy(node_ranks=[0])
+        scheduler = SchedulerWorker.create_group(cfg, component_placement).launch(
+            cluster=cluster,
+            name="DynamicScheduler",
+            placement_strategy=scheduler_placement_strategy,
+        )
+    else:
+        scheduler = None
 
     # Rollout group
     rollout_worker_cls = get_rollout_backend_worker(cfg)
@@ -121,17 +133,6 @@ def main(cfg) -> None:
         )
     else:
         critic_group = None
-
-    # Dynamic Scheduler group
-    if component_placement._placement_mode == PlacementMode.AUTO:
-        scheduler_placement_strategy = NodePlacementStrategy(node_ranks=[0])
-        scheduler = SchedulerWorker.create_group(cfg, component_placement).launch(
-            cluster=cluster,
-            name="DynamicScheduler",
-            placement_strategy=scheduler_placement_strategy,
-        )
-    else:
-        scheduler = None
 
     tokenizer = hf_tokenizer(cfg.actor.tokenizer.tokenizer_model)
     if cfg.data.type == VLM_DATA_TYPE:

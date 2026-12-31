@@ -20,6 +20,7 @@ cluster:
     env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied_eval
   only_eval: True
   ckpt_path: /workspace/results/g1_mimic_supermimic/ci-test/checkpoints/global_step_5/actor/model_state_dict/full_weights.pt

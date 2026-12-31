@@ -37,7 +37,7 @@ BEHAVIOR-1K 强化学习
 
       1 节点 · 支持光追的 GPU
 
-| **你将完成：** 安装 IsaacSim 依赖 → 下载资产与基座模型 → 运行 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 IsaacSim 依赖 → 下载资产与基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · IsaacSim 4.5 与 BEHAVIOR-1K 资产（>30 GB）· 基座检查点（见下文步骤）。
 
 任务
@@ -92,7 +92,8 @@ BEHAVIOR-1K 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openvla-oft --env behavior && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openvla-oft --env behavior && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -129,7 +130,7 @@ BEHAVIOR-1K 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh behavior_ppo_openvlaoft \
+         rlinf train behavior_ppo_openvlaoft \
            actor.model.model_path=./RLinf-OpenVLAOFT-Behavior
 
    .. tab-item:: OpenPI
@@ -140,7 +141,8 @@ BEHAVIOR-1K 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior && source .venv/bin/activate
 
       **2. 下载资源与模型**
 
@@ -180,7 +182,7 @@ BEHAVIOR-1K 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh behavior_ppo_openpi \
+         rlinf train behavior_ppo_openpi \
            actor.model.model_path=./RLinf-Pi0-Behavior
 
 .. warning::

@@ -19,21 +19,25 @@ import ctypes
 import logging
 import os
 import shlex
+import subprocess
+import threading
 import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from omegaconf import ListConfig
-from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
+_NVML_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Module-level profiling state — toggled by the runner around gated steps.
@@ -312,6 +316,132 @@ class NsightConfig(ProfileConfig):
 
 
 # ---------------------------------------------------------------------------
+# MPSConfig
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MPSConfig:
+    """Per-client thread limits for a node-local MPS pipe."""
+
+    pipe_directory: str
+    worker_groups: dict[str, int]
+
+    @classmethod
+    def parse(cls, raw: object) -> "MPSConfig | None":
+        """Normalize public cluster.mps options without starting a daemon."""
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise ValueError("cluster.mps must be a mapping")
+        unknown = raw.keys() - {"enabled", "worker_groups", "pipe_directory"}
+        if unknown:
+            raise ValueError(f"Unknown cluster.mps keys: {sorted(unknown)}")
+        enabled = raw.get("enabled", True)
+        if not raw or enabled is False:
+            return None
+        if enabled is not True:
+            raise ValueError("cluster.mps.enabled must be a boolean")
+
+        groups = raw.get("worker_groups")
+        if isinstance(groups, (list, tuple, ListConfig)):
+            items = ((name, None) for name in groups)
+        elif isinstance(groups, Mapping):
+            items = groups.items()
+        else:
+            raise ValueError("cluster.mps.worker_groups must be a mapping or list")
+        quotas = {}
+        for name, cap in items:
+            if not isinstance(name, str) or not name.strip() or "${" in name:
+                raise ValueError(
+                    f"Expected a literal MPS worker group name, got {name!r}"
+                )
+            name = name.strip()
+            if name in quotas:
+                raise ValueError(f"Duplicate MPS worker group {name!r}")
+            if cap is None:
+                cap = 100
+            if type(cap) is not int or not 1 <= cap <= 100:
+                raise ValueError(
+                    f"cluster.mps.worker_groups[{name!r}] must be an int in [1, 100] or null"
+                )
+            quotas[name] = cap
+        if not quotas:
+            raise ValueError("cluster.mps.worker_groups must be non-empty")
+
+        pipe = raw.get("pipe_directory")
+        if not isinstance(pipe, str) or not Path(pipe).is_absolute():
+            raise ValueError(
+                "cluster.mps.pipe_directory must be an absolute path to an existing MPS service"
+            )
+        return cls(pipe, quotas)
+
+    @cached_property
+    def _device_uuids(self) -> dict[int, str]:
+        """Check the service and query physical device IDs once on first use."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CUDA_MPS_")}
+        env["CUDA_MPS_PIPE_DIRECTORY"] = self.pipe_directory
+        try:
+            subprocess.run(
+                ["nvidia-cuda-mps-control"],
+                input="get_server_list\n",
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).check_returncode()
+        except (subprocess.SubprocessError, OSError) as error:
+            raise RuntimeError(
+                f"Cannot reach NVIDIA MPS at {self.pipe_directory}: {error}"
+            ) from error
+
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        uuids = {}
+        for line in result.stdout.splitlines():
+            if line.strip():
+                index, uuid = line.split(",")
+                uuids[int(index)] = uuid.strip()
+
+        # A private service can restrict GPUs. External daemons need no manifest.
+        manifest = Path(self.pipe_directory) / ".rlinf-gpus"
+        if manifest.is_file():
+            rows = (line.split() for line in manifest.read_text().splitlines())
+            allowed = {uuid for _, uuid in rows}
+            uuids = {i: uuid for i, uuid in uuids.items() if uuid in allowed}
+        return uuids
+
+    def worker_env(self, env_vars: Mapping[str, str]) -> dict[str, str]:
+        """Connect selected workers before CUDA starts, preserving physical placement."""
+        group = env_vars["GROUP_NAME"]
+        if group not in self.worker_groups:
+            return {}
+        devices = env_vars.get("VISIBLE_DEVICES")
+        if env_vars["ACCELERATOR_TYPE"] != AcceleratorType.NV_GPU or not devices:
+            raise ValueError(
+                f"MPS worker group {group!r} requires NVIDIA GPU placement"
+            )
+        # The daemon can renumber a subset of GPUs. UUIDs keep the placement stable.
+        uuids = self._device_uuids
+        indices = [int(i) for i in devices.split(",")]
+        if set(indices).difference(uuids):
+            raise ValueError(
+                f"MPS worker group {group!r} needs GPUs {indices}, "
+                f"but {self.pipe_directory} covers {sorted(uuids)}"
+            )
+        return {
+            "CUDA_MPS_PIPE_DIRECTORY": self.pipe_directory,
+            "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(self.worker_groups[group]),
+            "CUDA_VISIBLE_DEVICES": ",".join(uuids[i] for i in indices),
+        }
+
+
+# ---------------------------------------------------------------------------
 # NvidiaGPUManager
 # ---------------------------------------------------------------------------
 
@@ -346,7 +476,19 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of NVIDIA GPU devices on the node."""
-        return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+        try:
+            from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
+
+            return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return torch.cuda.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -356,28 +498,65 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the NVIDIA GPU."""
-        import ray._private.thirdparty.pynvml as pynvml
-
-        initialized = False
         try:
-            pynvml.nvmlInit()
-            initialized = True
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            model = pynvml.nvmlDeviceGetName(handle)
-            if isinstance(model, bytes):
-                model = model.decode("utf-8")
-            model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
-            pynvml.nvmlShutdown()
-            return model
-        except pynvml.NVMLError as _:
-            return "UNKNOWN"
-        finally:
-            if initialized:
-                try:
-                    pynvml.nvmlShutdown()
-                except Exception:
-                    # Ignore shutdown errors to avoid masking earlier exceptions.
-                    pass
+            import ray._private.thirdparty.pynvml as pynvml
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return NvidiaGPUManager._parse_nvidia_gpu_model(
+                    torch.cuda.get_device_name(0)
+                )
+            return None
+
+        with _NVML_LOCK:
+            initialized = False
+            try:
+                pynvml.nvmlInit()
+                initialized = True
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                model = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(model, bytes):
+                    model = model.decode("utf-8")
+                model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
+                return model
+            except pynvml.NVMLError as _:
+                return "UNKNOWN"
+            finally:
+                if initialized:
+                    try:
+                        pynvml.nvmlShutdown()
+                    except Exception:
+                        # Ignore shutdown errors to avoid masking earlier exceptions.
+                        pass
+
+    @staticmethod
+    def get_nccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables shared by workers and servers."""
+        env_vars: dict[str, str] = {"NCCL_CUMEM_ENABLE": "0"}
+        if _torch_needs_avoid_record_streams():
+            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
+        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
+            warnings.warn(
+                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
+                "This may increase memory overhead with cudagraph+allreduce: "
+                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
+            )
+            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        return env_vars
+
+    @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables via the accelerator manager hook."""
+        return NvidiaGPUManager.get_nccl_env_vars()
+
+    @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether CUDA cross-process tensor IPC handles are supported."""
+        return True
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
@@ -417,16 +596,7 @@ class NvidiaGPUManager(AcceleratorManager):
                 env_vars[env_var] = str(egl_device_id)
 
         # NCCL env vars
-        env_vars["NCCL_CUMEM_ENABLE"] = "0"
-        if _torch_needs_avoid_record_streams():
-            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
-        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
-            warnings.warn(
-                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
-                "This may increase memory overhead with cudagraph+allreduce: "
-                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
-            )
-            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        env_vars.update(NvidiaGPUManager.get_nccl_env_vars())
 
         return env_vars
 
@@ -459,6 +629,13 @@ class NvidiaGPUManager(AcceleratorManager):
     def get_visible_devices():
         """Get the visible device IDs."""
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+        if (
+            visible_devices
+            and visible_devices.startswith("GPU-")
+            and os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+        ):
+            # MPS addresses devices by UUID. RLinf retains the original placement.
+            visible_devices = os.environ.get("VISIBLE_DEVICES", visible_devices)
 
         if visible_devices is None or visible_devices == "":
             return []
@@ -499,7 +676,7 @@ class NvidiaGPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupNCCL
 

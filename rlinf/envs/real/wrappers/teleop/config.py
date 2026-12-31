@@ -203,3 +203,20 @@ def resolve_teleop_devices(
 
     # Repeated names may target different robot branches.
     return [entry for _, entry in entries]
+
+
+def validate_smooth_intervention(cfg: Mapping[str, Any]) -> None:
+    """Check that the teleop stack can supply actions while inference is paused."""
+    devices = resolve_teleop_devices(cfg, supported=TeleopDevice.names())
+    names = [d if isinstance(d, str) else next(iter(d)) for d in devices]
+    if names == ["so101_leader"]:
+        if cfg.get("so101_episode_wrapper") != "hg_dagger":
+            raise ValueError(
+                "smooth_intervene with SO-101 leader requires "
+                "env.train.so101_episode_wrapper=hg_dagger"
+            )
+    elif not names or any(name != "pico" for name in names):
+        raise ValueError(
+            "smooth_intervene requires PICO teleop or one SO-101 leader "
+            f"with the hg_dagger episode wrapper, got {names!r}"
+        )

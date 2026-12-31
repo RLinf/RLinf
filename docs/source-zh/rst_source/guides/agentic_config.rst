@@ -7,6 +7,8 @@ Agent 配置
 runner
 ---------------
 
+推理和多轮 Agent 训练中序列长度差异很大，固定微批容易浪费显存或触发 OOM。开启 ``runner.enable_dynamic_batch_size: True`` 并按显存上限设置 ``runner.max_tokens_per_mbs``，Megatron 和 FSDP 就会动态打包变长序列，同时不改变内置 Loss 目标和监控指标的计算结果。
+
 .. code:: yaml
 
   runner:
@@ -20,9 +22,18 @@ runner
    * - 参数
      - 说明
    * - ``runner.enable_dynamic_batch_size``
-     - 使用 Megatron 训练时是否启用动态批大小。
+     - 开启按序列长度动态打包微批（支持 Megatron actor/critic 与 FSDP actor）。
    * - ``runner.max_tokens_per_mbs``
-     - 启用动态批时，单个 Megatron 微批中 token 数的上限。
+     - 开启动态批后，单个微批允许打包的最大 token 数。
+
+.. dropdown:: Loss 权重选择与配置约束
+
+   动态批只是显存和吞吐优化，开启与否不会改变 4 种内置 ``algorithm.loss_agg_func`` 的训练目标：
+
+   - **单轮训练与 critic**：``token-mean`` 按整个 minibatch 的有效 token 等权平均，``seq-mean-*`` 按每条序列等权平均。需要按序列等权的标准 GRPO 权重时，设置 ``algorithm.loss_agg_func: "seq-mean-token-mean"``。
+   - **多智能体训练**：配置了非空 ``algorithm.loss_scales``，或未启用 critic 且开启 ``actor.pack_traj`` 拼接多轮轨迹时，开启动态批后仍会保持原有的按序列与按轮次权重不变。
+   - **轨迹拼接下使用均匀 token 权重**：开启 ``actor.pack_traj: True`` 后，如果希望所有动作 token 等权，把 ``algorithm.loss_scales`` 置空并设置 ``algorithm.use_valid_token_scale: True`` 即可。
+   - **不支持的配置组合**：开启 ``algorithm.use_valid_token_scale: True`` 需配合 ``token-mean``、非具身 ``runner.task_type`` 以及空 ``algorithm.loss_scales``；启用 ``critic.use_critic_model`` 同样不支持非空 loss scales。
 
 algorithm
 ---------------
@@ -99,6 +110,7 @@ rollout
     cuda_graph_max_bs: 128
 
     sglang:
+      backend_type: server        # [server, engine]
       attention_backend: triton   # [flashinfer, triton]
       decode_log_interval: 500000
       use_torch_compile: False
@@ -156,6 +168,8 @@ rollout
 
    * - 参数
      - 说明
+   * - ``rollout.sglang.backend_type``
+     - 以独立 HTTP 子进程（``server``，推荐）或进程内引擎（``engine``，兼容存量同步配置的默认值）启动 SGLang。异步训练、 :doc:`session_server` 与 ``rollout.sglang.env`` 均要求设为 ``server``。
    * - ``rollout.sglang.attention_backend``
      - 注意力内核后端（``flashinfer`` 或 ``triton``）。
    * - ``rollout.sglang.decode_log_interval``
@@ -164,6 +178,37 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+   * - ``rollout.sglang.env``
+     - 注入到 ``server`` 子进程的环境变量，键值须为字符串（YAML 中的数字加引号，如 ``"1"``）。启用 :doc:`session_server` 时，改用 ``session_server.engine_keep_alive_s``，不要设置 ``SGLANG_TIMEOUT_KEEP_ALIVE``。
+   * - ``rollout.sglang.<option>``
+     - 其余 SGLang 原生选项，在 ``engine`` 与 ``server`` 模式下均直接透传，并在 rollout worker 初始化时按已安装的 SGLang 版本校验。
+
+``rollout.sglang`` 调优示例：
+
+.. code:: yaml
+
+  rollout:
+    sglang:
+      backend_type: server
+      attention_backend: flashinfer
+      # 投机解码（仅适用于含 NEXTN / MTP draft 头的权重）
+      # speculative_algorithm: NEXTN
+      # speculative_eagle_topk: 1
+      # speculative_num_steps: 3
+      # speculative_num_draft_tokens: 4
+      # speculative_attention_mode: decode
+      # 混合 Mamba 缓存调优（仅适用于混合 Mamba 模型）
+      # max_mamba_cache_size: 160
+      # mamba_scheduler_strategy: extra_buffer   # SGLang 0.5.22+ 使用 mamba_radix_cache_strategy
+      # 子进程环境变量（仅 backend_type: server 支持）
+      # env:
+      #   SGLANG_MM_PRECOMPUTE_HASH: "1"
+
+不要在此块中设置运行时分配或由 RLinf 管理的字段（如 ``host``、``port``、``pp_size``、``load_format``），也不要重复配置已在 ``rollout`` 顶层管理的选项（如 TP 并行度、显存占比或 CUDA 图批大小）。
+
+.. note::
+
+   在 RL 训练中开启投机解码时，SGLang 接受阈值须保持默认或设为 ``1.0``；为保证 rollout 采样无偏，系统会拒绝其他值。仅 Megatron Qwen3.5 开启 ``actor.model.load_mtp: true`` 时会从 actor 同步 draft 权重；其他模型的 draft 权重直接从 checkpoint 加载，并在显存卸载与恢复期间自动保留。
 
 **vLLM 后端（``rollout.vllm``）：**
 
@@ -294,6 +339,7 @@ actor
       gradient_accumulation_fusion: False
       moe_token_dispatcher_type: alltoall
       use_cpu_initialization: False
+      lm_head_chunk_size: 0
 
     optim:
       optimizer: adam
@@ -457,6 +503,8 @@ actor
      - MoE token 分发器（例如 ``alltoall``）。
    * - ``actor.model.use_cpu_initialization``
      - 在 CPU 上初始化权重以降低显存峰值。
+   * - ``actor.model.lm_head_chunk_size``
+     - 输出层（LM head）分块计算的每块 token 数，用于降低 actor 计算 log-prob 与训练时的显存峰值（设为正整数开启，如 ``256``，或命令行传入 ``++actor.model.lm_head_chunk_size=256``；``0`` 表示关闭）。仅适用于 Megatron RL actor（含单轮推理与多轮 Agent），且要求 ``algorithm.entropy_bonus=0``。
 
 **优化器**
 
@@ -546,9 +594,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 检查点格式（例如 ``torch``）。
+     - checkpoint 格式：``use_dist_ckpt`` 为 ``true`` 时默认为 ``torch_dist``，否则为 ``torch``；显式指定时必须与 ``use_dist_ckpt`` 一致。
    * - ``actor.megatron.use_dist_ckpt``
      - 使用分布式（分片）检查点。
+   * - ``actor.megatron.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 checkpoint（需 ``runner.task_type: reasoning`` 且 ``use_dist_ckpt: true``）。详见 :doc:`resume`。
+   * - ``actor.megatron.async_strategy``
+     - 异步保存队列策略，仅支持 ``mcore``\ （默认）。
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - 布尔值，默认 ``false``。在数据并行 rank 间并行保存分布式 checkpoint。
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - 开启全并行保存后，默认由数据并行组（``dp``）分担写盘任务。Megatron-Core 0.17 及以上版本支持改用专家数据并行组（``ep_dp``）。
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - 加载分布式 checkpoint 时，默认值 ``assume_ok_unexpected`` 会跳过对 key 的预检查。设为 ``raise_all`` 后，缺少或多出 key 都会报错。
+   * - ``actor.megatron.save_hf_ckpt``
+     - 布尔值，默认 ``true``。使用 Megatron-Bridge 定期保存时同时导出 Hugging Face 权重。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -595,6 +655,14 @@ actor
      - 说明
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
+   * - ``actor.fsdp_config.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 actor 的 DCP checkpoint（需 ``runner.task_type: reasoning``；开启 EMA 时自动回退为同步保存）。详见 :doc:`resume`。
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - 布尔值，默认 ``true``。为异步保存缓冲区使用固定（pinned）CPU 内存。
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - 整数（>= 1），默认 ``1``。每个 rank 异步写入 DCP 时的写盘线程数。
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - 布尔值，默认 ``true``。定期保存时导出完整模型权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``

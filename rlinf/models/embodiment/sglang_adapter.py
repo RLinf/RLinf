@@ -24,8 +24,10 @@ An adapter whose server cannot batch every env together also defines
 ``request_groups(env_obs)``; the worker then sends one request per group.
 """
 
-from typing import Any, Callable
+from dataclasses import dataclass, field
+from typing import Any, Callable, Literal, Optional
 
+import numpy as np
 import torch
 
 from rlinf.config import SupportedModel
@@ -34,11 +36,113 @@ from rlinf.utils.obs_compression import infer_obs_batch_size
 _SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
 
 
+@dataclass(frozen=True)
+class EndpointSpec:
+    """HTTP route path and msgpack framing for one serving mode."""
+
+    path: str
+    request_msgpack: bool = False
+    response_msgpack: bool = False
+
+
+@dataclass(frozen=True)
+class RequestContext:
+    """Explicit per-request routing and deterministic sampling context."""
+
+    mode: Literal["train", "eval"] = "eval"
+    shard_id: Optional[int] = None
+    stage_id: Optional[int] = None
+    reset: bool | list[bool] = False
+    routing_key: Optional[int] = None
+    caller_rank: Optional[int] = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class SGLangEmbodiedAdapter:
+    """Model-specific HTTP requests and weight loading for embodied serving."""
+
+    eval_endpoint = EndpointSpec(
+        path="/v1/actions/generations",
+        request_msgpack=True,
+        response_msgpack=False,
+    )
+    train_endpoint = EndpointSpec(
+        path="/rollout/generate",
+        request_msgpack=False,
+        response_msgpack=True,
+    )
+    supports_training = False
+    supports_router = True
+
+    @classmethod
+    def endpoint_spec(cls, mode: Literal["train", "eval"]) -> EndpointSpec:
+        """Return the HTTP endpoint specification for ``mode``."""
+        if mode == "eval":
+            return cls.eval_endpoint
+        if mode == "train":
+            if not cls.supports_training:
+                raise ValueError(f"{cls.__name__} does not support training rollout")
+            return cls.train_endpoint
+        raise ValueError(f"Unsupported embodied serving mode: {mode!r}")
+
+    @classmethod
+    def validate_training(cls, cfg) -> None:
+        if not cls.supports_training:
+            raise ValueError(f"{cls.__name__} supports evaluation only")
+
+    @classmethod
+    def create_weight_target(cls, load_weights, model_path: str):
+        """Return a SGLangWeightTarget using the server-local loading callback."""
+        raise NotImplementedError(
+            f"{cls.__name__} must implement create_weight_target() "
+            "to load or synchronize serving weights"
+        )
+
+    @staticmethod
+    def map_weight_name(name: str) -> str | None:
+        """Map an actor key to serving state, or return None to exclude it."""
+        raise NotImplementedError("Training adapters must implement map_weight_name()")
+
+    def request_groups(self, env_obs: dict[str, Any]) -> Optional[list[list[int]]]:
+        """Return optional index groups to split or batch one observation step."""
+        del env_obs
+        return None
+
+    def prepare_request_context(
+        self, env_obs: dict[str, Any], context: RequestContext
+    ) -> RequestContext:
+        """Extract deterministic per-group state on the event loop before off-thread encoding."""
+        del env_obs
+        return context
+
+    def encode_request(
+        self,
+        env_obs: dict[str, Any],
+        mode: Literal["train", "eval"] = "eval",
+        context: Optional[RequestContext] = None,
+    ) -> tuple[dict[str, Any], Any]:
+        """Encode observations into an HTTP payload and local decode state."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement encode_request()"
+        )
+
+    def decode_response(
+        self,
+        response: Any,
+        state: Any,
+        mode: Literal["train", "eval"] = "eval",
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Decode a server response into ``(actions, info)``."""
+        raise NotImplementedError(
+            f"{type(self).__name__} must implement decode_response()"
+        )
+
+
 def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, Any]:
     """Select the envs at ``indices`` from an env observation batch.
 
     Args:
-        env_obs: An env observation batch as passed to ``build_request``.
+        env_obs: An env observation batch as passed to ``encode_request``.
         indices: Env indices to keep.
 
     Returns:
@@ -54,6 +158,12 @@ def select_env_rows(env_obs: dict[str, Any], indices: list[int]) -> dict[str, An
         ):
             index = torch.as_tensor(indices, dtype=torch.long, device=value.device)
             selected[key] = value.index_select(0, index)
+        elif (
+            isinstance(value, np.ndarray)
+            and value.ndim > 0
+            and value.shape[0] == batch_size
+        ):
+            selected[key] = value[indices]
         elif isinstance(value, list) and len(value) == batch_size:
             selected[key] = [value[i] for i in indices]
         else:

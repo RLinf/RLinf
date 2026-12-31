@@ -105,7 +105,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model molmoact2 --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model molmoact2 --env libero && source .venv/bin/activate
 
       Set ``MOLMOACT2_LEROBOT_PATH`` before installing to reuse an existing checkout of
       `RLinf/lerobot <https://github.com/RLinf/lerobot/tree/RLinf/molmoact2-hf-inference>`__.
@@ -144,7 +145,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash evaluations/run_eval.sh libero libero_10_molmoact2_eval \
+         rlinf eval libero_10_molmoact2_eval \
            rollout.model.model_path=./MolmoAct2-LIBERO
 
       Swap in any config suffix from the table above to evaluate another suite.

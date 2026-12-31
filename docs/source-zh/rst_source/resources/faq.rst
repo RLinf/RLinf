@@ -39,16 +39,16 @@
 安装第二个模型或环境后原环境失效
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**现象：** 再次执行 ``bash requirements/install.sh ...`` 安装另一套模型或仿真器后，之前安装的依赖被覆盖或导入报错。
+**现象：** 再次执行 ``rlinf install ...`` 安装另一套模型或仿真器后，之前安装的依赖被覆盖或导入报错。
 
-**原因：** ``install.sh`` 默认写入 ``.venv``，重跑会用新依赖覆盖原有虚拟环境。
+**原因：** ``rlinf install`` 默认写入 ``.venv``，重跑会用新依赖覆盖原有虚拟环境。
 
 **修复：** 为不同模型与环境组合指定独立的 ``--venv <dir>``，运行前激活对应目录：
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --venv .venv-maniskill
-   bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
+   rlinf install embodied --model openvla --env maniskill_libero --venv .venv-maniskill
+   rlinf install embodied --model openpi --env libero --venv .venv-libero
 
 .. _faq-single-gpu:
 
@@ -61,8 +61,8 @@
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh <config_name> \
-     cluster.component_placement.actor,rollout,env=0 \
+   rlinf train <config_name> \
+     --placement 0 \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=1 \
      actor.global_batch_size=8 \
@@ -104,14 +104,14 @@ total_num_envs 或 num_action_chunks 整除报错
 Hugging Face / GitHub 下载慢或超时
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**现象：** 运行 ``hf download`` 或 ``requirements/install.sh`` 拉取模型、数据集或依赖包时卡住或超时。
+**现象：** 运行 ``hf download`` 或 ``rlinf install`` 拉取模型、数据集或依赖包时卡住或超时。
 
 **修复：** 在中国大陆或受限网络环境下启用镜像源：
 
 .. code-block:: bash
 
    export HF_ENDPOINT=https://hf-mirror.com
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --use-mirror
+   rlinf install embodied --model openvla --env maniskill_libero --use-mirror
 
 也可以从 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__ 拉取预构建镜像（详见 :doc:`../start/installation`）。
 
@@ -302,6 +302,49 @@ MUJOCO_EGL_DEVICE_ID 超出范围
 
    * 改用 **osmesa** 渲染：在运行脚本中将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 设为 ``"osmesa"``。使用 CPU 渲染的 osmesa 速度通常比 EGL 慢约 10 倍。
 
+LIBERO 卡顿或相机画面全黑
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**现象：** LIBERO 使用 EGL 渲染时，重置环境或执行一步可能要等几分钟。即使仿真状态和奖励正常，相机画面也可能全黑或接近全黑。
+
+**原因：** 默认情况下，每个环境各用一个子进程渲染。在部分 GPU 上，多个进程同时用 EGL 渲染时可能卡住，也可能在读回图像后发现缓冲区没有更新。如果发生卡顿，检查子进程的调用栈是否停在 ``mjr_render`` 或 ``mjr_readPixels``\ 。
+
+**修复：** 标准版 LIBERO 使用 MuJoCo 渲染 RGB 图像或深度图时，可启用共享渲染。每个环境池由一个子进程渲染所有相机画面，物理仿真仍并行运行。训练用 ``train``\ ，单独评估用 ``eval``\ 。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+     eval:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+
+图像读回失败后，渲染器会重绘一次。再次失败时，报错信息会标明相机名和环境编号。可选的超时配置以秒为单位，限制每次调用子进程的等待时间。请给启动和重置留足时间。
+
+.. warning::
+
+   开启定期评估（\ ``runner.val_check_interval > 0``\ ）后，训练和评估各有一个环境池。只给训练池开启共享渲染，每个评估环境仍会各自启动 EGL 进程。如果两个池共用一张 GPU，即使都开启共享渲染，卡上仍有两个渲染进程。
+
+   可以把评估放到另一张 GPU 上，或关闭评估池的共享渲染，在 ``env.eval.process.env_vars`` 下将 ``MUJOCO_GL`` 和 ``PYOPENGL_PLATFORM`` 都设为 ``osmesa``\ 。
+
+如果两个环境池共用一个 worker，也可以关闭共享渲染，改用以下配置，让两个池在同一进程中运行。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+这种方式会依次推进各个环境，吞吐量可能下降。如果同一进程中的其他代码也在并发生成随机数，请用 ``np.random.default_rng()`` 或将环境放到独立的进程沙箱中运行。
+
+保持环境数量不变，检查两路相机画面并对比每步耗时。如果 EGL 仍然出错，按上文说明改用 OSMesa，并关闭共享渲染。
+
 Vulkan 驱动不兼容
 ~~~~~~~~~~~~~~~~~
 
@@ -339,7 +382,7 @@ Vulkan 驱动不兼容
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+      rlinf train maniskill_ppo_openpi_pi05
 
 4. 在 Ray 扩展的 “Paused Tasks” 列表中连接到暂停的 worker。调试完断开连接即可切换其他任务；首次连接报错时，执行 ``Developer: Reload Window`` 重载窗口。
 
@@ -352,6 +395,6 @@ Vulkan 驱动不兼容
 
 .. code-block:: bash
 
-   RAY_DEBUG=legacy bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+   RAY_DEBUG=legacy rlinf train maniskill_ppo_openpi_pi05
 
 日志提示 ``use 'ray debug' to connect`` 后，另开终端执行 ``ray debug`` 即可连接调试。参考：`Ray 调试文档 <https://docs.ray.io/en/latest/ray-observability/user-guides/debug-apps/ray-debugging.html>`__。

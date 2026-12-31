@@ -1,15 +1,11 @@
 model_type: lingbotvlav2
-# Fill in absolute paths for the model and its assets before running.
-model_path: ""
-tokenizer_path: ""
-# Storage dtype of the trainable weights. Rollout and eval use bf16; the PPO
-# actor overrides this to fp32. Compute is bf16 in both.
+# Rollout and evaluation defaults; training configs override these when needed.
 precision: bf16
 num_action_chunks: 50
 action_dim: 14
 is_lora: false
 num_steps: 10
-# Keep the MoE/GEMM batch shape identical in rollout and actor likelihood replay.
+# Keep the default rollout batch shape compatible with SFT evaluation configs.
 forward_micro_batch_size: 1
 noise_level: 0.3
 add_value_head: true
@@ -18,7 +14,4 @@ value_head:
   hidden_sizes: [512, 128]
   activation: relu
 lingbotvlav2:
-  training_config_path: ""
-  robot_config_path: ""
-  stats_path: ""
   attention_implementation: eager

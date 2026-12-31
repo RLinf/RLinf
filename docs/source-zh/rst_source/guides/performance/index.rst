@@ -30,17 +30,17 @@
 
       在 Env 与 Rollout 之间用 LZ4 / Zstd 压缩图像观测，降低传输开销。
 
-   .. grid-item-card:: 异步 Agent RL
-      :link: ../async_agentic
-      :link-type: doc
-
-      用全异步训练消除多轮 Agent Rollout 中的长尾拖慢问题。
-
    .. grid-item-card:: 实时控制（RTC）
       :link: ../rtc
       :link-type: doc
 
       让当前动作块执行与下一动作块推理重叠，隐藏部署与评测延迟。
+
+   .. grid-item-card:: MPS GPU 共享与自动调优
+      :link: ../mps_tuning
+      :link-type: doc
+
+      让同卡 env 与 rollout worker 通过 NVIDIA MPS 并发共享 GPU，并自动校准 SM 配额。（当前仅支持单节点，多机使用待后续扩展）
 
    .. grid-item-card:: FUSCO 集合通信加速
       :link: ../../examples/system/fusco
@@ -55,6 +55,6 @@
    训练 Pipeline 模式 <../training_pipeline>
    Env 解耦执行 <../env_decoupled_mode>
    观测数据压缩 <../obs_compression>
-   异步 Agent RL <../async_agentic>
    实时控制（RTC） <../rtc>
+   MPS GPU 共享与自动调优 <../mps_tuning>
    FUSCO 集合通信加速 <../../examples/system/fusco>

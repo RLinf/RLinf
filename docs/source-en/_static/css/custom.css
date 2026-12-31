@@ -1480,10 +1480,10 @@ html[data-theme="dark"] .highlight .nv { color: #93c5fd; }
 
 html[data-theme="dark"]
   .bd-article
-  img[src^="https://raw.githubusercontent.com/RLinf/misc/"][src$=".svg"],
+  img[src^="https://raw.githubusercontent.com/RLinf/misc/"][src$=".svg"]:not(.no-dark-invert),
 html[data-theme="dark"]
   .bd-article
-  img[src*="_static/svg/"][src$=".svg"]:not(.rlinf-sidebar-brand__mark):not(.rlinf-hero-logo):not(.inline-icon) {
+  img[src*="_static/svg/"][src$=".svg"]:not(.rlinf-sidebar-brand__mark):not(.rlinf-hero-logo):not(.inline-icon):not(.no-dark-invert) {
   background-color: transparent !important;
   filter: invert(0.92) hue-rotate(180deg) saturate(1.15);
 }

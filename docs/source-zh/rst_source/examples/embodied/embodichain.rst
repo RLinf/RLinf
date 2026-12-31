@@ -37,7 +37,7 @@ EmbodiChain 强化学习
 
       1 节点 · 4 GPUs
 
-| **你将完成：** 安装 → 启动 ``run_embodiment.sh`` → 观察 rollout reward。
+| **你将完成：** 安装 → 运行 ``rlinf train`` → 观察 rollout reward。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · EmbodiChain 包与任务资源。
 
 任务
@@ -86,7 +86,8 @@ EmbodiChain 强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env embodichain && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env embodichain && source .venv/bin/activate
 
       默认使用已安装包中的配置；如需指向本地 EmbodiChain 源码目录，可设置 ``export EMBODICHAIN_PATH=/path/to/EmbodiChain``。
 
@@ -115,11 +116,11 @@ EmbodiChain 强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh embodichain_ppo_cart_pole
+         rlinf train embodichain_ppo_cart_pole
 
 .. warning::
 
-   EmbodiChain 的 ``dexsim`` 依赖需要 ``libpython3.xx.so``。如果在 UV Python 布局下遇到 ``libpython3.11.so`` 运行时错误，请使用 Conda 环境并重新运行 ``bash requirements/install.sh embodied --env embodichain --no-root``。
+   EmbodiChain 的 ``dexsim`` 依赖需要 ``libpython3.xx.so``。如果在 UV Python 布局下遇到 ``libpython3.11.so`` 运行时错误，请使用 Conda 环境并重新运行 ``rlinf install embodied --env embodichain --no-root``。
 
 .. note::
 

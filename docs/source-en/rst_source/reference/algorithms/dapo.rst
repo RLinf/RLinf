@@ -11,7 +11,7 @@ Decoupled Clip and Dynamic sAmpling Policy Optimization (DAPO) extends :doc:`GRP
 3. **Dynamic Sampling**: filtering trivial prompt groups whose completions are all correct or all incorrect.
 4. **Overlong Reward Shaping**: applying length-aware shaping to excessively long completions.
 
-In RLinf, DAPO's **Clip-Higher** (``clip_ratio_low`` / ``clip_ratio_high``) and **token-level loss scaling** (``use_valid_token_scale``) are built directly into the ``grpo`` + ``actor`` training path.
+In RLinf, DAPO's **Clip-Higher** (``clip_ratio_low`` / ``clip_ratio_high``) and **token-level loss** (``loss_agg_func: "token-mean"``) are built directly into the ``grpo`` + ``actor`` training path.
 
 2. Objective Function
 ---------------------
@@ -48,8 +48,8 @@ RLinf exposes the implemented DAPO controls on top of the GRPO actor configurati
      # Core GRPO / DAPO settings
      adv_type: grpo
      loss_type: actor
-     loss_agg_func: "token-mean"
-     use_valid_token_scale: True   # Token-level loss scaling across valid tokens
+     loss_agg_func: "token-mean"   # Global valid-token mean (token-level loss)
+     use_valid_token_scale: True   # Required for token-level scaling in streaming pipeline mode
 
      # Decoupled asymmetric clipping (Clip-Higher)
      group_size: 16                # Number of responses sampled per prompt
@@ -68,6 +68,6 @@ RLinf exposes the implemented DAPO controls on top of the GRPO actor configurati
 4. Notes
 --------
 
-- Enable ``use_valid_token_scale: True`` for long-CoT workloads so long and short responses contribute proportionally by valid token count.
+- Use ``loss_agg_func: "token-mean"`` for long-CoT workloads so long and short responses contribute proportionally by valid token count (also set ``use_valid_token_scale: True`` in streaming pipeline mode).
 - Set ``clip_ratio_high`` above ``clip_ratio_low`` (for example, ``0.28`` vs. ``0.20``) to enable Clip-Higher; narrower gaps give more conservative updates, while wider gaps allow more exploration.
 - Configure maximum response length through ``runner.seq_length`` and ``algorithm.sampling_params.max_new_tokens`` (see :doc:`Math Reasoning <../../examples/agentic/math_reasoning/reasoning>`).

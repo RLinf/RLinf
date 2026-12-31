@@ -12,7 +12,7 @@ Jump to Symptom
 
    * - Symptom / Question
      - Section
-   * - Second ``install.sh`` broke my existing stack
+   * - Second ``rlinf install`` broke my existing stack
      - :ref:`Multi-Stack .venv Overwrites <faq-venv>`
    * - Running an 8-GPU config on 1 GPU
      - :ref:`Run an 8-GPU Config on 1 GPU <faq-single-gpu>`
@@ -39,16 +39,16 @@ Setup and Configuration
 Installing a Second Model or Environment Breaks the First Stack
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Symptom:** Running ``bash requirements/install.sh ...`` for a second model or simulator removes or breaks packages needed by the first one.
+**Symptom:** Running ``rlinf install ...`` for a second model or simulator removes or breaks packages needed by the first one.
 
-**Cause:** ``install.sh`` defaults to ``.venv`` and overwrites that virtual environment with the new dependency set.
+**Cause:** ``rlinf install`` defaults to ``.venv`` and overwrites that virtual environment with the new dependency set.
 
 **Fix:** Pass a distinct ``--venv <dir>`` for each model/environment stack and activate the matching environment before launching:
 
 .. code-block:: bash
 
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --venv .venv-maniskill
-   bash requirements/install.sh embodied --model openpi --env libero --venv .venv-libero
+   rlinf install embodied --model openvla --env maniskill_libero --venv .venv-maniskill
+   rlinf install embodied --model openpi --env libero --venv .venv-libero
 
 .. _faq-single-gpu:
 
@@ -61,8 +61,8 @@ Running an 8-GPU Config on 1 GPU
 
 .. code-block:: bash
 
-   bash examples/embodiment/run_embodiment.sh <config_name> \
-     cluster.component_placement.actor,rollout,env=0 \
+   rlinf train <config_name> \
+     --placement 0 \
      env.train.total_num_envs=8 \
      actor.micro_batch_size=1 \
      actor.global_batch_size=8 \
@@ -104,14 +104,14 @@ Download and Network Issues
 Slow or Timed-Out Hugging Face / GitHub Downloads
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**Symptom:** ``hf download`` or ``requirements/install.sh`` stalls or times out when fetching models, datasets, or Python wheels.
+**Symptom:** ``hf download`` or ``rlinf install`` stalls or times out when fetching models, datasets, or Python wheels.
 
 **Fix:** In mainland China or behind a restricted network, enable the mirror options:
 
 .. code-block:: bash
 
    export HF_ENDPOINT=https://hf-mirror.com
-   bash requirements/install.sh embodied --model openvla --env maniskill_libero --use-mirror
+   rlinf install embodied --model openvla --env maniskill_libero --use-mirror
 
 You can also pull prebuilt images from `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__ (see :doc:`../start/installation`).
 
@@ -302,6 +302,49 @@ EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 
    * Use **osmesa** for rendering by setting ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa`` in your running script. CPU rendering with osmesa is roughly 10× slower than EGL.
 
+LIBERO Stalls or Returns Black Frames
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Symptom:** With EGL, LIBERO can take minutes to reset or step. Camera frames may be black or nearly black even when states and rewards look normal.
+
+**Cause:** By default, each environment renders in a separate subprocess. On some GPUs, concurrent EGL rendering can stall or leave the image buffer unchanged after a read. If LIBERO stalls, check the subprocess stacks for ``mjr_render`` or ``mjr_readPixels``.
+
+**Fix:** For standard LIBERO with MuJoCo RGB or depth cameras, enable shared rendering. One subprocess per pool renders all cameras while physics runs in parallel. Use ``train`` for training and ``eval`` for standalone evaluation.
+
+.. code-block:: yaml
+
+   env:
+     train:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+     eval:
+       shared_rendering: true
+       process:
+         rpc_timeout_s: 240
+
+If a read fails, the renderer redraws the same frame once. A second failure identifies the camera and the environment slot. The optional timeout limits the wait for each subprocess call in seconds. Allow enough time for startup and resets.
+
+.. warning::
+
+   With periodic evaluation (``runner.val_check_interval > 0``), training and evaluation use separate pools. Enabling shared rendering only for training leaves one EGL process per evaluation environment. Enabling it for both still leaves two rendering processes if the pools share a GPU.
+
+   Run evaluation on another GPU or leave shared rendering off for evaluation and set both ``MUJOCO_GL`` and ``PYOPENGL_PLATFORM`` to ``osmesa`` under ``env.eval.process.env_vars``.
+
+If both pools share a worker, you can turn off shared rendering and run both pools in one process.
+
+.. code-block:: yaml
+
+   env:
+     train:
+       use_subproc_vector_env: false
+     eval:
+       use_subproc_vector_env: false
+
+This mode steps environments in sequence, which can reduce throughput. If other code in the same process generates random numbers concurrently, use ``np.random.default_rng()`` or run the environment in a separate process sandbox.
+
+Check both cameras and compare step times with the same number of environments. If EGL still fails, switch to OSMesa as described above and leave shared rendering off.
+
 Vulkan Incompatible GPU Driver
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -339,7 +382,7 @@ Debug Ray workers in VSCode or Cursor with the Ray Distributed Debugger extensio
 
    .. code-block:: bash
 
-      bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+      rlinf train maniskill_ppo_openpi_pi05
 
 4. Open the Ray extension's "Paused Tasks" list and attach to the paused worker. Disconnect when finished to attach to another task. Reload the editor window (``Developer: Reload Window``) if the first attach raises a runtime error.
 
@@ -352,6 +395,6 @@ When the editor extension is unavailable, insert ``breakpoint()`` and launch wit
 
 .. code-block:: bash
 
-   RAY_DEBUG=legacy bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+   RAY_DEBUG=legacy rlinf train maniskill_ppo_openpi_pi05
 
 When the log prints ``use 'ray debug' to connect``, attach from another terminal with ``ray debug``. Reference: `Ray Debugging docs <https://docs.ray.io/en/latest/ray-observability/user-guides/debug-apps/ray-debugging.html>`__.

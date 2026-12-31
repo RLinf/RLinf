@@ -17,8 +17,8 @@ Pick the guide that matches your model family and training or rollout backend.
      - Supervised fine-tuning with custom datasets
      - FSDP SFT Worker
    * - :doc:`Embodied Rollout Model (SGLang) <../sglang_embodied_model>`
-     - Fast embodied evaluation / world-action rollouts
-     - SGLang Embodied Worker
+     - Fast embodied evaluation and RL rollouts
+     - SGLangWorker + SessionServerWorker
    * - :doc:`LLM Model (Megatron-Bridge) <../mbridge>`
      - Hugging Face LLMs on Megatron + SGLang (recommended)
      - Megatron-Bridge

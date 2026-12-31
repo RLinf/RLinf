@@ -36,6 +36,12 @@
 
       面向大模型组合张量、流水线、上下文、数据与专家并行。
 
+   .. grid-item-card:: 弹性扩缩容与容错
+      :link: ../elastic_scaling
+      :link-type: doc
+
+      运行中动态扩缩 worker 组、加入新节点，并在 worker 或通道崩溃后自动恢复。
+
    .. grid-item-card:: 动态弹性调度
       :link: ../dynamic_scheduling
       :link-type: doc
@@ -50,4 +56,5 @@
    云边协同训练 <../cloud_edge>
    自动 Placement <../auto_placement>
    5D 并行策略 <../5D>
+   弹性扩缩容与容错 <../elastic_scaling>
    动态弹性调度 <../dynamic_scheduling>

@@ -116,7 +116,8 @@ GimArm 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env gim_arm && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env gim_arm && source .venv/bin/activate
 
          git clone https://github.com/RLinf/gim_arm_control.git ~/gim_arm_control
          uv pip install -e ~/gim_arm_control/python
@@ -177,7 +178,8 @@ GimArm 在线强化学习
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --env gim_arm && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env gim_arm && source .venv/bin/activate
 
       **2. 修改硬件与目标位姿配置**
 
@@ -258,7 +260,7 @@ GimArm 在线强化学习
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh <your_config>
+         rlinf train --async <your_config>
 
 结果与常见问题
 --------------

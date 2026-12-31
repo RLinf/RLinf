@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Adapters for the official OpenPI PyTorch SFT data loader."""
+"""Adapters for RLinf's built-in OpenPI PyTorch SFT data loader."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ from omegaconf import OmegaConf
 
 from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.models.embodiment.openpi.transforms.pipeline import (
+    apply_openpi_model_overrides,
+    extract_openpi_model_overrides,
     norm_stats_path_from_data_kwargs,
     select_openpi_norm_stats,
 )
@@ -35,13 +37,13 @@ def build_official_openpi_sft_dataloader(
     data_paths: Any,
     eval_dataset: bool = False,
 ) -> tuple[Any, Any]:
-    """Build the SFT loader provided by OpenPI for a LeRobot dataset."""
+    """Build a single-epoch OpenPI PyTorch SFT loader for a LeRobot dataset."""
     del rank
-    import openpi.training.data_loader as openpi_data_loader
+    from rlinf.data.datasets.openpi import torch_data_loader as openpi_data_loader
 
     config = build_official_openpi_sft_config(cfg, world_size, data_paths, eval_dataset)
     data_loader = openpi_data_loader.create_data_loader(
-        config, framework="pytorch", shuffle=not eval_dataset
+        config, shuffle=not eval_dataset, infinite=False
     )
     return data_loader, data_loader.data_config()
 
@@ -87,28 +89,27 @@ def build_official_openpi_sft_config(
         ),
         seed=int(OmegaConf.select(cfg, "actor.seed", default=config.seed)),
     )
+    model_overrides = extract_openpi_model_overrides(
+        OmegaConf.select(model_cfg, "openpi", default=None)
+    )
+    overridden_model = apply_openpi_model_overrides(config.model, model_overrides)
+    if overridden_model is not config.model:
+        config = dataclasses.replace(config, model=overridden_model)
     _validate_openpi_model_shape(model_cfg, config)
 
     return config
 
 
 def get_official_openpi_sft_num_batches(data_loader: Any) -> int:
-    """Return the inner PyTorch ``DataLoader`` length used by OpenPI."""
-    openpi_loader = getattr(data_loader, "_data_loader", None)
-    torch_loader = getattr(openpi_loader, "_data_loader", None) or getattr(
-        openpi_loader, "torch_loader", None
-    )
-    if torch_loader is None:
-        raise TypeError(
-            "OpenPI dataloader does not expose an inner torch DataLoader; "
-            "cannot infer steps per epoch from len()."
-        )
-    return len(torch_loader)
+    """Return the per-epoch batch count for an OpenPI SFT data loader."""
+    return len(data_loader)
 
 
 def is_official_openpi_sft_dataloader(data_loader: Any) -> bool:
-    """Return whether ``data_loader`` has OpenPI's loader wrapper layout."""
-    return getattr(data_loader, "_data_loader", None) is not None
+    """Return whether ``data_loader`` is RLinf's OpenPI SFT loader wrapper."""
+    from rlinf.data.datasets.openpi.torch_data_loader import DataLoaderImpl
+
+    return isinstance(data_loader, DataLoaderImpl)
 
 
 def _validate_openpi_model_shape(model_cfg: Any, openpi_config: Any) -> None:

@@ -62,12 +62,18 @@ class AsyncEmbodiedDAGGERFSDPPolicy(EmbodiedDAGGERFSDPPolicy):
         ``algorithm.dagger.online_lerobot.finalize_interval`` and are not part of training
         readiness.
         """
-        while not self.should_stop:
-            received_any = self._recv_lerobot_episodes_from_channel(input_channel)
-            if self.dataset.is_ready():
-                self._ensure_lerobot_loader()
-            if not received_any:
-                time.sleep(0.1)
+        try:
+            while not self.should_stop:
+                received_any = self._recv_lerobot_episodes_from_channel(input_channel)
+                if self.dataset.is_ready():
+                    self._ensure_lerobot_loader()
+                if not received_any:
+                    time.sleep(0.1)
+        except Exception as exc:
+            # The training loop must see a failed receiver even with a full dataset.
+            if self._lerobot_archive_error is None:
+                self._lerobot_recv_error = exc
+                self._logger.exception("Online LeRobot receiver stopped.")
 
     def _recv_rollout_thread_main(self, input_channel):
         split_num = self._rollout_geometry.shards_per_actor()

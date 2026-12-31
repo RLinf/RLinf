@@ -48,6 +48,7 @@ from rlinf.algorithms.supermimic.objectives import (
 from rlinf.algorithms.supermimic.replay import TransitionRing
 from rlinf.envs.sim.g1_mimic.tasks.motion import build_motion_library
 from rlinf.hybrid_engines.fsdp import FSDPModule
+from rlinf.hybrid_engines.fsdp.optim import warmup_optimizer_state
 from rlinf.hybrid_engines.fsdp.utils import (
     clip_grad_by_total_norm_,
     get_grad_norm,
@@ -70,10 +71,7 @@ from rlinf.utils.compile_cache import run_compiled
 from rlinf.utils.cuda_graph import CUDAGraphManager, GraphCaptureSpec
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.profiler import PyTorchProfiler
-from rlinf.utils.utils import (
-    seed_everything,
-    warmup_optimizer_state,
-)
+from rlinf.utils.utils import seed_everything
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 WORLD_MODEL = ForwardType.SUPERMIMIC_WORLD_MODEL
@@ -680,15 +678,17 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
         return super().get_rollout_state_dict()
 
     @Worker.timer("actor/sync_model_to_rollout")
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(self, publication_version: int) -> None:
         if not use_direct_weight_sync(
             self.cfg, self._actor_world_size, len(self._rollout_all_ranks)
         ):
-            return await super().sync_model_to_rollout()
+            return await super().sync_model_to_rollout(
+                publication_version=publication_version
+            )
         self._reshard()
         if self._sync_packer is None:
             self._sync_packer = FlatTensorPacker(self.model, self.param_names_need_sync)
-        self._sync_packer.pack()
+        self._sync_packer.pack(publication_version)
         if self.torch_platform is not None and self.torch_platform.is_available():
             self.torch_platform.current_stream().synchronize()
         self.send_tensor(

@@ -144,9 +144,9 @@ class EnvAssignment:
 class EnvLayout:
     """Splits the env worker ranks of one mode among the envs it lists.
 
-    Each listed env gets a contiguous block of ranks, in listing order, sized by
-    its share of the mode's envs. Every rank hosts the same number of envs
-    because the env-rollout channel splits batches evenly across ranks.
+    Each listed env gets a contiguous block of ranks sized by its share of
+    ``total_num_envs``, in listing order. Every rank hosts the same number of
+    envs, because the env-rollout channel splits batches evenly across ranks.
     """
 
     ENVS_KEY: ClassVar[str] = "envs"
@@ -183,34 +183,13 @@ class EnvLayout:
         self._world_size = world_size
         self._mode_fields: dict[str, Any] = {}
         if not self.is_heterogeneous(mode_cfg):
+            self.reject_removed_interpreter(mode_cfg, path)
             self._specs = (EnvSpec(None, mode_cfg, range(world_size)),)
             return
 
         envs = self._check_envs(mode_cfg)
+        self._specs = tuple(self._assign_rank_blocks(envs))
         total_num_envs = sum(env_cfg.total_num_envs for env_cfg in envs.values())
-        if total_num_envs % world_size != 0:
-            raise ValueError(
-                f"{path}.envs hold {total_num_envs} envs in total, which must be "
-                f"divisible by the {world_size} env workers."
-            )
-        envs_per_rank = total_num_envs // world_size
-        specs = []
-        first_rank = 0
-        for name, env_cfg in envs.items():
-            if env_cfg.total_num_envs % envs_per_rank != 0:
-                raise ValueError(
-                    f"{path}.envs.{name}.total_num_envs must be a multiple of "
-                    f"{envs_per_rank}, the number of envs each of the {world_size} "
-                    f"env workers hosts, got {env_cfg.total_num_envs}. Each worker "
-                    "hosts one env, so give every env a whole number of workers "
-                    "(several workers can share a GPU, e.g. 'env: 0:0-1')."
-                )
-            num_ranks = env_cfg.total_num_envs // envs_per_rank
-            specs.append(
-                EnvSpec(name, env_cfg, range(first_rank, first_rank + num_ranks))
-            )
-            first_rank += num_ranks
-        self._specs = tuple(specs)
 
         self._mode_fields["total_num_envs"] = total_num_envs
         for field in self.LOOP_FIELDS:
@@ -338,6 +317,33 @@ class EnvLayout:
             world_size=len(spec.ranks),
         )
 
+    def _assign_rank_blocks(self, envs: dict[str, DictConfig]) -> list[EnvSpec]:
+        """Return one spec per env, covering ``world_size`` ranks in order."""
+        path = self._path
+        world_size = self._world_size
+        total_num_envs = sum(env_cfg.total_num_envs for env_cfg in envs.values())
+        if total_num_envs % world_size != 0:
+            raise ValueError(
+                f"{path}.envs hold {total_num_envs} envs in total, which must be "
+                f"divisible by the {world_size} env workers."
+            )
+        envs_per_rank = total_num_envs // world_size
+        specs = []
+        first_rank = 0
+        for name, env_cfg in envs.items():
+            if env_cfg.total_num_envs % envs_per_rank != 0:
+                raise ValueError(
+                    f"{path}.envs.{name}.total_num_envs must be a multiple of "
+                    f"{envs_per_rank}, the number of envs each of the {world_size} "
+                    f"env workers hosts, got {env_cfg.total_num_envs}. Each worker "
+                    "hosts one env, so give every env a whole number of workers "
+                    "(several workers can share a GPU, e.g. 'env: 0:0-1')."
+                )
+            width = env_cfg.total_num_envs // envs_per_rank
+            specs.append(EnvSpec(name, env_cfg, range(first_rank, first_rank + width)))
+            first_rank += width
+        return specs
+
     def _check_envs(self, mode_cfg: DictConfig) -> dict[str, DictConfig]:
         path = self._path
         stray = [key for key in mode_cfg.keys() if key not in self.MODE_FIELDS]
@@ -358,6 +364,7 @@ class EnvLayout:
                 raise ValueError(
                     f"{path}.envs.{name} must be an env config with env_type."
                 )
+            self.reject_removed_interpreter(env_cfg, f"{path}.{self.ENVS_KEY}.{name}")
             total_num_envs = env_cfg.get("total_num_envs")
             if not isinstance(total_num_envs, int) or total_num_envs <= 0:
                 raise ValueError(
@@ -365,3 +372,15 @@ class EnvLayout:
                     f"got {total_num_envs!r}."
                 )
         return dict(envs.items())
+
+    @staticmethod
+    def reject_removed_interpreter(env_cfg: Any, path: str) -> None:
+        if (
+            isinstance(env_cfg, (dict, DictConfig))
+            and env_cfg.get("python_interpreter_path") is not None
+        ):
+            raise ValueError(
+                f"{path}.python_interpreter_path has been removed. Set "
+                f"'{path}.python' directly to the interpreter path, or install "
+                "the environment with 'rlinf env install <name> --dir <dir>'."
+            )

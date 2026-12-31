@@ -19,6 +19,7 @@ infer_benchmark() {
         behavior_*|behavior-* ) echo "behavior" ;;
         libero_*|libero-* ) echo "libero" ;;
         robotwin_*|robotwin-* ) echo "robotwin" ;;
+        rmbench_*|rmbench-* ) echo "rmbench" ;;
         robodojo_*|robodojo-* ) echo "robodojo" ;;
         realworld_*|realworld-* ) echo "realworld" ;;
         maniskill_*|maniskill-* ) echo "maniskill" ;;
@@ -59,7 +60,7 @@ run_eval_cmd() {
     fi
 
     echo "${cmd[*]}" | tee "${log_file}"
-    "${cmd[@]}" 2>&1 | tee -a "${log_file}"
+    "${cmd[@]}" 2>&1 | tee -i -a "${log_file}"
 }
 
 run_mani_ood_eval() {

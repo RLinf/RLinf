@@ -1,0 +1,59 @@
+name: MPS End-to-End Tests
+
+on:
+  workflow_call:
+
+jobs:
+  maniskill-ppo-mlp-mps:
+    runs-on: embodied
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env maniskill_libero
+
+      - name: Tune ManiSkill PPO MLP quotas
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          .venv/bin/python toolkits/auto_mps_tuning/tuning.py \
+            --warmup-windows 1 --measure-windows 1 --window-chunks 2 \
+            --validation-warmup-windows 1 --validation-windows 1 \
+            --min-percentage 90 --max-trials 3 \
+            --config-path tests/e2e_tests/embodied --config-name maniskill_ppo_mlp_mps \
+            runner.logger.log_path=../results
+
+      - name: Train against a private MPS service
+        timeout-minutes: 10
+        run: |
+          unset PYTHONPATH
+          export RAY_ADDRESS=local
+          set -o pipefail
+          mps=toolkits/auto_mps_tuning/nvidia_mps.py
+          name="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          settings=$(.venv/bin/python "$mps" start --gpus 0 --name "$name")
+          stop_mps() {
+            # Ray workers may take a few seconds to release their CUDA contexts.
+            for attempt in 1 2 3 4 5; do
+              .venv/bin/python "$mps" stop --name "$name" && return 0
+              sleep 1
+            done
+            .venv/bin/python "$mps" stop --name "$name"
+          }
+          trap stop_mps EXIT
+          RLINF_TEST_MPS_PIPE=$(echo "$settings" | awk '/pipe_directory:/ {print $2}')
+          export RLINF_TEST_MPS_PIPE
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
+          .venv/bin/python "$mps" status --name "$name" | grep -q ACTIVE
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results

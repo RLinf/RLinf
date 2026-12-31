@@ -38,7 +38,7 @@ Reinforcement learning recipes for multi-turn tool use, multi-agent coordination
 
 .. tip::
 
-   **Integrating your own agent?** See :doc:`Add an Agent </rst_source/extending/agents/index>` to build a white-box agent inside RLinf or connect an existing black-box agent over the OpenAI API.
+   **How multi-turn agent training fits together:** See :doc:`Session Server Architecture </rst_source/concepts/session_server_architecture>` for the shared control-plane and data-plane flow, or :doc:`Add an Agent </rst_source/extending/agents/index>` to build a white-box or OpenAI API black-box agent.
 
 .. toctree::
    :hidden:

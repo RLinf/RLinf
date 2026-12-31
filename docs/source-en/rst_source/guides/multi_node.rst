@@ -182,13 +182,13 @@ Step 5: Launch RLinf Training
 .. code-block:: bash
 
    cd <RLinf repo root>
-   bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+   rlinf train libero_spatial_ppo_openpi
 
 Reasoning example:
 
 .. code-block:: bash
 
-   bash examples/reasoning/run_main_grpo_math.sh qwen2.5-1.5b-grpo-megatron
+   rlinf train qwen2.5-1.5b-grpo-megatron
 
 Before launching, confirm the head node:
 

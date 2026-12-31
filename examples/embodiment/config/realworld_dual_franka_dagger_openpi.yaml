@@ -2,7 +2,7 @@ defaults:
   - env/realworld_dual_franka_tcp_rot6d@env.train
   - env/realworld_dual_franka_tcp_rot6d@env.eval
   - model/pi0_5@actor.model
-  - hybrid_engines/fsdp@actor.fsdp_config
+  - hybrid_engines/openpi_fsdp@actor.fsdp_config
   - weight_syncer/patch_syncer@weight_syncer
   - override hydra/job_logging: stdout
 
@@ -183,7 +183,7 @@ rollout:
     # SFT ckpt expected layout:
     #   <model_path>/actor/model_state_dict/full_weights.pt
     #   <model_path>/<openpi_data.repo_id>/norm_stats.json
-    precision: ${actor.model.precision}
+    precision: null
 
 actor:
   group_name: "ActorGroup"
@@ -195,11 +195,12 @@ actor:
 
   model:
     model_path: MODEL_PATH  # Replace: node-0 path to DEPLOY_CKPT/global_step_<N>/
-    precision: null
+    precision: fp32
     num_action_chunks: 20
     action_dim: 20
     add_value_head: False
     openpi:
+      embed_dtype: bf16
       task: dagger
       config_name: "pi05_dualfranka_tcp_rot6d"
       train_expert_only: False
@@ -216,7 +217,7 @@ actor:
     adam_eps: 1.0e-08
     weight_decay: 1.0e-10
     clip_grad: 4.0
-    warmup_style: "cosine"
+    lr_scheduler: "constant"
     lr_warmup_steps: 20
     total_training_steps: 1000
 
@@ -226,9 +227,9 @@ actor:
     use_orig_params: True
     gradient_checkpointing: False
     mixed_precision:
-      param_dtype: ${actor.model.precision}
-      reduce_dtype: ${actor.model.precision}
-      buffer_dtype: ${actor.model.precision}
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: fp32
 
 reward:
   use_reward_model: False
