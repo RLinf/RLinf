@@ -1426,3 +1426,82 @@ def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(
     )
     assert save_pretrained_called is False
     assert (out_embodied / "model.safetensors.index.json").is_file()
+
+    # 4. Composite VLM where tie_word_embeddings=True lives only on text_config
+    #    (top-level config.tie_word_embeddings=False) still re-ties after assign=True
+    #    both when lm_head.weight is present (deduplicated on save) and when omitted.
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class _CompositeVLMConfig(PretrainedConfig):
+        model_type = "tiny_composite_vlm"
+
+        def __init__(self, **kwargs):
+            super().__init__(tie_word_embeddings=False, **kwargs)
+            self.text_config = PretrainedConfig(tie_word_embeddings=True)
+
+    class _CompositeVLM(PreTrainedModel):
+        config_class = _CompositeVLMConfig
+        _tied_weights_keys = ["lm_head.weight"]
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.embed_tokens = torch.nn.Embedding(16, 8)
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+            self.post_init()
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def tie_weights(self):
+            if self.config.text_config.tie_word_embeddings:
+                self._tie_or_clone_weights(self.lm_head, self.embed_tokens)
+
+    comp_dir = tmp_path / "src_comp_vlm"
+    comp_dir.mkdir()
+    comp_cfg = _CompositeVLMConfig()
+    comp_ref = _CompositeVLM(comp_cfg)
+    assert comp_cfg.tie_word_embeddings is False
+    assert comp_ref.lm_head.weight.data_ptr() == comp_ref.embed_tokens.weight.data_ptr()
+
+    comp_sd = {
+        "embed_tokens.weight": torch.full((16, 8), 0.75, dtype=torch.bfloat16),
+        "lm_head.weight": torch.full((16, 8), 0.75, dtype=torch.bfloat16),
+    }
+    comp_model_full = _CompositeVLM(comp_cfg)
+    _load_checkpoint_state_dict(
+        comp_model_full, comp_sd, strict=True, preserve_dtypes=True
+    )
+    assert (
+        comp_model_full.lm_head.weight.data_ptr()
+        == comp_model_full.embed_tokens.weight.data_ptr()
+    )
+    out_comp = tmp_path / "out_comp"
+    _save_hf_checkpoint(
+        comp_model_full,
+        OmegaConf.create({"model_path": str(comp_dir), "precision": "bf16"}),
+        OmegaConf.create({"convertor": {"torch_dtype": None}}),
+        str(out_comp),
+        use_hf_save_pretrained=True,
+    )
+    comp_saved = _read_exported_tensors(out_comp)
+    assert "embed_tokens.weight" in comp_saved and "lm_head.weight" not in comp_saved
+
+    # When strict=False and lm_head.weight is omitted, tie_weights() restores the
+    # loaded embed_tokens weight instead of leaving skeleton random weights.
+    comp_model_partial = _CompositeVLM(comp_cfg)
+    _load_checkpoint_state_dict(
+        comp_model_partial,
+        {"embed_tokens.weight": comp_sd["embed_tokens.weight"]},
+        strict=False,
+        preserve_dtypes=True,
+    )
+    assert (
+        comp_model_partial.lm_head.weight.data_ptr()
+        == comp_model_partial.embed_tokens.weight.data_ptr()
+    )
+    assert torch.equal(
+        comp_model_partial.lm_head.weight, comp_sd["embed_tokens.weight"]
+    )

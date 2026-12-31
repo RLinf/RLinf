@@ -310,8 +310,10 @@ def _load_checkpoint_state_dict(
         missing_keys, unexpected_keys = model.load_state_dict(
             model_dict, strict=strict, assign=True
         )
-        if getattr(model.config, "tie_word_embeddings", False):
-            model.tie_weights()
+        # PreTrainedModel.tie_weights() inspects both top-level and composite
+        # sub-configs (e.g. text_config.tie_word_embeddings) and is a no-op
+        # when weights are untied.
+        model.tie_weights()
         return missing_keys, unexpected_keys
     return model.load_state_dict(model_dict, strict=strict)
 

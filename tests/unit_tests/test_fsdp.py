@@ -11568,3 +11568,55 @@ def test_fp32_head_dedicated_inference_and_entropy_skip(monkeypatch):
     assert ent_none is None and lp_only.shape == (2,)
     lp_only.sum().backward()
     assert tiny.lm_head.weight.grad is not None
+
+
+@pytest.mark.cpu_only
+def test_default_no_split_module_names_handles_composite_vlms():
+    from types import SimpleNamespace
+
+    from rlinf.hybrid_engines.fsdp.utils import _default_no_split_module_names
+
+    # 1. Empty language_model._no_split_modules with non-empty visual falls back
+    #    to top-level _no_split_modules and deduplicates merged visual entries.
+    vlm_fallback = SimpleNamespace(
+        language_model=SimpleNamespace(_no_split_modules=None),
+        visual=SimpleNamespace(_no_split_modules=["VisBlock"]),
+        _no_split_modules=["LLMBlock", "VisBlock"],
+    )
+    assert _default_no_split_module_names(vlm_fallback) == ["LLMBlock", "VisBlock"]
+
+    # 2. Shared visual block names across language_model and visual are deduplicated
+    #    without mutating language_model._no_split_modules in place.
+    lm_list = ["Qwen2_5_VLDecoderLayer", "Qwen2_5_VLVisionBlock"]
+    vlm_dedup = SimpleNamespace(
+        language_model=SimpleNamespace(_no_split_modules=lm_list),
+        visual=SimpleNamespace(_no_split_modules=["Qwen2_5_VLVisionBlock"]),
+        _no_split_modules=["Qwen2_5_VLDecoderLayer", "Qwen2_5_VLVisionBlock"],
+    )
+    assert _default_no_split_module_names(vlm_dedup) == [
+        "Qwen2_5_VLDecoderLayer",
+        "Qwen2_5_VLVisionBlock",
+    ]
+    assert lm_list == ["Qwen2_5_VLDecoderLayer", "Qwen2_5_VLVisionBlock"]
+
+    # 3. Standard non-empty language_model + visual merges without pulling unrelated
+    #    top-level entries, and all-empty returns None.
+    vlm_split = SimpleNamespace(
+        language_model=SimpleNamespace(_no_split_modules=["TextLayer"]),
+        visual=SimpleNamespace(_no_split_modules=["VisionBlock"]),
+        _no_split_modules=["TopOnly"],
+    )
+    assert _default_no_split_module_names(vlm_split) == ["TextLayer", "VisionBlock"]
+    assert (
+        _default_no_split_module_names(
+            SimpleNamespace(
+                language_model=SimpleNamespace(_no_split_modules=None),
+                visual=SimpleNamespace(_no_split_modules=None),
+                _no_split_modules=None,
+            )
+        )
+        is None
+    )
+    assert _default_no_split_module_names(
+        SimpleNamespace(_no_split_modules=["DecoderLayer", "DecoderLayer"])
+    ) == ["DecoderLayer"]

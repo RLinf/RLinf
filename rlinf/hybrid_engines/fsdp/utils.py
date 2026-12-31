@@ -245,19 +245,21 @@ def _pi0_fast_dtype_auto_wrap_policy(
 
 
 def _default_no_split_module_names(module: torch.nn.Module) -> Optional[list[str]]:
-    """Return HF module class names FSDP should wrap as single units."""
-    if hasattr(module, "language_model"):
-        names = list(getattr(module.language_model, "_no_split_modules", None) or [])
+    """Return deduplicated HF module class names FSDP should wrap as single units."""
+    names: list[str] = []
+    language_model = getattr(module, "language_model", None)
+    if language_model is not None:
+        lm_names = getattr(language_model, "_no_split_modules", None) or ()
+        if lm_names:
+            names.extend(lm_names)
+        else:
+            names.extend(getattr(module, "_no_split_modules", None) or ())
         visual = getattr(module, "visual", None)
         if visual is not None:
-            names.extend(getattr(visual, "_no_split_modules", None) or [])
-        if names:
-            return names
-
-    names = getattr(module, "_no_split_modules", None)
-    if names:
-        return list(names)
-    return None
+            names.extend(getattr(visual, "_no_split_modules", None) or ())
+    else:
+        names.extend(getattr(module, "_no_split_modules", None) or ())
+    return list(dict.fromkeys(names)) or None
 
 
 def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
