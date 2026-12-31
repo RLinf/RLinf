@@ -11040,16 +11040,30 @@ def test_fp32_head_skips_entropy_backward_and_aligns_empty_input_dtype(monkeypat
 
 
 @pytest.mark.cpu_only
-def test_f16_config_boundary_validation():
+def test_fp32_head_offload_sync_and_grpo_config_validation(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
     from omegaconf import OmegaConf
 
+    from rlinf.algorithms.advantages import (
+        compute_grpo_advantages,
+        compute_grpo_turn_advantages,
+        compute_grpo_video_advantages,
+    )
     from rlinf.config import (
+        _validate_activation_cpu_offload_scope,
         _validate_grpo_std_floor,
         _validate_sync_fp32_modules_cfg,
+        _validate_use_fp32_head,
+        validate_embodied_sglang_weight_sync_cfg,
         validate_fsdp_cfg,
+        validate_megatron_cfg,
     )
+    from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 
-    # sync_fp32_modules is rejected for non-sglang rollout backends and Megatron actors.
+    # 1. sync_fp32_modules is rejected for non-sglang rollout backends, Megatron actors,
+    #    and embodied SGLang configs using weight_syncer (patch sync).
     _validate_sync_fp32_modules_cfg(
         OmegaConf.create(
             {"rollout_backend": "sglang", "sync_fp32_modules": ["visual", "A_log"]}
@@ -11071,25 +11085,215 @@ def test_f16_config_boundary_validation():
             ),
             OmegaConf.create({"training_backend": "megatron"}),
         )
-
-    # use_fp32_head=True is rejected when allow_fp32_head=False (critic/embodied/sft/offline).
-    with pytest.raises(ValueError, match="reasoning/agentic actor"):
-        validate_fsdp_cfg(
+    with pytest.raises(ValueError, match="weight_syncer"):
+        validate_embodied_sglang_weight_sync_cfg(
             OmegaConf.create(
                 {
-                    "use_fp32_head": True,
-                    "fsdp_config": {
-                        "strategy": "fsdp2",
-                        "mixed_precision": {"param_dtype": "bf16"},
+                    "weight_syncer": {"type": "patch"},
+                    "rollout": {
+                        "sync_fp32_modules": ["visual"],
+                        "sglang": {"server": {}},
                     },
                 }
-            ),
-            allow_fp32_head=False,
+            )
         )
 
-    # algorithm.grpo_std_floor validates finite non-negative numbers or None at config load.
+    # 2. use_fp32_head is validated across both FSDP and Megatron backends (actor & critic).
+    with pytest.raises(ValueError, match="FSDP2 reasoning/agentic"):
+        _validate_use_fp32_head(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "embodied"},
+                    "actor": {
+                        "training_backend": "fsdp",
+                        "use_fp32_head": True,
+                        "fsdp_config": {"strategy": "fsdp2"},
+                    },
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="megatron"):
+        validate_megatron_cfg(OmegaConf.create({"use_fp32_head": True}))
+    with pytest.raises(ValueError, match="FSDP2 reasoning/agentic"):
+        _validate_use_fp32_head(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "actor": {
+                        "training_backend": "megatron",
+                        "use_fp32_head": True,
+                    },
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="critic"):
+        _validate_use_fp32_head(
+            OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning"},
+                    "actor": {"training_backend": "megatron"},
+                    "critic": {"training_backend": "megatron", "use_fp32_head": True},
+                }
+            )
+        )
+
+    # 3. activation_cpu_offload* options fail fast on invalid types/values and unsupported workers.
+    def _offload_cfg(**extra: object):
+        return OmegaConf.create(
+            {
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {"param_dtype": "bf16"},
+                    **extra,
+                }
+            }
+        )
+
+    validate_fsdp_cfg(
+        _offload_cfg(
+            activation_cpu_offload=True,
+            activation_cpu_offload_pin_memory=True,
+            activation_cpu_offload_gpu_limit_gb=10.0,
+            activation_cpu_offload_pinned_pool_gb=32.0,
+        )
+    )
+    _validate_activation_cpu_offload_scope(
+        OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "actor": {
+                    "training_backend": "fsdp",
+                    "fsdp_config": {"activation_cpu_offload": True},
+                },
+            }
+        )
+    )
+    for bad_scope_cfg in (
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {
+                "training_backend": "fsdp",
+                "fsdp_config": {"activation_cpu_offload": True},
+            },
+        },
+        {
+            "runner": {"task_type": "sft"},
+            "actor": {
+                "training_backend": "fsdp",
+                "fsdp_config": {"activation_cpu_offload": True},
+            },
+        },
+        {
+            "runner": {"task_type": "reasoning"},
+            "actor": {
+                "training_backend": "megatron",
+                "fsdp_config": {"activation_cpu_offload": True},
+            },
+        },
+        {
+            "runner": {"task_type": "reasoning"},
+            "actor": {"training_backend": "fsdp"},
+            "critic": {
+                "training_backend": "fsdp",
+                "fsdp_config": {"activation_cpu_offload": True},
+            },
+        },
+    ):
+        with pytest.raises(ValueError, match="activation_cpu_offload=True"):
+            _validate_activation_cpu_offload_scope(OmegaConf.create(bad_scope_cfg))
+    for bad_kwargs in (
+        {"activation_cpu_offload": "false"},
+        {"activation_cpu_offload_pin_memory": "true"},
+        {"activation_cpu_offload_gpu_limit_gb": None},
+        {"activation_cpu_offload_gpu_limit_gb": -1.0},
+        {"activation_cpu_offload_gpu_limit_gb": float("nan")},
+        {"activation_cpu_offload_gpu_limit_gb": float("inf")},
+        {"activation_cpu_offload_gpu_limit_gb": True},
+        {"activation_cpu_offload_pinned_pool_gb": -1.0},
+        {"activation_cpu_offload_pinned_pool_gb": float("nan")},
+        {"activation_cpu_offload_pinned_pool_gb": float("inf")},
+        {"activation_cpu_offload_pinned_pool_gb": False},
+    ):
+        with pytest.raises(ValueError, match="activation_cpu_offload"):
+            validate_fsdp_cfg(_offload_cfg(**bad_kwargs))
+
+    # 4. algorithm.grpo_std_floor validates finite non-negative numbers and applies to grpo_video.
     for ok_val in (None, 0, 0.0, 0.1):
         _validate_grpo_std_floor(OmegaConf.create({"grpo_std_floor": ok_val}))
     for bad_val in (-0.1, True, False, float("nan"), float("inf"), "0.1"):
         with pytest.raises(ValueError, match="grpo_std_floor"):
             _validate_grpo_std_floor(OmegaConf.create({"grpo_std_floor": bad_val}))
+
+    video_rewards = torch.tensor([[0.0, 0.01, 0.0, 0.0]], dtype=torch.float32)
+    video_mask = torch.ones_like(video_rewards)
+    v_unfloored, _ = compute_grpo_video_advantages(
+        video_rewards, video_mask, group_size=4, advantage_mode="frame"
+    )
+    v_floored, _ = compute_grpo_video_advantages(
+        video_rewards,
+        video_mask,
+        group_size=4,
+        advantage_mode="frame",
+        grpo_std_floor=0.1,
+    )
+    assert v_floored.abs().max() < v_unfloored.abs().max() * 0.1
+    with pytest.raises(ValueError, match="grpo_std_floor"):
+        compute_grpo_advantages(
+            torch.zeros(4), torch.ones(1, 4), group_size=4, grpo_std_floor=float("nan")
+        )
+    with pytest.raises(ValueError, match="grpo_std_floor"):
+        compute_grpo_turn_advantages(
+            torch.zeros(4),
+            group_size=4,
+            idx_to_traj=[0, 1, 2, 3],
+            grpo_std_floor=float("nan"),
+        )
+
+    # 5. Empty batch_indices zero_anchor uses sum(dtype=float32) without full .float() upcast,
+    #    and guards frozen lm_head.weight (requires_grad=False).
+    class _EmptyBatchLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(16, 8, dtype=torch.bfloat16)
+            self.lm_head = nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+            self.config = SimpleNamespace()
+
+        def get_output_embeddings(self) -> nn.Module:
+            return self.lm_head
+
+        def forward(self, input_ids: torch.Tensor, use_cache: bool = False):
+            del use_cache
+            return SimpleNamespace(logits=self.lm_head(self.embed(input_ids)))
+
+    orig_float = torch.Tensor.float
+    float_called_on_large: list[tuple[int, ...]] = []
+
+    def _forbid_full_float(self: torch.Tensor, *args, **kwargs):
+        if self.dtype == torch.bfloat16 and self.numel() >= 32:
+            float_called_on_large.append(tuple(self.shape))
+        return orig_float(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "float", _forbid_full_float)
+    for freeze_head in (False, True):
+        m = _EmptyBatchLM()
+        m.lm_head.weight.requires_grad_(not freeze_head)
+        lp, ent, _ = forward_chunked_fp32_head(
+            m,
+            {"input_ids": torch.randint(0, 16, (2, 4))},
+            batch_indices=torch.empty(0, dtype=torch.long),
+            predict_positions=torch.empty(0, dtype=torch.long),
+            target_ids=torch.empty(0, dtype=torch.long),
+            temperature=1.0,
+            amp_context=nullcontext(),
+            calculate_entropy=True,
+        )
+        assert lp.shape == (0,) and ent is not None and ent.shape == (0,)
+        (lp.sum() + ent.sum()).backward()
+        assert m.embed.weight.grad is not None
+        assert torch.count_nonzero(m.embed.weight.grad) == 0
+        if freeze_head:
+            assert m.lm_head.weight.grad is None
+        else:
+            assert m.lm_head.weight.grad is not None
+            assert torch.count_nonzero(m.lm_head.weight.grad) == 0
+    assert float_called_on_large == []

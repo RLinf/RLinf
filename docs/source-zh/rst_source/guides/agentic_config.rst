@@ -164,7 +164,7 @@ rollout
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
    * - ``rollout.sync_fp32_modules``
-     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数），仅支持 ``rollout.rollout_backend: sglang`` 且 ``actor.training_backend: fsdp``。
+     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数），仅支持 ``rollout.rollout_backend: sglang``、``actor.training_backend: fsdp`` 且未配置 ``weight_syncer`` 时使用。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -685,7 +685,7 @@ actor
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2：前向后重新分片参数以节省显存。
    * - ``actor.fsdp_config.activation_cpu_offload``
-     - 布尔值，默认 ``false``。在 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（适用于超长多模态序列；内部默认最小卸载张量阈值为 1 MiB、单个 slab 上限为 4 GiB）。
+     - 布尔值，默认 ``false``。在 FSDP 推理/智能体 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（critic、具身、SFT 与离线配置不可启用；内部默认最小卸载张量阈值为 1 MiB、单个 slab 上限为 4 GiB）。
    * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
      - 布尔值，默认 ``true``。启用 ``activation_cpu_offload`` 时使用可复用的固定内存（pinned）主机 slab 池。
    * - ``actor.fsdp_config.activation_cpu_offload_gpu_limit_gb``

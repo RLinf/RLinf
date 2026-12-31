@@ -180,8 +180,8 @@ rollout
        actor to an SGLang rollout engine (for example ``["visual", "A_log"]`` to
        preserve VLM vision towers and Mamba/GDN ``A_log`` decay parameters).
        Matches full HF parameter names (so leaf parameters such as ``A_log``
-       are supported). Supported only when ``rollout.rollout_backend: sglang``
-       and ``actor.training_backend: fsdp``.
+       are supported). Supported only when ``rollout.rollout_backend: sglang``,
+       ``actor.training_backend: fsdp``, and ``weight_syncer`` is unset.
 
 **SGLang backend (``rollout.sglang``):**
 
@@ -714,9 +714,10 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - FSDP2: re-shard parameters after the forward pass to save GPU memory.
    * - ``actor.fsdp_config.activation_cpu_offload``
      - Boolean, default ``false``. Offload large saved forward activations to a
-       pinned host slab pool during actor forward/backward passes (useful for
-       very long multimodal sequences; internal defaults use a 1 MiB minimum
-       tensor threshold and 4 GiB slab cap).
+       pinned host slab pool during FSDP reasoning/agentic actor
+       forward/backward passes (rejected on critic, embodied, SFT, and offline
+       configs; internal defaults use a 1 MiB minimum tensor threshold and 4 GiB
+       slab cap).
    * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
      - Boolean, default ``true``. Back offloaded activations with a reusable
        pinned host slab pool when ``activation_cpu_offload`` is enabled.

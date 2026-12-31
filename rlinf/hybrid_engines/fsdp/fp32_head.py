@@ -389,12 +389,18 @@ def forward_chunked_fp32_head(
                 if torch.is_grad_enabled() and (
                     hidden.requires_grad or lm_weight.requires_grad
                 ):
-                    # Keep both backbone hidden states and lm_head.weight in the
-                    # autograd graph so all-masked / DP-padded rows still run
+                    # Keep active tensors in the autograd graph without allocating
+                    # full FP32 copies so all-masked / DP-padded rows still run
                     # backward() with exact zero grads and trigger FSDP2 hooks.
-                    zero_anchor = (
-                        hidden.float().sum() * 0.0 + lm_weight.float().sum() * 0.0
-                    )
+                    zero_anchor = packed.new_zeros(())
+                    if hidden.requires_grad:
+                        zero_anchor = (
+                            zero_anchor + hidden.sum(dtype=torch.float32) * 0.0
+                        )
+                    if lm_weight.requires_grad:
+                        zero_anchor = (
+                            zero_anchor + lm_weight.sum(dtype=torch.float32) * 0.0
+                        )
                     packed = packed + zero_anchor
                 return packed
 
@@ -426,9 +432,9 @@ def forward_chunked_fp32_head(
                 and hidden.requires_grad
             ):
                 dummy_anchor = (
-                    hidden[dummy_hidden_slice[0], dummy_hidden_slice[1], :]
-                    .float()
-                    .sum()
+                    hidden[dummy_hidden_slice[0], dummy_hidden_slice[1], :].sum(
+                        dtype=torch.float32
+                    )
                     * 0.0
                 )
                 sel_lp = sel_lp + dummy_anchor

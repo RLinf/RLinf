@@ -1342,7 +1342,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.cfg.algorithm.entropy_bonus > 0
             or self.cfg.algorithm.get("log_entropy_metrics", False)
         )
-        with self.amp_context, self._activation_offload_context():
+        with self.amp_context:
             output_dict = self.model(
                 forward_inputs=forward_inputs,
                 compute_logprobs=True,

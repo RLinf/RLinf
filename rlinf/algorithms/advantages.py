@@ -14,7 +14,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+import math
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -343,6 +344,36 @@ def compute_gae_dynamic_advantages_and_returns(
     )
 
 
+def _resolve_grpo_std_floor(
+    raw_floor: Any = None,
+    *,
+    kwargs: Optional[dict[str, Any]] = None,
+) -> float:
+    """Validate and resolve optional GRPO reward-std lower bound."""
+    if raw_floor is None and kwargs is not None:
+        if "grpo_std_floor" in kwargs:
+            raw_floor = kwargs["grpo_std_floor"]
+        else:
+            algorithm_cfg = kwargs.get("algorithm_cfg")
+            raw_floor = (
+                algorithm_cfg.get("grpo_std_floor")
+                if algorithm_cfg is not None
+                else None
+            )
+    if raw_floor is None:
+        return 0.0
+    if isinstance(raw_floor, bool) or not isinstance(raw_floor, (int, float)):
+        raise ValueError(
+            f"grpo_std_floor must be a finite non-negative number, got {raw_floor!r}"
+        )
+    std_floor = float(raw_floor)
+    if not math.isfinite(std_floor) or std_floor < 0.0:
+        raise ValueError(
+            f"grpo_std_floor must be finite and non-negative, got {raw_floor!r}"
+        )
+    return std_floor
+
+
 @register_advantage(
     "grpo", dynamic=True, supports_dense=True, requires_group_baseline=True
 )
@@ -371,16 +402,7 @@ def compute_grpo_advantages(
     Returns:
         Tuple of ``(advantages, None)``.
     """
-    if "grpo_std_floor" in kwargs:
-        raw_floor = kwargs["grpo_std_floor"]
-    else:
-        algorithm_cfg = kwargs.get("algorithm_cfg")
-        raw_floor = (
-            algorithm_cfg.get("grpo_std_floor") if algorithm_cfg is not None else None
-        )
-    std_floor = 0.0 if raw_floor is None else float(raw_floor)
-    if std_floor < 0.0:
-        raise ValueError(f"grpo_std_floor must be non-negative, got {std_floor}")
+    std_floor = _resolve_grpo_std_floor(kwargs=kwargs)
 
     if isinstance(loss_mask, list):
         if not loss_mask:
@@ -461,7 +483,13 @@ def compute_grpo_video_advantages(
         grouped_reward_std = grouped_rewards.std(dim=(0, 2), keepdim=True)
     else:
         raise ValueError(f"Unsupported grpo_video advantage_mode: {advantage_mode}")
-    advantages = (grouped_rewards - grouped_reward_mean) / (grouped_reward_std + 1e-6)
+    std_floor = _resolve_grpo_std_floor(kwargs=kwargs)
+    denom = (
+        grouped_reward_std.clamp_min(std_floor)
+        if std_floor > 0.0
+        else grouped_reward_std
+    )
+    advantages = (grouped_rewards - grouped_reward_mean) / (denom + 1e-6)
     advantages = advantages.reshape(num_steps, batch_size)
     return advantages * loss_mask, None
 
@@ -474,9 +502,7 @@ def compute_grpo_turn_advantages(
     grpo_std_floor: float = 0.0,
 ) -> torch.Tensor:
     """Normalize turn rewards within complete question groups."""
-    std_floor = 0.0 if grpo_std_floor is None else float(grpo_std_floor)
-    if std_floor < 0.0:
-        raise ValueError(f"grpo_std_floor must be non-negative, got {std_floor}")
+    std_floor = _resolve_grpo_std_floor(grpo_std_floor)
     num_sequence = len(idx_to_traj)
 
     rewards_flat = rewards.reshape(-1)

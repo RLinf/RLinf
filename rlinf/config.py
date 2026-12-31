@@ -816,7 +816,129 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
-def validate_fsdp_cfg(cfg: DictConfig, *, allow_fp32_head: bool = True) -> DictConfig:
+def _validate_use_fp32_head(cfg: DictConfig) -> None:
+    """Validate ``actor.use_fp32_head`` and ``critic.use_fp32_head`` across backends."""
+    actor_cfg = cfg.get("actor", None)
+    if actor_cfg is not None:
+        raw_actor = actor_cfg.get("use_fp32_head", False)
+        if not isinstance(raw_actor, bool):
+            raise ValueError(
+                f"actor.use_fp32_head must be a boolean, got {raw_actor!r}."
+            )
+        if raw_actor:
+            task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+            training_backend = actor_cfg.get("training_backend", None)
+            strategy = OmegaConf.select(actor_cfg, "fsdp_config.strategy", default=None)
+            if (
+                training_backend != "fsdp"
+                or strategy != "fsdp2"
+                or task_type not in ("reasoning", "coding_online_rl")
+            ):
+                raise ValueError(
+                    "actor.use_fp32_head=True is only supported for FSDP2 "
+                    "reasoning/agentic actor configs, got "
+                    f"training_backend={training_backend!r}, "
+                    f"strategy={strategy!r}, task_type={task_type!r}."
+                )
+
+    critic_cfg = cfg.get("critic", None)
+    if critic_cfg is not None:
+        raw_critic = critic_cfg.get("use_fp32_head", False)
+        if not isinstance(raw_critic, bool):
+            raise ValueError(
+                f"critic.use_fp32_head must be a boolean, got {raw_critic!r}."
+            )
+        if raw_critic:
+            raise ValueError(
+                "critic.use_fp32_head=True is not supported for critic models."
+            )
+
+
+def _validate_activation_cpu_offload_cfg(fsdp_cfg: DictConfig) -> None:
+    """Validate ``fsdp_config.activation_cpu_offload*`` keys at config load."""
+    enabled = fsdp_cfg.get("activation_cpu_offload", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"fsdp_config.activation_cpu_offload must be a boolean, got {enabled!r}."
+        )
+
+    pin_memory = fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+    if not isinstance(pin_memory, bool):
+        raise ValueError(
+            "fsdp_config.activation_cpu_offload_pin_memory must be a boolean, "
+            f"got {pin_memory!r}."
+        )
+
+    if "activation_cpu_offload_gpu_limit_gb" in fsdp_cfg:
+        raw_gpu_limit = fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb")
+        if (
+            isinstance(raw_gpu_limit, bool)
+            or not isinstance(raw_gpu_limit, (int, float))
+            or not math.isfinite(float(raw_gpu_limit))
+            or float(raw_gpu_limit) < 0.0
+        ):
+            raise ValueError(
+                "fsdp_config.activation_cpu_offload_gpu_limit_gb must be a finite "
+                f"non-negative number, got {raw_gpu_limit!r}."
+            )
+
+    raw_pinned_pool = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+    if raw_pinned_pool is not None and (
+        isinstance(raw_pinned_pool, bool)
+        or not isinstance(raw_pinned_pool, (int, float))
+        or not math.isfinite(float(raw_pinned_pool))
+        or float(raw_pinned_pool) < 0.0
+    ):
+        raise ValueError(
+            "fsdp_config.activation_cpu_offload_pinned_pool_gb must be a finite "
+            f"non-negative number or None, got {raw_pinned_pool!r}."
+        )
+
+
+def _validate_activation_cpu_offload_scope(cfg: DictConfig) -> None:
+    """Restrict ``fsdp_config.activation_cpu_offload=True`` to supported FSDP actors."""
+    actor_cfg = cfg.get("actor", None)
+    if actor_cfg is not None:
+        actor_fsdp_cfg = actor_cfg.get("fsdp_config", None)
+        if actor_fsdp_cfg is not None:
+            enabled = actor_fsdp_cfg.get("activation_cpu_offload", False)
+            if not isinstance(enabled, bool):
+                raise ValueError(
+                    "actor.fsdp_config.activation_cpu_offload must be a boolean, "
+                    f"got {enabled!r}."
+                )
+            if enabled:
+                task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+                training_backend = actor_cfg.get("training_backend", None)
+                if training_backend != "fsdp" or task_type not in (
+                    "reasoning",
+                    "coding_online_rl",
+                ):
+                    raise ValueError(
+                        "actor.fsdp_config.activation_cpu_offload=True is only "
+                        "supported for FSDP reasoning/agentic actor configs, got "
+                        f"training_backend={training_backend!r}, "
+                        f"task_type={task_type!r}."
+                    )
+
+    critic_cfg = cfg.get("critic", None)
+    if critic_cfg is not None:
+        critic_fsdp_cfg = critic_cfg.get("fsdp_config", None)
+        if critic_fsdp_cfg is not None:
+            enabled = critic_fsdp_cfg.get("activation_cpu_offload", False)
+            if not isinstance(enabled, bool):
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload must be a boolean, "
+                    f"got {enabled!r}."
+                )
+            if enabled:
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload=True is not "
+                    "supported for critic models."
+                )
+
+
+def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
@@ -988,16 +1110,12 @@ def validate_fsdp_cfg(cfg: DictConfig, *, allow_fp32_head: bool = True) -> DictC
         use_fp32_head = cfg.get("use_fp32_head", False)
         if not isinstance(use_fp32_head, bool):
             raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
-        if use_fp32_head and not allow_fp32_head:
-            raise ValueError(
-                "use_fp32_head=True is only supported for FSDP2 reasoning/agentic "
-                "actor configs (not critic, embodied, SFT, or offline configs)."
-            )
         if use_fp32_head and cfg.fsdp_config.strategy != "fsdp2":
             raise ValueError(
                 "use_fp32_head=True requires fsdp_config.strategy='fsdp2', "
                 f"got {cfg.fsdp_config.strategy!r}."
             )
+        _validate_activation_cpu_offload_cfg(cfg.fsdp_config)
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
             low_precision = any(
@@ -1054,6 +1172,13 @@ def validate_fsdp_cfg(cfg: DictConfig, *, allow_fp32_head: bool = True) -> DictC
 def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
+    use_fp32_head = cfg.get("use_fp32_head", False)
+    if not isinstance(use_fp32_head, bool):
+        raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
+    if use_fp32_head:
+        raise ValueError(
+            "use_fp32_head=True is not supported with training_backend='megatron'."
+        )
     _validate_megatron_mtp_cfg(cfg)
     with open_dict(cfg):
         if cfg.model.get("model_type") == SupportedModel.QWEN3_5.value:
@@ -2149,6 +2274,14 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
     syncer = cfg.get("weight_syncer")
     if syncer is None:
         return
+    if normalize_fp32_modules(
+        cfg.rollout.get("sync_fp32_modules", None),
+        field_name="rollout.sync_fp32_modules",
+    ):
+        raise ValueError(
+            "rollout.sync_fp32_modules is not supported when weight_syncer is "
+            "configured (patch weight syncer already preserves receiver parameter dtypes)."
+        )
     if syncer.get("type") != "patch":
         raise ValueError("Embodied SGLang weight_syncer must have type='patch'")
     patch = syncer.get("patch") or {}
@@ -5361,6 +5494,8 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.runner.task_type!r}."
             )
     _validate_lm_head_chunk_size(cfg)
+    _validate_use_fp32_head(cfg)
+    _validate_activation_cpu_offload_scope(cfg)
     _validate_grpo_std_floor(cfg.get("algorithm", None))
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
@@ -5464,10 +5599,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
-        cfg.actor = validate_fsdp_cfg(
-            cfg.actor,
-            allow_fp32_head=cfg.runner.task_type in ("reasoning", "coding_online_rl"),
-        )
+        cfg.actor = validate_fsdp_cfg(cfg.actor)
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
@@ -5482,7 +5614,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 cfg.critic, cfg.rollout.model.model_path, hf_config=critic_hf_config
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
-            cfg.critic = validate_fsdp_cfg(cfg.critic, allow_fp32_head=False)
+            cfg.critic = validate_fsdp_cfg(cfg.critic)
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
