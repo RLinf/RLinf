@@ -9947,3 +9947,94 @@ def test_ur_rejects_invalid_camera_capture_settings(settings):
 
     with pytest.raises(ValueError, match="camera_"):
         UR5eConfig(node_rank=0, **settings)
+
+
+def test_dm1_flash_piperx_observation(tmp_path: Path) -> None:
+    import json
+
+    from PIL import Image
+
+    from toolkits.standalone_eval_scripts.dm1_flash.piperx_eval import load_observation
+
+    example = tmp_path / "examples" / "piperx"
+    example.mkdir(parents=True)
+    for name, color in (
+        ("head", (127, 127, 127)),
+        ("left", (96, 96, 128)),
+        ("right", (128, 96, 96)),
+    ):
+        Image.new("RGB", (640, 480), color).save(example / f"{name}.png")
+    left = [0, 0.82, -1.25, 0.17, 0.3, -0.15, 0.023]
+    right = [0.1, 0.92, -1.3, 0.14, 0.23, -0.1, 0.037]
+    states = example / "states.json"
+    states.write_text(json.dumps(left + right))
+
+    obs = load_observation(tmp_path)
+    assert obs["prompt"] == "pick up the blue block" and obs["seed"] == 42
+    assert obs["state_space"] == "joint"
+    np.testing.assert_array_equal(obs["state"], left + right)
+    images = obs["images"]
+    assert list(images) == ["head", "left_wrist", "right_wrist"]
+    assert all(
+        image.shape == (480, 640, 3) and image.dtype == np.uint8
+        for image in images.values()
+    )
+    np.testing.assert_array_equal(images["head"][0, 0], [127, 127, 127])
+    np.testing.assert_array_equal(images["left_wrist"][0, 0], [96, 96, 128])
+    np.testing.assert_array_equal(images["right_wrist"][0, 0], [128, 96, 96])
+
+    states.write_text(json.dumps(left + right[:-1] + [37]))
+    with pytest.raises(ValueError, match="metres"):
+        load_observation(tmp_path)
+
+
+def test_dm1_flash_piperx_tcp_targets() -> None:
+    from toolkits.standalone_eval_scripts.dm1_flash.piperx_eval import compare_actions
+
+    reference = np.zeros((50, 14), dtype=np.float32)
+    reference[:, 0] = 0.25
+    reference[:, 6] = 0.07
+    assert compare_actions(reference, reference.copy()) == 0
+    with pytest.raises(ValueError, match="left"):
+        compare_actions(reference, np.roll(reference, 7, axis=1))
+    with pytest.raises(ValueError, match="float32"):
+        compare_actions(reference, reference[:1])
+    actions = reference.copy()
+    actions[-1, -1] = 0.001
+    with pytest.raises(ValueError, match="1/700.*step 49, right opening"):
+        compare_actions(reference, actions)
+    actions[-1, -1] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        compare_actions(actions, actions)
+
+
+def test_dm1_flash_openpi_replay() -> None:
+    from toolkits.standalone_eval_scripts.dm1_flash.piperx_eval import replay
+
+    policy = mock.Mock()
+    policy.get_server_metadata.return_value = {
+        "action_horizon": 50,
+        "action_dim": 14,
+        "supported_modes": ["no_cot"],
+    }
+    obs = {"seed": 42}
+    reference = np.zeros((50, 14), dtype=np.float32)
+    error = {"type": "error"}
+    policy.infer.side_effect = [error, error, reference, reference]
+    assert replay(policy, obs, reference) == 0
+    assert policy.infer.call_args_list == [
+        mock.call({"seed": 42, "mode": "cot"}),
+        mock.call({"seed": 42, "enable_cot": True}),
+        mock.call(obs),
+        mock.call(obs),
+    ]
+
+    policy.infer.side_effect = [{"type": "error", "actions": reference}]
+    with pytest.raises(ValueError, match="without actions"):
+        replay(policy, obs, reference)
+    policy.infer.side_effect = [error, error, reference, reference + 1e-3]
+    with pytest.raises(ValueError, match="700/700"):
+        replay(policy, obs, reference)
+    policy.get_server_metadata.return_value["supported_modes"] = ["no_cot", "cot"]
+    with pytest.raises(ValueError, match="no_cot"):
+        replay(policy, obs, reference)

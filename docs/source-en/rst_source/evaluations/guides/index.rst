@@ -86,6 +86,18 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
 
       LIBERO-Spatial evaluation with SGLang serving for DreamZero WAN2.2-5B.
 
+Standalone Evaluation
+---------------------
+
+.. grid:: 1 2 2 2
+   :gutter: 2
+
+   .. grid-item-card:: DM1-Flash
+      :link: dm1_flash
+      :link-type: doc
+
+      Compare OpenPI predictions with direct inference on a synthetic PiperX observation.
+
 .. note::
 
    Configs for GenieSim, RoboCasa365, and RoboDojo also live under ``evaluations/`` (see :doc:`../index`). For simulators without a dedicated ``evaluations/`` folder such as IsaacLab or MetaWorld, :doc:`config fallback <../reference/cli>` loads eval-ready YAMLs from ``examples/embodiment/config/`` that define ``rollout.model`` (with ``model_type`` and ``num_action_chunks``); to evaluate a training-only config from :doc:`../../examples/simulators_index`, adapt it per :doc:`../reference/configuration`.
@@ -106,3 +118,4 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
    SuperMimic <supermimic>
    Cosmos3 (SGLang) <cosmos3_sglang>
    DreamZero (SGLang) <dreamzero_sglang>
+   DM1-Flash <dm1_flash>
