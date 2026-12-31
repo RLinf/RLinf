@@ -210,6 +210,73 @@ Exiting the ``with`` block releases the occupied instance and stops the managed 
 
 Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` with ``device=["cuda:0", "cuda:1"]`` to isolate per-instance GPUs in child processes, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server or head server. See :doc:`../reference/api/env` for aggregating shards and refreshing topology in Python, and :doc:`../extending/new_env` to build custom environments or parallelize a single-scene CPU simulator across worker processes.
 
+Serve Robot-Use Manipulation Environments
+-----------------------------------------
+
+RLinf includes a built-in tool-driven manipulation environment, ``robot_use_libero``, built on a shared structured tool interface for motion commands (move to pose, relative move, gripper control) and zero-step read-only sensor queries (pixel-to-3D projection and zoomed crop inspection) over ``/rpc``. Each episode runs inside a persistent child-process sandbox by default so MuJoCo OpenGL contexts stay isolated across workers, exposing front and wrist cameras without group pinning.
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
+
+   if __name__ == "__main__":
+       # LIBERO Robot-Use server with per-worker GPU/EGL isolation
+       libero_server = EnvServer.from_name(
+           "robot_use_libero",
+           num_envs=8,
+           device=["cuda:0", "cuda:1"],
+           sandbox=ProcessSandbox(isolate_device=True),
+           env_cfg={
+               "camera_height": 512,
+               "camera_width": 512,
+               "enable_depth_tools": True,
+               "enable_zoom_crop": True,
+           },
+       )
+       libero_server.start_background()
+       try:
+           # Drive one episode from EnvClient
+           with EnvClient(libero_server.url).sync() as client:
+               obs, info = client.reset(
+                   options={
+                       "task_suite_name": "libero_spatial",
+                       "task_id": 0,
+                       "trial_id": 0,
+                   }
+               )
+               pt_3d = client.query(
+                   {
+                       "tool": "pixel_to_3d",
+                       "points": [{"camera": "agentview", "u": 500, "v": 500}],
+                   }
+               )
+               obs, reward, terminated, truncated, info = client.step(
+                   {"tool": "set_gripper", "state": "open"}
+               )
+       finally:
+           libero_server.stop_background()
+
+Configuration keys for ``robot_use_libero``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Key
+     - Purpose and Default
+   * - ``camera_height`` / ``camera_width``
+     - RGB-D render resolution (default ``512`` x ``512``).
+   * - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+     - Episode settling options (defaults ``True``, ``10``, and ``7``).
+   * - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+     - Toggle ``pixel_to_3d`` depth rendering, ``zoom_crop`` queries, and coordinate-ruler overlays (all default ``True``).
+   * - ``reset(options=...)``
+     - Requires ``task_suite_name``, ``task_id``, and ``trial_id`` (optional ``source_suite`` and ``instruction``).
+
+.. note::
+
+   **Prerequisites:** LIBERO requires the ``libero`` package and its task datasets (see :doc:`../examples/embodied/libero`).
+
 Caveats
 -------
 

@@ -210,6 +210,73 @@
 
 传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2, isolate_device=True)`` 与 ``device=["cuda:0", "cuda:1"]`` 可在子进程中按实例隔离多张 GPU，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接常驻服务或服务发现头节点。在 Python 中聚合分片与手动刷新拓扑的接口见 :doc:`../reference/api/env`，编写自定义环境或将单场景 CPU 模拟器并行化见 :doc:`../extending/new_env`。
 
+部署 Robot-Use 具身操作环境
+---------------------------
+
+RLinf 内置了基于工具调用的具身操作会话环境 ``robot_use_libero``，采用统一的结构化工具接口，支持运动控制（目标位姿移动、相对位移、夹爪开合）以及经由 ``/rpc`` 提供的零步只读传感器查询（像素转三维坐标、局部放大裁剪）。默认将每个回合隔离在常驻子进程沙箱中，避免 MuJoCo OpenGL 上下文跨线程冲突，提供前置与腕部双视角相机且不启用按组路由绑定。
+
+.. code-block:: python
+
+   from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
+
+   if __name__ == "__main__":
+       # LIBERO Robot-Use 服务（按 worker 隔离 GPU/EGL 设备）
+       libero_server = EnvServer.from_name(
+           "robot_use_libero",
+           num_envs=8,
+           device=["cuda:0", "cuda:1"],
+           sandbox=ProcessSandbox(isolate_device=True),
+           env_cfg={
+               "camera_height": 512,
+               "camera_width": 512,
+               "enable_depth_tools": True,
+               "enable_zoom_crop": True,
+           },
+       )
+       libero_server.start_background()
+       try:
+           # 使用 EnvClient 驱动单条轨迹
+           with EnvClient(libero_server.url).sync() as client:
+               obs, info = client.reset(
+                   options={
+                       "task_suite_name": "libero_spatial",
+                       "task_id": 0,
+                       "trial_id": 0,
+                   }
+               )
+               pt_3d = client.query(
+                   {
+                       "tool": "pixel_to_3d",
+                       "points": [{"camera": "agentview", "u": 500, "v": 500}],
+                   }
+               )
+               obs, reward, terminated, truncated, info = client.step(
+                   {"tool": "set_gripper", "state": "open"}
+               )
+       finally:
+           libero_server.stop_background()
+
+``robot_use_libero`` 支持的配置项如下：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - 配置项
+     - 说明与默认值
+   * - ``camera_height`` / ``camera_width``
+     - RGB-D 渲染分辨率（默认 ``512`` x ``512``）。
+   * - ``reset_gripper_open`` / ``num_steps_wait`` / ``seed``
+     - 回合重置稳定化选项（默认 ``True``、``10`` 与 ``7``）。
+   * - ``enable_depth_tools`` / ``enable_zoom_crop`` / ``overlay_coord_ruler``
+     - 控制 ``pixel_to_3d`` 深度渲染、``zoom_crop`` 局部放大与坐标标尺叠加开关（均默认 ``True``）。
+   * - ``reset(options=...)``
+     - 必选 ``task_suite_name``、``task_id`` 与 ``trial_id``\ （可选 ``source_suite`` 与 ``instruction``）。
+
+.. note::
+
+   **前置依赖**：LIBERO 需安装 ``libero`` 及其任务数据集（参见 :doc:`../examples/embodied/libero`）。
+
 注意事项
 --------
 

@@ -12104,6 +12104,61 @@ def _tiny_pi0_rl(
     return model, config
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"ignore_last": True},
+        {"joint_logprob": True},
+        {"is_nft": True},
+        {"rl_mode": "art", "noise_method": "flow_ode", "noise_level": 0.0},
+    ],
+)
+@torch.no_grad()
+def test_pi0_rl_denoising_keeps_timesteps_on_device(options):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from rlinf.models.embodiment.openpi.sampling import rl_sampler
+
+    class NoScalarReads(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func != torch.ops.aten._local_scalar_dense.default
+            return func(*args, **(kwargs or {}))
+
+    model, cfg = _tiny_pi0_rl(**options)
+    model.eval()
+    obs = cfg.fake_obs(batch_size=2)
+    noise = torch.randn(2, cfg.action_horizon, cfg.action_dim)
+    anchor = noise[:1] if "rl_mode" in options else None
+    with (
+        patch(
+            "rlinf.models.embodiment.openpi.tasks.rl.random.randint", return_value=1
+        ) as draw,
+        patch.object(
+            rl_sampler, "sample_mean_var", wraps=rl_sampler.sample_mean_var
+        ) as sample,
+        NoScalarReads(),
+    ):
+        _, result = model._predict_train(
+            obs,
+            noise=noise,
+            rng=torch.Generator().manual_seed(42),
+            compute_values=False,
+            art_anchor_noise=anchor,
+        )
+
+    inds = result["forward_inputs"]["denoise_inds"]
+    methods = [call.kwargs["noise_method"] for call in sample.call_args_list]
+    if options.get("ignore_last"):
+        draw.assert_called_once_with(0, 1)
+        torch.testing.assert_close(inds, torch.ones_like(inds))
+        assert methods == ["flow_ode", "flow_sde", "flow_ode"]
+    else:
+        draw.assert_not_called()
+        torch.testing.assert_close(inds, torch.arange(3).expand(2, -1))
+        expected = ["flow_ode"] * 9 if anchor is not None else ["flow_sde"] * 3
+        assert methods == expected
+
+
 def test_pi0_rl_kl_controls_replay_and_step_mismatch(monkeypatch):
     import rlinf.models.embodiment.openpi.kl as kl_mod
     from rlinf.models import build_model_kl_controller
