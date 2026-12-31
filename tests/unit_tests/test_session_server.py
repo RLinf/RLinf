@@ -14409,6 +14409,10 @@ def test_session_server_blackbox_media_abandon_assembly_and_worker_hooks(tmp_pat
 
             worker = _BlackboxTestWorker.__new__(_BlackboxTestWorker)
             worker.session_proxy = proxy
+            worker.env_endpoint = None
+            worker._env_root_clients = weakref.WeakKeyDictionary()
+            worker._group_env_targets = {}
+            worker._group_id_binding = contextvars.ContextVar("test_gid", default=None)
             worker._verify_assembly = False
             worker._session_binding = contextvars.ContextVar("test_sb", default=None)
             worker.log_warning = lambda _msg: None
