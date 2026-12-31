@@ -1,21 +1,17 @@
 # RUA-R1 Training Quick Start
 
-[简体中文](README.zh-CN.md) · [Paper results](../../../README.md#paper-results) · [Four-benchmark evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation)
+[简体中文](README.zh-CN.md) · [Stage 2](#stage-2) · [Simulation evaluation](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start)
 
-Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 updates** in five simulators to get a Stage 1 checkpoint. Evaluate the model or [continue to step 200](#stage-2).
+Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for 65 steps across five simulators to produce the Stage 1 checkpoint.
 
-To try the [released weights](https://huggingface.co/RLinf/RUA-R1) without preparing training data, [run two LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start).
-
-| Before you start | Requirements |
-| --- | --- |
-| Training | 16 nodes with 128 H100s in total. Only these nodes join Ray. |
-| Simulation | 8 nodes with 64 H100s in total. [Request SAM 3 access and download Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets). |
-| Shared storage | Mount the same absolute path on every node. If you change `$HOME/rua-r1`, set `RPENT_ROOT` in every shell. |
-| Stage 2 only | A separate [RoboTwin training split with 2,000 seeds](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). |
+- Use 16 training nodes (128 H100s) and 8 simulator nodes (64 H100s). Only training nodes join Ray.
+- Mount shared storage at the same absolute path on every node. If you use a path other than `$HOME/rua-r1`, set `RPENT_ROOT` in every shell.
 
 ## 1. Set up training
 
-Use Linux, Bash, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/) and CUDA 13 with nvcc. Install the [RLinf system packages](https://rlinf.readthedocs.io/en/latest/rst_source/start/installation.html) on each training node. Run this block once on shared storage.
+Each training node needs Linux, Bash, Git, [uv](https://docs.astral.sh/uv/getting-started/installation/), CUDA 13 with nvcc and the [RLinf system packages](https://rlinf.readthedocs.io/en/latest/rst_source/start/installation.html).
+
+Run the [installer](install_rua_r1.sh) once on shared storage. It needs root or passwordless sudo for system packages. Add `--no-root` if they are already installed.
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -26,35 +22,23 @@ cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/install_rua_r1.sh
 ```
 
-The [installer](install_rua_r1.sh) sets up SGLang 0.5.22 and downloads the base model. It needs root or passwordless sudo for system packages. Append `--no-root` to the last command if those packages are already installed.
-
 ## 2. Prepare the five training splits
 
-On a simulator node, [set up the five simulators, SAM 3 and reference images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes). Run the [data script](prepare_rua_r1.sh) in the training shell from step 1.
+On a simulator node, [get SAM 3 access and Isaac Sim assets](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#required-assets), then [install the five simulators and generate reference images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes). In the shell from step 1, generate and verify 7,650 training scenarios.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-The script writes the five splits to `$RPENT_ROOT/data` and checks the scenario counts against Table 8.
-
-| Stage 1 simulator | Tasks | Scenarios |
-| --- | ---: | ---: |
-| LIBERO | 30 | 1,500 |
-| RoboLab-120 | 120 | 2,400 |
-| ManiSkill 3 | 22 | 1,100 |
-| Meta-World | 45 | 2,250 |
-| ArkPaint (`robopaint`) | 1 | 400 |
-| **Total** | **218** | **7,650** |
-
 ## 3. Start the simulators and Ray
 
-[Start the Stage 1 pools and check router capacity](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools).
+[Start the Stage 1 pools and check their capacity](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools). Start Ray on training node 0 first, then on the other 15 nodes.
 
-### Start Ray
+<details>
+<summary><a name="start-ray"></a>Start Ray on each training node</summary>
 
-Start Ray on training node 0, then on nodes 1–15. Use the same head IP and a unique rank (0–15) on each node. For hosts with multiple network interfaces, [set `RLINF_COMM_NET_DEVICES`](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html) first.
+Use the IP of node 0 and a unique rank from 0 to 15. On hosts with multiple network interfaces, [set `RLINF_COMM_NET_DEVICES`](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html) first.
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -71,9 +55,11 @@ else
 fi
 ```
 
+</details>
+
 ## 4. Train and evaluate
 
-Once all five simulators are ready, run `ray status` in the shell where you started Ray on node 0. Check for 16 nodes and 128 GPUs, then start [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml).
+In the shell where you started Ray on node 0, run `ray status`. Check for 16 nodes and 128 GPUs, then start [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml).
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -82,18 +68,18 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf saves a checkpoint every 13 updates. Keep the entire `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` directory, including `actor/` and `data/data.pt`.
+RLinf saves a checkpoint every 13 steps. Keep the entire `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` directory for Stage 2.
 
-- **Evaluate Stage 1** · In the [RPent evaluation guide](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node), use the `tag=stage1_step65` line for your local checkpoint or set `repo=RUA-R1-Stage1` for the released weights.
-- **Resume Stage 1** · Append `runner.resume_dir=auto` to the original command. RLinf loads the latest complete checkpoint or starts from the base model if none exists.
+To [evaluate your checkpoint](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node), mount the shared directory on the evaluation node. Use the `tag=stage1_step65` line to set both `tag` and `model`.
 
-## Stage 2
+Append `runner.resume_dir=auto` to resume Stage 1. If no complete checkpoint exists, training restarts from the base model.
 
-You need the **full Stage 1 checkpoint at step 65**, including optimizer state, and **2,000 RoboTwin training seeds**. The released weights alone cannot resume training.
+<details>
+<summary><a name="stage-2"></a>Stage 2 · Continue from step 65 to step 200</summary>
 
-[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) adds two simulators, RoboTwin 2.0 and RoboDojo, and expands the existing splits with LIBERO-10 (Long) and RoboPaint S2. The seven simulators cover 332 tasks and 13,890 scenarios.
+[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) requires the full step 65 checkpoint, including optimizer state. The released weights omit the optimizer state.
 
-[Install the two new simulators and prepare the seed file](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Keep the Stage 1 data and run this in the shell where you started Ray on node 0.
+Keep the Stage 1 data. [Install RoboTwin and RoboDojo](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2) and supply `train_seeds.json` with 2,000 RoboTwin training seeds. The repositories do not include this file. Prepare the data on training node 0.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -102,20 +88,22 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage2
 
 ### Continue from step 65
 
-[Switch to the Stage 2 simulator services](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools). Once all seven environments are ready, [start Stage 2](run_stage2.sh) on node 0 of the same Ray cluster.
+[Switch to the Stage 2 pools](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools). Once all seven simulators are ready, return to the shell where you started Ray on training node 0.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/run_stage2.sh start
 ```
 
-Stage 2 restores the model and optimizer at step 65 and runs for 135 more updates. Loading the new task mix may trigger a warning about missing data loader state.
+If training stops before the first Stage 2 checkpoint is complete at step 70, rerun the command above. Once a complete Stage 2 checkpoint exists, run `bash examples/agent/rpent/run_stage2.sh resume`.
 
-- **Resume training** · RLinf saves the first Stage 2 checkpoint at step 70. If interrupted before it finishes, repeat `start`. Once a complete Stage 2 checkpoint exists, run `bash examples/agent/rpent/run_stage2.sh resume`.
-- **Evaluate** · At step 200, follow the [RPent guide](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node) to load `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint` and [run the four benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation).
+</details>
 
-## Simulator scaling
+<details>
+<summary><a name="simulator-scaling"></a>Reproduce the comparisons in Table 4</summary>
 
-[1-Sim and 2-Sim](config/ablations/) each train from the base model for 65 steps. For 2-Sim, supply `data/robodojo/two_tasks_train.jsonl` with 318 scenes from `general_pickup` and `align_blocks`.
+[1-Sim and 2-Sim](config/ablations/) each train from the base model for 65 steps. For 2-Sim, supply `data/robodojo/two_tasks_train.jsonl` with 318 scenarios from `general_pickup` and `align_blocks`.
 
-For the [Table 4 comparison](../../../README.md#simulator-scaling), change the Stage 1 experiment name to `runner.experiment_name=rua-5sim` and add `runner.max_steps=130`. Evaluate 5-Sim at steps 65, 104 and 130 and 7-Sim at step 200. Count only Spatial, Object and Goal (150 LIBERO and 590 LIBERO-PRO episodes).
+For 5-Sim, change the Stage 1 experiment name to `runner.experiment_name=rua-5sim` and add `runner.max_steps=130`. [Table 4](../../../README.md#simulator-scaling) compares 5-Sim at steps 65, 104 and 130 with 7-Sim at step 200. Count only Spatial, Object and Goal (150 LIBERO and 590 LIBERO-PRO episodes).
+
+</details>
