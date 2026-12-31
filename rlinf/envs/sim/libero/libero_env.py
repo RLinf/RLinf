@@ -35,13 +35,12 @@ from omegaconf import DictConfig, OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
+from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
     get_benchmark_overridden,
-    get_libero_image,
     get_libero_type,
-    get_libero_wrist_image,
     import_libero_module,
     quat2axisangle,
     record_completed_episode_task_stats,
@@ -65,6 +64,7 @@ from rlinf.utils.logging import get_logger
 
 if TYPE_CHECKING:
     from libero.libero.benchmark import Benchmark
+    from libero.libero.envs.env_wrapper import ControlEnv
 
     from rlinf.scheduler import WorkerInfo
 
@@ -157,8 +157,7 @@ class _LiberoWorkerEnv:
     def get_sim_state(self) -> Any:
         return self.env.get_sim_state()
 
-    @staticmethod
-    def _create_simulator(params: dict[str, Any]) -> gym.Env:
+    def _create_simulator(self, params: dict[str, Any]) -> gym.Env:
         OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
         init_params = dict(params)
         seed = init_params.pop("seed")
@@ -247,6 +246,110 @@ class _LiberoWorkerEnv:
 
     def close(self) -> None:
         self._close_simulator()
+
+
+class _SharedRenderWorker(_LiberoWorkerEnv):
+    """Run physics in every worker and service all camera RPCs on worker zero."""
+
+    def __init__(self, params: dict[str, Any], *, is_libero_mem: bool) -> None:
+        self._capture = True
+        super().__init__(
+            functools.partial(self._create_simulator, params),
+            is_libero_mem=is_libero_mem,
+        )
+        rob = self.env.env
+        self._scenes = RenderScenes(
+            rob.render_gpu_device_id, rob.render_collision_mesh, rob.render_visual_mesh
+        )
+
+    def _create_simulator(self, params: dict[str, Any]) -> ControlEnv:
+        from libero.libero.envs.env_wrapper import ControlEnv
+        from robosuite.utils.observables import Observable, sensor
+
+        # OffScreenRenderEnv unconditionally creates a GL context during construction.
+        physics = dict(
+            params,
+            has_renderer=False,
+            has_offscreen_renderer=False,
+            use_camera_obs=False,
+        )
+        seed = physics.pop("seed")
+        env = ControlEnv(**physics)
+        env.seed(seed)
+
+        @sensor(modality="image")
+        def sample(_cache: dict) -> np.ndarray:
+            # Keep the sampling clock running during skipped settling and chunk steps.
+            return capture_visuals(env.sim) if self._capture else np.empty(0)
+
+        env.env.add_observable(
+            Observable(
+                "render_state", sensor=sample, sampling_rate=env.env.control_freq
+            )
+        )
+        return env
+
+    def reset(self, **kwargs: Any) -> str | None:
+        super().reset(**kwargs)
+        return self.env.env.model.get_xml() if self.env.env.hard_reset else None
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        self._capture = enabled
+
+    def set_scenes(self, models: dict[int, str]) -> None:
+        """Install new scene definitions before the first frame after a hard reset."""
+        self._scenes.update(models)
+
+    def render_batch(
+        self, states: dict[int, np.ndarray]
+    ) -> dict[int, dict[str, np.ndarray]]:
+        """Render the selected slots using robosuite's image convention."""
+        from robosuite import macros
+        from robosuite.utils.mjcf_utils import IMAGE_CONVENTION_MAPPING
+
+        orientation = IMAGE_CONVENTION_MAPPING[macros.IMAGE_CONVENTION]
+        rob = self.env.env
+        frames: dict[int, dict[str, np.ndarray]] = {}
+        for i, state in states.items():
+            frames[i] = {}
+            for name, w, h, depth in zip(
+                rob.camera_names,
+                rob.camera_widths,
+                rob.camera_heights,
+                rob.camera_depths,
+                strict=True,
+            ):
+                rgb = self._scenes.render(i, state, name, w, h, depth)
+                if depth:
+                    rgb, z = rgb
+                    frames[i][f"{name}_depth"] = z[::orientation, :, None]
+                frames[i][f"{name}_image"] = rgb[::orientation]
+        return frames
+
+    def render_camera(
+        self,
+        camera_name: str = "agentview",
+        height: int = 1024,
+        width: int = 1024,
+        depth: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        # A direct camera request can precede the first reset.
+        if 0 not in self._scenes:
+            self.set_scenes({0: self.env.env.model.get_xml()})
+        return self._scenes.render(
+            0,
+            capture_visuals(self.env.sim),
+            camera_name,
+            int(width),
+            int(height),
+            depth,
+        )
+
+    def close(self) -> None:
+        try:
+            self._scenes.close()
+        finally:
+            super().close()
 
 
 class _InProcessLiberoWorkerEnv(_LiberoWorkerEnv):
@@ -491,6 +594,37 @@ class LiberoEnv(gym.Env):
             raise TypeError(
                 f"Expected use_subproc_vector_env to be a bool, got {use_subproc!r}."
             )
+        self._shared_rendering = self.cfg.get("shared_rendering", False)
+        if not isinstance(self._shared_rendering, bool):
+            raise TypeError(
+                f"Expected a bool for shared_rendering, got {self._shared_rendering!r}."
+            )
+        if self._shared_rendering:
+            if not use_subproc:
+                raise ValueError(
+                    "shared_rendering requires use_subproc_vector_env=true, got false."
+                )
+            variant = os.environ.get(
+                "LIBERO_TYPE", self.cfg.get("libero_variant", "standard")
+            ).lower()
+            if self.is_libero_mem:
+                variant = "libero_mem"
+            if variant != "standard":
+                raise ValueError(
+                    f"shared_rendering requires standard LIBERO, got {variant!r}."
+                )
+            renderer = self.cfg.init_params.get("renderer", "mujoco")
+            if renderer != "mujoco":
+                raise ValueError(
+                    "shared_rendering requires init_params.renderer='mujoco', "
+                    f"got {renderer!r}."
+                )
+            segmentation = self.cfg.init_params.get("camera_segmentations")
+            if segmentation is not None:
+                raise ValueError(
+                    "shared_rendering supports RGB and depth cameras, "
+                    f"got camera_segmentations={segmentation!r}."
+                )
         process = ProcessConfig.from_cfg(self.cfg)
         worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
             self.num_envs if use_subproc else 1,
@@ -498,7 +632,7 @@ class LiberoEnv(gym.Env):
             total_num_processes=self.total_num_processes,
             worker_info=self.worker_info,
         )
-        if use_subproc:
+        if use_subproc and not self._shared_rendering:
             workers: list[Callable[[], _LiberoWorkerEnv]] = [
                 functools.partial(
                     _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
@@ -506,11 +640,13 @@ class LiberoEnv(gym.Env):
                 for fn in self.get_env_fns()
             ]
         else:
-            # _init_libero already selected the package in the current process.
+            worker_cls = (
+                _SharedRenderWorker
+                if self._shared_rendering
+                else _InProcessLiberoWorkerEnv
+            )
             workers = [
-                functools.partial(
-                    _InProcessLiberoWorkerEnv, params, is_libero_mem=self.is_libero_mem
-                )
+                functools.partial(worker_cls, params, is_libero_mem=self.is_libero_mem)
                 for params in self.get_env_fn_params()
             ]
         self.env = BatchVectorEnv(
@@ -1134,42 +1270,41 @@ class LiberoEnv(gym.Env):
         infos["episode"] = to_tensor(episode_info)
         return infos
 
-    def _extract_image_and_state(
-        self, obs: dict[str, np.ndarray]
-    ) -> dict[str, np.ndarray]:
-        return {
-            "full_image": get_libero_image(obs, is_libero_mem=self.is_libero_mem),
-            "wrist_image": get_libero_wrist_image(
-                obs, is_libero_mem=self.is_libero_mem
-            ),
-            "state": np.concatenate(
+    def _wrap_obs(self, obs_list: list[dict[str, np.ndarray]]) -> dict[str, Any]:
+        if self._shared_rendering:
+            # A partial reset retains the images of slots that did not reset.
+            states = {
+                i: obs["render_state"]
+                for i, obs in enumerate(obs_list)
+                if "render_state" in obs
+            }
+            for i, frames in self.env[0].render_batch(states).items():
+                del obs_list[i]["render_state"]
+                obs_list[i].update(frames)
+
+        def camera_batch(name: str) -> torch.Tensor:
+            # LIBERO-Mem only reverses whole rows, which NumPy can copy directly.
+            if self.is_libero_mem:
+                return to_tensor([obs[name][::-1] for obs in obs_list])
+            # Stack before reversing columns to avoid a pixel-by-pixel NumPy copy.
+            return to_tensor([obs[name] for obs in obs_list]).flip((1, 2))
+
+        proprio = [
+            np.concatenate(
                 [
                     obs["robot0_eef_pos"],
                     quat2axisangle(obs["robot0_eef_quat"]),
                     obs["robot0_gripper_qpos"],
                 ]
-            ),
-        }
-
-    def _wrap_obs(self, obs_list: Iterable[dict[str, np.ndarray]]) -> dict[str, Any]:
-        images_and_states_list = []
-        for obs in obs_list:
-            images_and_states = self._extract_image_and_state(obs)
-            images_and_states_list.append(images_and_states)
-
-        images_and_states = to_tensor(
-            list_of_dict_to_dict_of_list(images_and_states_list)
-        )
-
-        states = images_and_states["state"]
-
-        obs = {
-            "main_images": images_and_states["full_image"],
-            "wrist_images": images_and_states["wrist_image"],
-            "states": states,
+            )
+            for obs in obs_list
+        ]
+        return {
+            "main_images": camera_batch("agentview_image"),
+            "wrist_images": camera_batch("robot0_eye_in_hand_image"),
+            "states": to_tensor(proprio),
             "task_descriptions": self.task_descriptions,
         }
-        return obs
 
     def _append_history(self, obs: dict[str, Any], env_idx: Iterable[int]) -> None:
         for index in env_idx:
@@ -1252,7 +1387,17 @@ class LiberoEnv(gym.Env):
         self.env.seed(per_env(reset_seeds))
         if disable_render:
             self.env.on(env_idx).set_camera_rendering(False)
-        self.env.on(env_idx).reset()
+        if self._shared_rendering:
+            reset_results = self.env.on(env_idx).reset()
+            models = {
+                int(i): xml
+                for i, xml in zip(env_idx, reset_results, strict=True)
+                if xml is not None
+            }
+            if models:
+                self.env[0].set_scenes(models)
+        else:
+            self.env.on(env_idx).reset()
         if disable_render:
             # A hard_reset rebuilds robosuite observables with rendering enabled.
             self.env.on(env_idx).set_camera_rendering(False)
