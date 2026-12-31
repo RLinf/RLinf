@@ -2230,25 +2230,31 @@ def transport_with_failing_accel(
 
     logger = logging.getLogger(__name__)
     caplog.set_level(logging.ERROR, logger=logger.name)
-    transport = object.__new__(Transport)
-    transport._rank = 1
-    transport._peer_rank = 0
-    transport._world_size = 2
-    transport._num_channels = 1
-    transport._group_name = "test-group"
-    transport._is_initialized = True
-    transport._aborted = False
-    transport._closed = False
-    transport._abort_reason = None
-    transport._abort_lock = threading.Lock()
-    transport._abort_event = threading.Event()
-    transport._transport_id = "test-group#test"
-    transport._no_accel_ccl = False
-    transport._logger = logger
     from datetime import timedelta
 
+    from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
     from rlinf.scheduler.hardware import AcceleratorType
 
+    spec = ConnectionSpec(
+        name="test-group",
+        master_addr="127.0.0.1",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="w:0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="w:1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+        ),
+    )
+    transport = Transport(rank=1, num_channels=1, spec=spec, logger=logger)
+    transport._is_initialized = True
     transport._cpu_plane = SimpleNamespace(recv_channels=[None], abort=lambda: None)
     plane = AccelPlane(
         rank=1,
@@ -2909,11 +2915,15 @@ def test_collective_group_prepares_compressed_cpu_tensors():
     options = LZ4CompressionConfig()
     codec_provider = options.create_codec_provider()
     buffer_pool = TensorBufferPool(TensorBufferPoolConfig())
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _tensor_buffer_pool=buffer_pool,
-        _get_tensor_codec_provider=lambda: codec_provider,
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _tensor_buffer_pool=buffer_pool,
+            _get_tensor_codec_provider=lambda: codec_provider,
+        ),
+        start_work_queues=False,
     )
     fp32_tensor = torch.zeros(4096, dtype=torch.float32)
     uint8_tensor = torch.zeros(16 * 1024, dtype=torch.uint8)
@@ -2947,11 +2957,15 @@ def test_collective_group_restores_a_compressed_cpu_tensor():
     finally:
         codec_provider.release(compressor)
 
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _tensor_buffer_pool=TensorBufferPool(TensorBufferPoolConfig()),
-        _get_tensor_codec_provider=lambda: codec_provider,
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _tensor_buffer_pool=TensorBufferPool(TensorBufferPoolConfig()),
+            _get_tensor_codec_provider=lambda: codec_provider,
+        ),
+        start_work_queues=False,
     )
 
     restored = conn._decompress_cpu_tensor(
@@ -2974,11 +2988,14 @@ def test_float32_compression_can_be_explicitly_enabled():
 
 def test_worker_lazily_shares_one_codec_provider():
     """Concurrent Connections share one Worker-wide codec provider."""
-    worker = object.__new__(Worker)
-    worker._tensor_compression_config = LZ4CompressionConfig()
-    worker._tensor_buffer_pool = TensorBufferPool(TensorBufferPoolConfig())
-    worker._tensor_codec_provider = None
-    worker._tensor_codec_provider_lock = threading.Lock()
+    from testing_workers import build_local_worker
+
+    worker = build_local_worker(
+        collective_config=CollectiveConfig(
+            tensor_compression=LZ4CompressionConfig(),
+            tensor_buffer_pool=TensorBufferPoolConfig(),
+        )
+    )
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         codec_providers = list(
@@ -3002,12 +3019,16 @@ def test_worker_lazily_shares_one_codec_provider():
 def test_ineligible_tensors_do_not_initialize_the_codec_provider(tensor):
     """Raw CPU transfers do not require the configured codec library."""
     options = LZ4CompressionConfig()
-    conn = object.__new__(Connection)
-    conn._worker = SimpleNamespace(
-        _tensor_compression_config=options,
-        _get_tensor_codec_provider=lambda: pytest.fail(
-            "ineligible tensors initialized the codec provider"
+    conn = Connection(
+        None,
+        worker=SimpleNamespace(
+            has_accelerator=False,
+            _tensor_compression_config=options,
+            _get_tensor_codec_provider=lambda: pytest.fail(
+                "ineligible tensors initialized the codec provider"
+            ),
         ),
+        start_work_queues=False,
     )
     cpu_tensors = [tensor]
 
@@ -3190,17 +3211,13 @@ def test_cluster_config_without_collective_keeps_the_raw_wire_path():
 
 def test_worker_loads_and_probes_collective_resources(monkeypatch):
     """Workers take their shared resources from the job-wide ClusterConfig."""
-    worker = object.__new__(Worker)
+    from testing_workers import build_local_worker
+
     cluster_config = _cluster_config(
         {
             "tensor_buffer_pool": {"max_bytes": 4096},
             "tensor_compression": {"codec": "zstd", "min_bytes": 1024, "level": 3},
         }
-    )
-    monkeypatch.setattr(
-        Cluster,
-        "__new__",
-        lambda _cls: SimpleNamespace(collective_config=cluster_config.collective),
     )
     probes = []
     monkeypatch.setattr(
@@ -3208,7 +3225,7 @@ def test_worker_loads_and_probes_collective_resources(monkeypatch):
         classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
-    worker._setup_collective_resources()
+    worker = build_local_worker(collective_config=cluster_config.collective)
 
     assert worker._tensor_compression_config == ZstdCompressionConfig(
         min_bytes=1024, level=3
@@ -3220,17 +3237,15 @@ def test_worker_loads_and_probes_collective_resources(monkeypatch):
 
 def test_worker_without_collective_config_uses_pool_defaults(monkeypatch):
     """A job that never configured collectives still gets a usable buffer pool."""
-    worker = object.__new__(Worker)
-    monkeypatch.setattr(
-        Cluster, "__new__", lambda _cls: SimpleNamespace(collective_config=None)
-    )
+    from testing_workers import build_local_worker
+
     probes = []
     monkeypatch.setattr(
         "rlinf.scheduler.transport.compression.TensorCodec.probe_library",
         classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
-    worker._setup_collective_resources()
+    worker = build_local_worker(collective_config=None)
 
     assert worker._tensor_compression_config is None
     assert worker._tensor_buffer_pool.config == TensorBufferPoolConfig()
@@ -3239,14 +3254,10 @@ def test_worker_without_collective_config_uses_pool_defaults(monkeypatch):
 
 def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
     """Disabled compression neither probes nor creates codec resources."""
-    worker = object.__new__(Worker)
+    from testing_workers import build_local_worker
+
     cluster_config = _cluster_config(
         {"tensor_compression": {"codec": "zstd", "enabled": False}}
-    )
-    monkeypatch.setattr(
-        Cluster,
-        "__new__",
-        lambda _cls: SimpleNamespace(collective_config=cluster_config.collective),
     )
     probes = []
     monkeypatch.setattr(
@@ -3254,7 +3265,7 @@ def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
         classmethod(lambda _cls, codec: probes.append(codec)),
     )
 
-    worker._setup_collective_resources()
+    worker = build_local_worker(collective_config=cluster_config.collective)
 
     assert probes == []
     with pytest.raises(ValueError, match="not enabled"):
@@ -3264,15 +3275,13 @@ def test_worker_skips_codec_resources_when_compression_is_disabled(monkeypatch):
 
 def test_net_emulation_uses_the_compressed_wire_size():
     """Compression finishes before a point-to-point bandwidth reservation."""
-    conn = object.__new__(Connection)
+    conn = Connection(None, require_contiguous=True, start_work_queues=False)
     tensor = torch.zeros(1024, dtype=torch.uint8)
     wire_tensor = torch.zeros(64, dtype=torch.uint8)
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
     events = []
 
     conn._ensure_initialized = lambda **_kwargs: None
-    conn._require_contiguous = True
-    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: (
         events.append("compress") or [wire_tensor],
         metadata,
@@ -3292,15 +3301,13 @@ def test_net_emulation_uses_the_compressed_wire_size():
 
 def test_compressed_send_skips_size_estimation_without_net_emulation():
     """Disabled network emulation skips bandwidth reservation."""
-    conn = object.__new__(Connection)
+    conn = Connection(None, require_contiguous=True, start_work_queues=False)
     tensor = torch.zeros(1024, dtype=torch.uint8)
     wire_tensor = torch.zeros(64, dtype=torch.uint8)
     metadata = TensorCompressionWireMetadata(codec="lz4", compressed_numel=(64,))
 
     conn._net_emu_manager = None
     conn._ensure_initialized = lambda **_kwargs: None
-    conn._require_contiguous = True
-    conn._require_delivery_ack = False
     conn._compress_cpu_tensors = lambda _tensors: ([wire_tensor], metadata, [])
     conn._wait_for_net_emulation = lambda *_args, **_kwargs: pytest.fail(
         "net emulation was called when disabled"
@@ -3739,11 +3746,12 @@ def _make_fake_group(worker_specs):
         )
         for idx, (node, devs) in enumerate(worker_specs)
     )
-    conn = object.__new__(Connection)
-    conn._name = "test"
-    conn._spec = ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1")
-    conn._state_trace_lock = threading.Lock()
-    return conn
+    return Connection(
+        ConnectionSpec(name="test", peers=peers, master_addr="127.0.0.1"),
+        name="test",
+        rank=0,
+        start_work_queues=False,
+    )
 
 
 def _classify(worker_specs, src_rank=0):

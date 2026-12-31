@@ -455,14 +455,6 @@ jobs:
           pip install -U --pre rlinf-cli
           rlinf install embodied --env supermimic
 
-      - name: SuperMimic unit tests with mjlab
-        timeout-minutes: 10
-        run: |
-          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
-          export MUJOCO_GL=egl
-          source .venv/bin/activate
-          pytest tests/unit_tests/test_supermimic.py
-
       - name: Write a standing G1 clip
         run: |
           rm -rf /workspace/results/g1_mimic_supermimic*
@@ -646,6 +638,16 @@ jobs:
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           pip install -U --pre rlinf-cli
           rlinf install embodied --model openvla-oft --env maniskill_libero
+
+      - name: LIBERO rendering and robot-use unit tests
+        timeout-minutes: 5
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_envs.py -k "libero or art_cluster"
+          pytest tests/unit_tests/test_robot_use_envs.py
 
       - name: ManiSkill + Libero-Goal heterogeneous env GRPO test
         timeout-minutes: 20
@@ -1985,6 +1987,13 @@ jobs:
           export LINGBOT_VLA_V2_PATH=/workspace/dataset/lingbot-vla-v2
           pip install -U --pre rlinf-cli
           rlinf install embodied --model lingbotvlav2 --env robotwin
+
+      - name: LingBotVLA V2 unit tests
+        timeout-minutes: 5
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py -k lingbotvlav2
 
       - name: RoboTwin-LingBotVLA V2 PPO test
         timeout-minutes: 30

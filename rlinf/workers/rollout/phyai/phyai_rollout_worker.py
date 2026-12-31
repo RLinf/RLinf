@@ -137,7 +137,7 @@ class PhyAIRolloutWorker(Worker):
     def __init__(
         self, cfg: DictConfig, placement: ComponentPlacement | None = None
     ) -> None:
-        Worker.__init__(self)
+        super().__init__()
 
         self._phyai_cfg = cfg.rollout.get("phyai", {})
         self._phyai_plugin = self._phyai_cfg.get("plugin", "pi05")

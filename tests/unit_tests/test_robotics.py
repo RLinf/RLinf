@@ -8094,12 +8094,20 @@ def test_dummy_env_and_wrapper_use_custom_driver_contract(registered_tool, monke
 
 def test_connected_env_uses_part_dimensions(registered_tool):
     from rlinf.envs.real.franka import FrankaEnv
+    from rlinf.robotics import FrankaConfig, RobotInfo
 
     tool = registered_tool(gain=1.0)
-    env = FrankaEnv.__new__(FrankaEnv)
+    env = FrankaEnv(
+        {"is_dummy": True, "hand_action_scale": 1.0},
+        robot_info=RobotInfo(
+            type="Robot",
+            model="Franka",
+            config=FrankaConfig(
+                node_rank=0, robot_ip="10.0.0.1", camera_serials=["dummy"]
+            ),
+        ),
+    )
     env._end_effector = tool
-    env._last_hand_command = None
-    env.config = SimpleNamespace(hand_action_scale=1.0)
     assert env.action_parts()[-1].width == 3
     env._end_effector_action(np.array([0.2, 0.4, 0.6]))
     np.testing.assert_allclose(tool.get_state(), [0.2, 0.4, 0.6])
@@ -9244,26 +9252,41 @@ def test_r2_servo_loop_stops_quietly_only_when_ros_shuts_down(caplog):
             robot.disconnect()
 
 
-def test_r2_kinematics_adapter_and_pico_joint():
-    """R2KinematicsAdapter solves 6-DoF TCP targets on 7-DoF R2 arms and drives PicoJoint."""
-    import json
+def _make_r2_pico_joint():
+    from rlinf.robotics.parts.arms import R2KinematicsAdapter
+    from rlinf.robotics.parts.teleop import PicoJoint
 
+    return PicoJoint(
+        kinematics=lambda: R2KinematicsAdapter("right"),
+        joints=slice(0, 7),
+        grip=slice(7, 8),
+        joint_step_limits=(0.08, 0.08, 0.08, 0.08, 0.12, 0.12, 0.12),
+        hand="right",
+        zmq_addr="tcp://x:1",
+        gripper_trigger="trigger",
+        gripper_while_idle=True,
+        pause_on_controller_loss=True,
+        calibration={
+            "enabled": True,
+            "auto_calibrate_on_start": True,
+            "required": False,
+            "button": "trigger",
+        },
+    )
+
+
+def test_r2_kinematics_adapter_fk_ik_and_limits():
+    """R2KinematicsAdapter solves 6-DoF TCP targets on both 7-DoF R2 arms and rejects invalid inputs."""
     import numpy as np
-    from robot_mocks import mocked_sdks
-    from robot_mocks.teleop import pico_packet
     from scipy.spatial.transform import Rotation as R
 
-    from rlinf.robotics.parts.arms import (
-        R2IKConfig,
-        R2KinematicsAdapter,
-    )
+    from rlinf.robotics.parts.arms import R2IKConfig, R2KinematicsAdapter
     from rlinf.robotics.parts.arms.r2 import (
         R2_LEFT_HOME_QPOS,
         R2_LEFT_READY_QPOS,
         R2_RIGHT_HOME_QPOS,
         R2_RIGHT_READY_QPOS,
     )
-    from rlinf.robotics.parts.teleop import PicoJoint
 
     for side, home_q, seed in (
         ("left", R2_LEFT_HOME_QPOS, R2_LEFT_READY_QPOS),
@@ -9280,7 +9303,6 @@ def test_r2_kinematics_adapter_and_pico_joint():
         start_pose = solver.fk(seed)
         assert start_pose.shape == (4, 4)
 
-        # 3 cm forward (+X), 2 cm up (+Z), and 5 deg yaw rotation
         target = start_pose.copy()
         target[:3, 3] += np.array([0.03, 0.0, 0.02], dtype=np.float64)
         target[:3, :3] = (
@@ -9293,17 +9315,14 @@ def test_r2_kinematics_adapter_and_pico_joint():
         reached = solver.fk(res.q_target)
         assert np.allclose(reached[:3, 3], target[:3, 3], atol=2e-3)
 
-        # 10 cm forward (+X) boundary projection from ready pose succeeds without residual freeze
         fwd_target = start_pose.copy()
         fwd_target[:3, 3] += np.array([0.10, 0.0, 0.0], dtype=np.float64)
         fwd_res = solver.solve(fwd_target, seed)
         assert fwd_res.success is True, (
             f"{side} 10cm forward solve failed: {fwd_res.reason}"
         )
-        fwd_reached = solver.fk(fwd_res.q_target)
-        assert fwd_reached[0, 3] > start_pose[0, 3] + 0.03
+        assert solver.fk(fwd_res.q_target)[0, 3] > start_pose[0, 3] + 0.03
 
-        # Large 44 cm + 60 deg teleop sweep clamps lookahead and succeeds on first try
         sweep_target = start_pose.copy()
         sweep_target[:3, 3] += np.array([0.25, -0.35, 0.10], dtype=np.float64)
         sweep_target[:3, :3] = (
@@ -9315,41 +9334,32 @@ def test_r2_kinematics_adapter_and_pico_joint():
             f"{side} large sweep solve failed: {sweep_res.reason}"
         )
 
-        # Out-of-limits seed is rejected immediately
         bad_seed = seed.copy()
         bad_seed[0] = 10.0
         bad_res = solver.solve(target, bad_seed)
-        assert bad_res.success is False
-        assert bad_res.reason == "seed_out_of_limits"
+        assert bad_res.success is False and bad_res.reason == "seed_out_of_limits"
 
-        # Unreachable target 5 meters away fails cleanly
         far_target = start_pose.copy()
         far_target[:3, 3] += np.array([5.0, 0.0, 0.0], dtype=np.float64)
-        far_res = solver.solve(far_target, seed)
-        assert far_res.success is False
+        assert solver.solve(far_target, seed).success is False
 
-    # Drive 7-DoF R2 right arm through PicoJoint even when headset pose is untracked (required=False)
+
+def test_pico_joint_r2_clutching_and_regrip_tracking():
+    """PicoJoint drives R2 arm with untracked headset and re-anchors cleanly on clutch re-grip."""
+    import json
+
+    import numpy as np
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+    from scipy.spatial.transform import Rotation as R
+
+    from rlinf.robotics.parts.arms.r2 import R2_RIGHT_READY_QPOS
+
     with mocked_sdks():
         from rlinf.robotics.parts.transports import pico as transport
 
         zmq = transport.zmq
-        pico = PicoJoint(
-            kinematics=lambda: R2KinematicsAdapter("right"),
-            joints=slice(0, 7),
-            grip=slice(7, 8),
-            joint_step_limits=(0.08, 0.08, 0.08, 0.08, 0.12, 0.12, 0.12),
-            hand="right",
-            zmq_addr="tcp://x:1",
-            gripper_trigger="trigger",
-            gripper_while_idle=True,
-            pause_on_controller_loss=True,
-            calibration={
-                "enabled": True,
-                "auto_calibrate_on_start": True,
-                "required": False,
-                "button": "trigger",
-            },
-        )
+        pico = _make_r2_pico_joint()
         context = {
             "joint_positions": np.concatenate(
                 [R2_RIGHT_READY_QPOS.astype(np.float64), [1.0]]
@@ -9381,37 +9391,30 @@ def test_r2_kinematics_adapter_and_pico_joint():
                 lambda r: r["position_delta"][0] > 0.03,
             )
             step = pico.action(moved, context)
-            assert step.driving
-            assert step.info["ik_fault"] is None
+            assert step.driving and step.info["ik_fault"] is None
             fk_before = pico._kinematics.fk(R2_RIGHT_READY_QPOS)
             fk_after = pico._kinematics.fk(step.parts["arm"])
             assert fk_after[0, 3] > fk_before[0, 3] + 0.008
 
-            # Clutching / re-grip: release side button, relocate and rotate controller
-            # in space, then re-squeeze side button at the displaced arm posture.
             displaced_q = step.parts["arm"].astype(np.float64).copy()
             displaced_ctx = {
                 "joint_positions": np.concatenate([displaced_q, [1.0]]),
             }
+            regrip_pose = [0.25, -0.15, 0.30]
+            regrip_quat = list(
+                R.from_euler("xyz", [20.0, -15.0, 35.0], degrees=True).as_quat()
+            )
             _settle(
                 zmq,
                 pico,
                 pico_packet(
                     right={
                         "grip": 0.0,
-                        "position": [0.25, -0.15, 0.30],
-                        "orientation": list(
-                            R.from_euler(
-                                "xyz", [20.0, -15.0, 35.0], degrees=True
-                            ).as_quat()
-                        ),
+                        "position": regrip_pose,
+                        "orientation": regrip_quat,
                     }
                 ),
                 lambda r: not r["held"],
-            )
-            regrip_pose = [0.25, -0.15, 0.30]
-            regrip_quat = list(
-                R.from_euler("xyz", [20.0, -15.0, 35.0], degrees=True).as_quat()
             )
             regripped = _settle(
                 zmq,
@@ -9425,15 +9428,10 @@ def test_r2_kinematics_adapter_and_pico_joint():
                 ),
                 lambda r: r["held"] and r["grip_epoch"] >= 2,
             )
-            # Even if action() was not called during the released interval,
-            # the incremented grip_epoch re-anchors _held_from to displaced_q
-            # with zero posture jump.
             regrip_anchor = pico.action(regripped, displaced_ctx)
             assert regrip_anchor.driving
             assert np.allclose(regrip_anchor.parts["arm"], displaced_q, atol=1e-4)
 
-            # Moving left (-X in PICO = +Y in robot) from the re-gripped anchor
-            # tracks smoothly in +Y without snapping back toward READY_QPOS.
             regrip_moved = _settle(
                 zmq,
                 pico,
@@ -9451,14 +9449,46 @@ def test_r2_kinematics_adapter_and_pico_joint():
                 lambda r: r["position_delta"][1] > 0.03,
             )
             regrip_step = pico.action(regrip_moved, displaced_ctx)
-            assert regrip_step.driving
-            assert regrip_step.info["ik_fault"] is None
-            fk_regrip_before = pico._kinematics.fk(displaced_q)
-            fk_regrip_after = pico._kinematics.fk(regrip_step.parts["arm"])
-            assert fk_regrip_after[1, 3] > fk_regrip_before[1, 3] + 0.008
+            assert regrip_step.driving and regrip_step.info["ik_fault"] is None
+            assert (
+                pico._kinematics.fk(regrip_step.parts["arm"])[1, 3]
+                > pico._kinematics.fk(displaced_q)[1, 3] + 0.008
+            )
+        finally:
+            pico.disconnect()
 
-            # Index trigger closes gripper even when grip is released, and
-            # intermediate encoder feedback (0.65) does not overwrite the 0.0 target.
+
+def test_pico_joint_r2_trigger_gripper_and_untracked_recovery(caplog):
+    """PicoJoint latches trigger gripper targets across mid-travel feedback and untracked poses."""
+    import numpy as np
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.robotics.parts.arms.r2 import R2_RIGHT_READY_QPOS
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.transports import pico as transport
+
+        zmq = transport.zmq
+        pico = _make_r2_pico_joint()
+        context = {
+            "joint_positions": np.concatenate(
+                [R2_RIGHT_READY_QPOS.astype(np.float64), [1.0]]
+            )
+        }
+        mid_travel_ctx = {
+            "joint_positions": np.concatenate(
+                [R2_RIGHT_READY_QPOS.astype(np.float64), [0.65]]
+            )
+        }
+        pico.connect()
+        try:
+            _settle(
+                zmq,
+                pico,
+                pico_packet(),
+                lambda r: r["ready"] and r["calibrated"] and not r["held"],
+            )
             trig_close = _settle(
                 zmq,
                 pico,
@@ -9469,11 +9499,6 @@ def test_r2_kinematics_adapter_and_pico_joint():
             assert act_close.driving
             assert act_close.parts["end_effector"][0] == pytest.approx(0.0)
 
-            mid_travel_ctx = {
-                "joint_positions": np.concatenate(
-                    [R2_RIGHT_READY_QPOS.astype(np.float64), [0.65]]
-                )
-            }
             trig_hold_closed = _settle(
                 zmq,
                 pico,
@@ -9484,8 +9509,6 @@ def test_r2_kinematics_adapter_and_pico_joint():
                 0
             ] == pytest.approx(0.0)
 
-            # Releasing index trigger opens gripper back to 1.0, and reading
-            # last_reading does not consume the falling-edge open_pressed state.
             trig_open = _settle(
                 zmq,
                 pico,
@@ -9497,9 +9520,6 @@ def test_r2_kinematics_adapter_and_pico_joint():
             assert act_open.driving
             assert act_open.parts["end_effector"][0] == pytest.approx(1.0)
 
-            # Even when optical 6-DoF pose is untracked (invalid_pose=True),
-            # trigger/button closes the gripper and hold_until_released preserves
-            # the latched 0.0 target instead of freezing at mid-travel 0.65.
             untracked_close = _settle(
                 zmq,
                 pico,
@@ -9533,9 +9553,6 @@ def test_r2_kinematics_adapter_and_pico_joint():
             assert not act_untracked_hold.driving
             assert act_untracked_hold.parts["end_effector"][0] == pytest.approx(0.0)
 
-            # Because grip was released (0.0) while untracked, squeezing grip on
-            # the very first valid-pose frame immediately drives the arm without
-            # requiring a second release-and-squeeze cycle.
             reengaged = _settle(
                 zmq,
                 pico,
@@ -9543,6 +9560,18 @@ def test_r2_kinematics_adapter_and_pico_joint():
                 lambda r: r["held"] and not r.get("invalid_pose", False),
             )
             assert pico.action(reengaged, mid_travel_ctx).driving
+
+            with caplog.at_level("WARNING"):
+                active_trig = _settle(
+                    zmq,
+                    pico,
+                    pico_packet(
+                        right={"grip": 1.0, "trigger": 0.9, "position": [0.0, 0.0, 0.0]}
+                    ),
+                    lambda r: r["held"] and r["grip_close"],
+                )
+            assert "Ignoring PICO calibration while control is active" in caplog.text
+            assert pico.action(active_trig, mid_travel_ctx).driving
         finally:
             pico.disconnect()
 
@@ -9948,3 +9977,312 @@ def test_ur_rejects_invalid_camera_capture_settings(settings):
 
     with pytest.raises(ValueError, match="camera_"):
         UR5eConfig(node_rank=0, **settings)
+
+
+@pytest.mark.cpu_only
+def test_rot6d_and_se3_lie_group_invariants_property() -> None:
+    """Hypothesis property test: rot6d/SO(3)/SE(3) orthonormality, gauge invariance, and group roundtrips."""
+    import numpy as np
+    import torch
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+    from scipy.spatial.transform import Rotation as R
+
+    from rlinf.utils.rot6d import (
+        SE3_to_pose,
+        canonicalize_rot6d,
+        matrix_to_rot6d,
+        pose_to_SE3,
+        quat_xyzw_to_rot6d,
+        quaternion_wxyz_to_rot6d,
+        rot6d_to_matrix,
+        rot6d_to_quat_xyzw,
+        rot6d_to_quat_xyzw_safe,
+        se3_body_compose,
+        se3_body_delta,
+        tensor_rot6d_to_matrix,
+    )
+
+    angle_st = st.floats(min_value=-3.14, max_value=3.14, allow_nan=False)
+    pos_st = st.floats(min_value=-5.0, max_value=5.0, allow_nan=False)
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        euler_a=st.tuples(angle_st, angle_st, angle_st),
+        euler_b=st.tuples(angle_st, angle_st, angle_st),
+        xyz_a=st.tuples(pos_st, pos_st, pos_st),
+        xyz_b=st.tuples(pos_st, pos_st, pos_st),
+        scale1=st.floats(min_value=0.1, max_value=5.0, allow_nan=False),
+        scale2=st.floats(min_value=0.1, max_value=5.0, allow_nan=False),
+        shear=st.floats(min_value=-3.0, max_value=3.0, allow_nan=False),
+    )
+    def _check(
+        euler_a: tuple[float, float, float],
+        euler_b: tuple[float, float, float],
+        xyz_a: tuple[float, float, float],
+        xyz_b: tuple[float, float, float],
+        scale1: float,
+        scale2: float,
+        shear: float,
+    ) -> None:
+        mat_a = R.from_euler("xyz", euler_a).as_matrix().astype(np.float32)
+        mat_b = R.from_euler("xyz", euler_b).as_matrix().astype(np.float32)
+        r6_a = matrix_to_rot6d(mat_a)
+        r6_b = matrix_to_rot6d(mat_b)
+
+        # SO(3) orthonormality, right-handedness, and Gram-Schmidt gauge invariance.
+        perturbed = np.concatenate(
+            [scale1 * r6_a[:3], scale2 * r6_a[3:] + shear * r6_a[:3]]
+        )
+        decoded_np = rot6d_to_matrix(perturbed)
+        np.testing.assert_allclose(decoded_np @ decoded_np.T, np.eye(3), atol=1e-5)
+        assert np.linalg.det(decoded_np) == pytest.approx(1.0, abs=1e-5)
+        np.testing.assert_allclose(decoded_np, mat_a, atol=1e-5)
+
+        # PyTorch canonicalize_rot6d / tensor_rot6d_to_matrix match NumPy.
+        t_pert = torch.from_numpy(perturbed.astype(np.float32))
+        np.testing.assert_allclose(canonicalize_rot6d(t_pert).numpy(), r6_a, atol=1e-5)
+        np.testing.assert_allclose(
+            tensor_rot6d_to_matrix(t_pert).numpy(), mat_a, atol=1e-5
+        )
+
+        # Quaternion xyzw <-> wxyz <-> rot6d differential equivalence (up to sign).
+        q_xyzw = rot6d_to_quat_xyzw(r6_a)
+        np.testing.assert_allclose(quat_xyzw_to_rot6d(q_xyzw), r6_a, atol=1e-5)
+        q_wxyz = torch.tensor(
+            [q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=torch.float32
+        )
+        np.testing.assert_allclose(
+            quaternion_wxyz_to_rot6d(q_wxyz).numpy(), r6_a, atol=1e-5
+        )
+
+        # SE(3) pose roundtrip and body-frame delta/compose group laws.
+        ta = pose_to_SE3(np.array(xyz_a), r6_a)
+        tb = pose_to_SE3(np.array(xyz_b), r6_b)
+        xyz_rt, r6_rt = SE3_to_pose(ta)
+        np.testing.assert_allclose(xyz_rt, np.array(xyz_a, dtype=np.float32), atol=1e-5)
+        np.testing.assert_allclose(r6_rt, r6_a, atol=1e-5)
+
+        t_delta = se3_body_delta(ta, tb)
+        np.testing.assert_allclose(se3_body_compose(ta, t_delta), tb, atol=1e-5)
+        np.testing.assert_allclose(se3_body_delta(ta, ta), np.eye(4), atol=1e-5)
+
+        # Safe decoder matches strict decoder on valid input and falls back on degenerate input.
+        fallback = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        np.testing.assert_allclose(
+            rot6d_to_quat_xyzw_safe(r6_a, fallback), q_xyzw, atol=1e-6
+        )
+        np.testing.assert_array_equal(
+            rot6d_to_quat_xyzw_safe(np.zeros(6, dtype=np.float32), fallback), fallback
+        )
+        np.testing.assert_array_equal(
+            rot6d_to_quat_xyzw_safe(np.full(6, np.nan, dtype=np.float32), fallback),
+            fallback,
+        )
+
+    _check()
+
+
+def test_pico_transport_clutch_and_calibration_state_machine() -> None:
+    """Stateful model: PicoExpert clutch epoch, anchor reset, and active-control calibration lock."""
+    import json
+    import threading
+
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    with mocked_sdks():
+        from rlinf.robotics.parts.transports import pico as transport_mod
+        from rlinf.robotics.parts.transports.pico import PicoExpert
+
+        class PicoClutchStateMachine(RuleBasedStateMachine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.zmq = transport_mod.zmq
+                self.pico = PicoExpert(
+                    zmq_addr="tcp://x:1",
+                    hand="right",
+                    control_trigger="grip",
+                    gripper_trigger="trigger",
+                    calibration={
+                        "enabled": True,
+                        "auto_calibrate_on_start": True,
+                        "required": True,
+                        "button": "trigger",
+                        "allow_while_active": False,
+                    },
+                )
+                self.ts = 1
+                self.prev_held = False
+                self.prev_epoch = 0
+                self._wait = threading.Event()
+                self.zmq.frame = json.dumps(
+                    {
+                        **json.loads(pico_packet(right={"grip": 0.0, "trigger": 0.0})),
+                        "timestamp_ns": self.ts,
+                    }
+                )
+                self.pico.start()
+                self._deliver(pico_packet(right={"grip": 0.0, "trigger": 0.0}))
+
+            def teardown(self) -> None:
+                self.pico.stop()
+
+            def _deliver(self, packet_json: str) -> dict:
+                self.ts += 1
+                payload = json.loads(packet_json)
+                payload["timestamp_ns"] = self.ts
+                self.zmq.frame = json.dumps(payload)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if self.pico._last_timestamp_ns == self.ts:
+                        return self.pico.get_reading()
+                    self._wait.wait(0.001)
+                raise AssertionError("Timed out delivering PICO packet")
+
+            @rule(
+                grip=st.sampled_from([0.0, 1.0]),
+                trigger=st.sampled_from([0.0, 0.9]),
+                dx=st.floats(min_value=-0.2, max_value=0.2),
+                dy=st.floats(min_value=-0.2, max_value=0.2),
+                dz=st.floats(min_value=-0.2, max_value=0.2),
+                valid_pose=st.booleans(),
+            )
+            def send_packet(
+                self,
+                grip: float,
+                trigger: float,
+                dx: float,
+                dy: float,
+                dz: float,
+                valid_pose: bool,
+            ) -> None:
+                right: dict = {
+                    "grip": grip,
+                    "trigger": trigger,
+                    "position": [dx, dy, dz],
+                }
+                if not valid_pose:
+                    right["orientation"] = [0.0, 0.0, 0.0, 0.0]
+                reading = self._deliver(pico_packet(right=right))
+                assert reading["ready"] is True
+                assert reading["calibrated"] is True
+
+                if not valid_pose:
+                    assert reading["held"] is False
+                    assert reading.get("invalid_pose") is True
+                    assert reading["grip_epoch"] == self.prev_epoch
+                elif grip > 0.5:
+                    assert reading["held"] is True
+                    if not self.prev_held:
+                        assert reading["grip_epoch"] == self.prev_epoch + 1
+                        np.testing.assert_allclose(
+                            reading["position_delta"], np.zeros(3), atol=1e-6
+                        )
+                    else:
+                        assert reading["grip_epoch"] == self.prev_epoch
+                else:
+                    assert reading["held"] is False
+                    assert reading["grip_epoch"] == self.prev_epoch
+
+                self.prev_held = bool(reading["held"])
+                self.prev_epoch = int(reading["grip_epoch"])
+
+            @invariant()
+            def finite_deltas_and_monotonic_epoch(self) -> None:
+                r = self.pico.last_reading
+                assert np.all(np.isfinite(r["position_delta"]))
+                assert np.all(np.isfinite(r["rotation_delta"]))
+                assert r.get("grip_epoch", 0) >= self.prev_epoch
+
+        run_state_machine_as_test(
+            PicoClutchStateMachine,
+            settings=settings(max_examples=15, stateful_step_count=12, deadline=None),
+        )
+
+
+_AUTOCONFIG_SCENARIO = os.path.join(
+    os.path.dirname(__file__), "_robot_autoconfig_cluster.py"
+)
+_AUTOCONFIG_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_AUTOCONFIG_MODES = (
+    "create_multi",
+    "create_single",
+    "explicit_fill",
+    "gim_create",
+    "so101_create",
+    "gating",
+    "mismatch_low",
+    "mismatch_high",
+    "mismatch_secondary",
+    "yaml_single",
+    "yaml_multi",
+    "yaml_dosw1",
+)
+
+
+def _run_autoconfig_scenario(mode: str):
+    import subprocess
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (_AUTOCONFIG_REPO_ROOT, env.get("PYTHONPATH")) if path
+    )
+    env["RAY_ADDRESS"] = "local"
+    env["RAY_USAGE_STATS_ENABLED"] = "0"
+    return subprocess.run(
+        [sys.executable, _AUTOCONFIG_SCENARIO, mode],
+        capture_output=True,
+        text=True,
+        timeout=420,
+        env=env,
+    )
+
+
+def _max_parallel_autoconfig_scenarios() -> int:
+    cpus = os.cpu_count() or 1
+    try:
+        mem_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (AttributeError, ValueError, OSError):
+        return min(3, cpus)
+    if mem_bytes <= 0:
+        return min(3, cpus)
+    return max(1, min(3, cpus, mem_bytes // (10 * 1024**3)))
+
+
+@pytest.fixture(scope="module")
+def autoconfig_scenario_results():
+    """Run isolated robot-autoconfig scenario subprocesses with bounded concurrency."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    workers = _max_parallel_autoconfig_scenarios()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return dict(
+            zip(
+                _AUTOCONFIG_MODES,
+                pool.map(_run_autoconfig_scenario, _AUTOCONFIG_MODES),
+                strict=True,
+            )
+        )
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("mode", _AUTOCONFIG_MODES)
+def test_real_cluster_robot_autoconfig(mode: str, autoconfig_scenario_results):
+    result = autoconfig_scenario_results[mode]
+    assert f"{mode}:OK" in result.stdout, (
+        f"scenario {mode} failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    assert result.returncode == 0

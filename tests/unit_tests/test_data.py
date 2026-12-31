@@ -16,6 +16,7 @@
 
 import asyncio
 import copy
+import functools
 import importlib.util
 import inspect
 import json
@@ -38,9 +39,21 @@ import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
+from testing_workers import (
+    CpuTorchPlatform,
+    SingleActorProbePool,
+    WorkerReinitGuard,
+    make_cpu_placement_cfg,
+    make_cpu_vla_sft_cfg,
+    make_probe_async_env_worker_cls,
+    make_probe_async_rollout_worker_cls,
+    make_probe_data_collector_cls,
+    make_probe_env_worker_cls,
+    make_probe_rollout_worker_cls,
+    make_probe_vla_sft_worker_cls,
+)
 
 import rlinf.data.datasets.d4rl as d4rl_dataset_module
-import rlinf.utils.obs_compression as obs_compression
 from rlinf.algorithms.prefix_off_policy.replay import PrefixReplayService
 from rlinf.data.datasets.d4rl import D4RLDataset
 from rlinf.data.datasets.reasoning.dataset import ReasoningDataset
@@ -77,11 +90,11 @@ from rlinf.data.storage.lerobot import add_frame_to_dataset, episode_boundaries
 from rlinf.data.storage.lerobot.compat import index_episode_subset_by_id
 from rlinf.data.storage.lerobot.writer import LeRobotDatasetWriter
 from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
-from rlinf.envs.layout import EnvAssignment, EnvLayout
+from rlinf.envs.layout import EnvLayout
 from rlinf.envs.sim.diffusion import build_reward_dataset
 from rlinf.envs.wrappers.collect_episode import CollectEpisode
 from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
-from rlinf.scheduler import AcceleratorType
+from rlinf.scheduler import Cluster, Worker
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.scheduler.channel.hooks import ChannelContext
 from rlinf.scheduler.cluster.utils import (
@@ -111,6 +124,75 @@ from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 def _scalar_trajectory(value: float) -> Trajectory:
     """One-sample trajectory so checkpoint tests write only tiny files."""
     return Trajectory(max_episode_length=1, rewards=torch.full((1, 1, 1), float(value)))
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    yield Cluster(num_nodes=1)
+
+
+@pytest.fixture(scope="module")
+def probe_pool(cluster):
+    pool = SingleActorProbePool(cluster)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
+
+_DATA_COLLECTOR_DEFAULT_CFG = OmegaConf.create(
+    {"runner": {"num_data_episodes": 1}, "env": {"eval": {}}}
+)
+
+
+def _run_env_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
+
+
+def _run_async_env_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_async_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
+
+
+def _run_rollout_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_rollout_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
+
+
+def _run_async_rollout_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_async_rollout_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
+
+
+def _run_vla_sft_scenario(probe_pool, cfg, fn, **kwargs):
+    return probe_pool.run(
+        make_probe_vla_sft_worker_cls(),
+        (make_cpu_vla_sft_cfg(),),
+        cfg,
+        fn,
+        **kwargs,
+    )
 
 
 def _env_trajectory(env_name: str, value: float, length: int = 4) -> Trajectory:
@@ -478,7 +560,8 @@ def test_prefix_chunk_replay_handles_missing_rewards_or_dones():
 def test_prefix_schedule_waits_for_every_env_buffer_before_training(
     monkeypatch, tmp_path
 ):
-    from rlinf.algorithms.prefix_off_policy.schedule import PrefixUpdateSchedule
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.scheduler import Worker
     from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
         AsyncPrefixOffPolicyFSDPPolicy,
@@ -493,11 +576,18 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
             empty_cache=lambda: None,
         ),
     )
-    worker = object.__new__(AsyncPrefixOffPolicyFSDPPolicy)
-    worker.cfg = OmegaConf.create(
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{tmp_path / 'prefix-schedule'}",
+        rank=0,
+        world_size=1,
+    )
+    worker = build_local_embodied_fsdp_actor(
+        AsyncPrefixOffPolicyFSDPPolicy,
         {
             "actor": {},
             "algorithm": {
+                "loss_type": "prefix_ac",
                 "update_epoch": 2,
                 "replay_buffer": {"min_buffer_size": 1},
                 "rlt_schedule": {
@@ -507,26 +597,15 @@ def test_prefix_schedule_waits_for_every_env_buffer_before_training(
                     "train_every_transitions": 1,
                 },
             },
-        }
+        },
     )
-    worker.update_schedule = PrefixUpdateSchedule(worker.cfg)
     worker.update_schedule.record_ingest(transitions=4, completed_episodes=1)
-    worker.demo_buffer = None
-    worker.update_step = 0
-    worker.cfg.env = {"train": {}}
-    worker.replay_service = PrefixReplayService(worker.cfg)
     worker.replay_buffer = EnvReplayBuffer(
         {
             name: TrajectoryReplayBuffer(seed=0, sample_window_size=100)
             for name in ("fast", "slow")
         },
         {"fast": 1.0, "slow": 1.0},
-    )
-    torch.distributed.init_process_group(
-        "gloo",
-        init_method=f"file://{tmp_path / 'prefix-schedule'}",
-        rank=0,
-        world_size=1,
     )
     try:
         worker.replay_buffer.add_trajectories([_env_trajectory("fast", 1.0)])
@@ -1747,155 +1826,163 @@ def test_env_output_preserves_nested_observations():
     ids=["optional-setting-absent", "fixed-reset-ids"],
 )
 def test_env_worker_finishes_eval_with_optional_fixed_reset_ids(
-    reset_config, expected_updates
+    probe_pool, reset_config, expected_updates
 ):
-    class EvalEnv:
-        reset_updates = 0
-
-        def update_reset_state_ids(self):
-            self.reset_updates += 1
-
-    worker = object.__new__(EnvWorker)
-    worker.stage_num = 1
-    worker.eval_env_list = [EvalEnv()]
-    worker.cfg = OmegaConf.create(
-        {"env": {"eval": {"auto_reset": False, "video_cfg": {"save_video": False}}}}
+    cfg = OmegaConf.create(
+        {
+            "runner": {"only_eval": True},
+            "env": {"eval": {"auto_reset": False, "video_cfg": {"save_video": False}}},
+            "rollout": {"pipeline_stage_num": 1},
+        }
     )
-    worker.cfg.env.eval.update(reset_config)
-    OmegaConf.set_struct(worker.cfg, True)
-    worker.eval_assignment = EnvAssignment(None, worker.cfg.env.eval, 0, 1)
+    cfg.env.eval.update(reset_config)
 
-    worker.finish_rollout(mode="eval")
+    def _scenario(worker, expected=expected_updates):
+        class EvalEnv:
+            reset_updates = 0
 
-    assert worker.eval_env_list[0].reset_updates == expected_updates
+            def update_reset_state_ids(self):
+                self.reset_updates += 1
+
+        OmegaConf.set_struct(worker.cfg, True)
+        worker.eval_env_list = [EvalEnv()]
+        worker.finish_rollout(mode="eval")
+        assert worker.eval_env_list[0].reset_updates == expected
+
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 @pytest.mark.parametrize("array_type", [torch.tensor, np.array])
 @pytest.mark.parametrize("later_reset", [False, True])
-def test_env_worker_restores_terminal_observations(array_type, later_reset):
-    def observation(value):
-        return {
-            "states": array_type([[value], [value + 1]]),
-            "task_descriptions": [f"task {value}", f"task {value + 1}"],
-            "history": {
-                "main_images": array_type([[[value]], [[value + 1]]]),
-                "frame_mask": array_type([[False, True], [True, True]]),
-                "time_offsets": array_type([[0.0, -value / 10], [-value / 10, 0.0]]),
-            },
-        }
-
-    current, terminal = observation(1), observation(7)
-    original = copy.deepcopy(current)
-    infos = [
-        {
-            "final_observation": terminal,
-            "_final_observation": array_type([[True], [False]]),
-        }
-    ]
-    if later_reset:
-        infos.append(
-            {
-                "final_observation": observation(11),
-                "_final_observation": array_type([[False], [True]]),
+def test_env_worker_restores_terminal_observations(probe_pool, array_type, later_reset):
+    def _scenario(worker):
+        def observation(value):
+            return {
+                "states": array_type([[value], [value + 1]]),
+                "task_descriptions": [f"task {value}", f"task {value + 1}"],
+                "history": {
+                    "main_images": array_type([[[value]], [[value + 1]]]),
+                    "frame_mask": array_type([[False, True], [True, True]]),
+                    "time_offsets": array_type(
+                        [[0.0, -value / 10], [-value / 10, 0.0]]
+                    ),
+                },
             }
+
+        current, terminal = observation(1), observation(7)
+        original = copy.deepcopy(current)
+        infos = [
+            {
+                "final_observation": terminal,
+                "_final_observation": array_type([[True], [False]]),
+            }
+        ]
+        if later_reset:
+            infos.append(
+                {
+                    "final_observation": observation(11),
+                    "_final_observation": array_type([[False], [True]]),
+                }
+            )
+        merged = worker._build_chunk_final_obs([current], infos)
+
+        expected = observation(7)
+        second = observation(11 if later_reset else 1)
+        expected["states"][1] = second["states"][1]
+        expected["task_descriptions"][1] = second["task_descriptions"][1]
+        for key in expected["history"]:
+            expected["history"][key][1] = second["history"][key][1]
+        for key in ("states", "history"):
+            torch.testing.assert_close(merged[key], expected[key])
+            torch.testing.assert_close(current[key], original[key])
+        assert merged["task_descriptions"] == expected["task_descriptions"]
+        assert current["task_descriptions"] == original["task_descriptions"]
+        merged["history"]["main_images"][0] = 100
+        merged["task_descriptions"][0] = "changed"
+        np.testing.assert_array_equal(
+            terminal["history"]["main_images"], [[[7]], [[8]]]
         )
-    worker = object.__new__(EnvWorker)
-    merged = worker._build_chunk_final_obs([current], infos)
+        assert terminal["task_descriptions"] == ["task 7", "task 8"]
 
-    expected = observation(7)
-    second = observation(11 if later_reset else 1)
-    expected["states"][1] = second["states"][1]
-    expected["task_descriptions"][1] = second["task_descriptions"][1]
-    for key in expected["history"]:
-        expected["history"][key][1] = second["history"][key][1]
-    for key in ("states", "history"):
-        torch.testing.assert_close(merged[key], expected[key])
-        torch.testing.assert_close(current[key], original[key])
-    assert merged["task_descriptions"] == expected["task_descriptions"]
-    assert current["task_descriptions"] == original["task_descriptions"]
-    merged["history"]["main_images"][0] = 100
-    merged["task_descriptions"][0] = "changed"
-    np.testing.assert_array_equal(terminal["history"]["main_images"], [[[7]], [[8]]])
-    assert terminal["task_descriptions"] == ["task 7", "task 8"]
+    _run_env_scenario(probe_pool, None, _scenario)
 
 
-def test_vla_sft_checkpoint_restores_data_order_and_rng(tmp_path, monkeypatch):
-    from torch.utils.data.distributed import DistributedSampler
-    from torchdata.stateful_dataloader import StatefulDataLoader
+def test_vla_sft_checkpoint_restores_data_order_and_rng(probe_pool, tmp_path):
+    tmp_dir = str(tmp_path)
 
-    from rlinf.data.datasets.common.epoch import forward_set_epoch
-    from rlinf.utils.utils import get_rng_state, set_rng_state
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+    def _scenario(worker):
+        from torch.utils.data.distributed import DistributedSampler
+        from torchdata.stateful_dataloader import StatefulDataLoader
 
-    def gather_object(gathered, state):
-        gathered[0] = state
+        from rlinf.data.datasets.common.epoch import forward_set_epoch
+        from rlinf.utils.utils import get_rng_state, set_rng_state
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_object)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+        def _reset_loader():
+            dataset = torch.arange(40)
+            sampler = DistributedSampler(
+                dataset, num_replicas=1, rank=0, shuffle=True, seed=19
+            )
+            worker.data_loader = StatefulDataLoader(
+                dataset,
+                batch_size=4,
+                sampler=sampler,
+            )
+            worker.data_iter = iter(worker.data_loader)
 
-    def make_worker():
-        dataset = torch.arange(40)
-        sampler = DistributedSampler(
-            dataset, num_replicas=1, rank=0, shuffle=True, seed=19
-        )
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._data_epoch = 0
-        worker.data_loader = StatefulDataLoader(
-            dataset,
-            batch_size=4,
-            sampler=sampler,
-        )
-        worker.data_iter = iter(worker.data_loader)
-        return worker
+        original_rng = get_rng_state()
+        try:
+            _reset_loader()
+            worker._data_epoch = 2
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            worker.data_iter = iter(worker.data_loader)
+            for _ in range(3):
+                next(worker.data_iter)
+            worker._save_data_checkpoint(tmp_dir)
 
-    original_rng = get_rng_state()
-    try:
-        uninterrupted = make_worker()
-        uninterrupted._data_epoch = 2
-        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
-        uninterrupted.data_iter = iter(uninterrupted.data_loader)
-        for _ in range(3):
-            next(uninterrupted.data_iter)
-        uninterrupted._save_data_checkpoint(str(tmp_path))
+            expected_torch = torch.rand(3)
+            expected_numpy = np.random.random(3)
+            expected_python = random.random()
+            expected_remaining = torch.cat(list(worker.data_iter))
+            worker._data_epoch += 1
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            expected_next_epoch = torch.cat(list(worker.data_loader))
 
-        expected_torch = torch.rand(3)
-        expected_numpy = np.random.random(3)
-        expected_python = random.random()
-        expected_remaining = torch.cat(list(uninterrupted.data_iter))
-        uninterrupted._data_epoch += 1
-        forward_set_epoch(uninterrupted.data_loader, uninterrupted._data_epoch)
-        expected_next_epoch = torch.cat(list(uninterrupted.data_loader))
+            _reset_loader()
+            worker._data_epoch = 0
+            torch.manual_seed(101)
+            np.random.seed(101)
+            random.seed(101)
+            worker._load_data_checkpoint(tmp_dir)
 
-        resumed = make_worker()
-        torch.manual_seed(101)
-        np.random.seed(101)
-        random.seed(101)
-        resumed._load_data_checkpoint(str(tmp_path))
+            assert worker._data_epoch == 2
+            torch.testing.assert_close(torch.rand(3), expected_torch, rtol=0, atol=0)
+            np.testing.assert_array_equal(np.random.random(3), expected_numpy)
+            assert random.random() == expected_python
+            first_batch = next(worker.data_iter)
+            torch.testing.assert_close(
+                first_batch, expected_remaining[:4], rtol=0, atol=0
+            )
+            actual_remaining = torch.cat([first_batch, *list(worker.data_iter)])
+            torch.testing.assert_close(
+                actual_remaining, expected_remaining, rtol=0, atol=0
+            )
 
-        assert resumed._data_epoch == 2
-        torch.testing.assert_close(torch.rand(3), expected_torch, rtol=0, atol=0)
-        np.testing.assert_array_equal(np.random.random(3), expected_numpy)
-        assert random.random() == expected_python
-        first_batch = next(resumed.data_iter)
-        torch.testing.assert_close(first_batch, expected_remaining[:4], rtol=0, atol=0)
-        actual_remaining = torch.cat([first_batch, *list(resumed.data_iter)])
-        torch.testing.assert_close(actual_remaining, expected_remaining, rtol=0, atol=0)
+            worker._data_epoch += 1
+            forward_set_epoch(worker.data_loader, worker._data_epoch)
+            actual_next_epoch = torch.cat(list(worker.data_loader))
+            torch.testing.assert_close(
+                actual_next_epoch, expected_next_epoch, rtol=0, atol=0
+            )
+        finally:
+            set_rng_state(original_rng)
 
-        resumed._data_epoch += 1
-        forward_set_epoch(resumed.data_loader, resumed._data_epoch)
-        actual_next_epoch = torch.cat(list(resumed.data_loader))
-        torch.testing.assert_close(
-            actual_next_epoch, expected_next_epoch, rtol=0, atol=0
-        )
-    finally:
-        set_rng_state(original_rng)
+    _run_vla_sft_scenario(probe_pool, None, _scenario)
 
 
 @pytest.mark.parametrize("with_policy_inputs", [False, True])
 @pytest.mark.parametrize("with_reset_mask", [False, True])
 def test_env_output_preserves_optional_fields_through_policy_transport(
+    probe_pool,
     with_policy_inputs,
     with_reset_mask,
 ):
@@ -1905,8 +1992,9 @@ def test_env_output_preserves_optional_fields_through_policy_transport(
     if with_reset_mask:
         obs["reset_mask"] = torch.tensor([True, False, False, True])
     output = EnvOutput(obs=obs, final_obs=obs)
-    env_worker = object.__new__(EnvWorker)
-    policy_input = env_worker._build_policy_input(output)
+    policy_input = _run_env_scenario(
+        probe_pool, OmegaConf.create({}), lambda w: w._build_policy_input(output)
+    )
     restored = []
     for shard in policy_input.split([2, 2]):
         skeleton, tensors = pack_dataclass_tensors(shard)
@@ -3388,53 +3476,64 @@ def test_online_lerobot_accumulator_uses_policy_intervention_metadata():
     assert all("expert_executed" not in frame for frame in episode)
 
 
-def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
-    def _const_policy(value):
-        return SimpleNamespace(
-            predict_action_batch=lambda env_obs, mode: (
-                (a := torch.full((1, 2, 1), value)),
-                {"forward_inputs": {"action": a, "model_action": a}},
-            )
-        )
-
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.model_cfg = SimpleNamespace(model_type="cosmos3", num_action_chunks=2)
-    rollout.algorithm_cfg = {
-        "dagger": {
-            "only_save_expert": False,
-            "online_lerobot": {"enabled": True, "video_window_size": 3},
+def test_online_lerobot_dagger_distinguishes_execution_from_relabeling(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_type": "cosmos3", "num_action_chunks": 2}},
+            "algorithm": {
+                "loss_type": "embodied_dagger",
+                "dagger": {
+                    "only_save_expert": False,
+                    "online_lerobot": {"enabled": True, "video_window_size": 3},
+                },
+            },
+            "rollout": {"collect_prev_infos": False},
         }
-    }
-    rollout.enable_dagger = True
-    rollout.collect_prev_infos = False
-    rollout._train_sampling_params = {}
-    rollout.hf_model = _const_policy(1.0)
-    rollout.expert_model = _const_policy(2.0)
-    accumulator = LeRobotEpisodeAccumulator(num_action_chunks=2, action_dim=1)
-    obs = {"states": torch.zeros(1, 1)}
-    for beta in (0.0, 1.0):
-        actions, result = inspect.unwrap(MultiStepRolloutWorker.predict)(
-            rollout, obs, dagger_beta=beta
-        )
-        observations = [
-            {"states": s} for s in (obs["states"] + actions.cumsum(dim=1)).unbind(dim=1)
-        ]
-        accumulator.append_chunk_episode_data(
-            policy_output=rollout._build_policy_output(actions, result),
-            chunk_actions=actions,
-            initial_observation=obs,
-            obs_list=observations,
-            terminations=torch.tensor([[False, beta == 1.0]]),
-            truncations=torch.zeros(1, 2, dtype=torch.bool),
-            infos_list=[{}, {}],
-        )
-        obs = observations[-1]
+    )
 
-    [episode] = accumulator.drain_episodes()
-    assert [f["state"].item() for f in episode] == [0, 1, 2, 4]
-    assert [f["actions"].item() for f in episode] == [2, 2, 2, 2]
-    assert all(f["intervene_flag"].item() for f in episode)
-    assert [f["expert_executed"].item() for f in episode] == [False, False, True, True]
+    def _scenario(rollout):
+        def _const_policy(value):
+            return SimpleNamespace(
+                predict_action_batch=lambda env_obs, mode: (
+                    (a := torch.full((1, 2, 1), value)),
+                    {"forward_inputs": {"action": a, "model_action": a}},
+                )
+            )
+
+        rollout.hf_model = _const_policy(1.0)
+        rollout.expert_model = _const_policy(2.0)
+        rollout.setup_sample_params()
+        accumulator = LeRobotEpisodeAccumulator(num_action_chunks=2, action_dim=1)
+        obs = {"states": torch.zeros(1, 1)}
+        for beta in (0.0, 1.0):
+            actions, result = rollout.predict(obs, dagger_beta=beta)
+            observations = [
+                {"states": s}
+                for s in (obs["states"] + actions.cumsum(dim=1)).unbind(dim=1)
+            ]
+            accumulator.append_chunk_episode_data(
+                policy_output=rollout._build_policy_output(actions, result),
+                chunk_actions=actions,
+                initial_observation=obs,
+                obs_list=observations,
+                terminations=torch.tensor([[False, beta == 1.0]]),
+                truncations=torch.zeros(1, 2, dtype=torch.bool),
+                infos_list=[{}, {}],
+            )
+            obs = observations[-1]
+
+        [episode] = accumulator.drain_episodes()
+        assert [f["state"].item() for f in episode] == [0, 1, 2, 4]
+        assert [f["actions"].item() for f in episode] == [2, 2, 2, 2]
+        assert all(f["intervene_flag"].item() for f in episode)
+        assert [f["expert_executed"].item() for f in episode] == [
+            False,
+            False,
+            True,
+            True,
+        ]
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
 def test_online_lerobot_accumulator_filters_by_intervention_step_count():
@@ -3535,10 +3634,17 @@ def test_online_lerobot_finishes_recorded_frames_on_an_idle_terminal(only_succes
 
 
 def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.enable_online_lerobot = True
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
+        {
+            "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+            "rollout": {"pipeline_stage_num": 2},
+        },
+    )
     monkeypatch.setattr(
         "rlinf.workers.actor.fsdp_dagger_policy_worker.clear_memory", lambda sync: None
     )
@@ -3561,8 +3667,7 @@ def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
             return SimpleNamespace(async_wait=queue.get)
 
         channel = SimpleNamespace(get=get, get_nowait=queue.get_nowait)
-        receive = inspect.unwrap(EmbodiedDAGGERFSDPPolicy.recv_rollout_trajectories)
-        task = asyncio.create_task(receive(actor, channel))
+        task = asyncio.create_task(actor.recv_rollout_trajectories(channel))
         await asyncio.sleep(0)
         assert not task.done()
         queue.put_nowait([])
@@ -3821,46 +3926,40 @@ def test_robotwin_converter_cli_writes_hwc_lerobot_dataset(tmp_path):
     assert image[1:, 240, 320].max() < 0.2
 
 
-def test_lingbotvlav2_sft_restores_loader_and_rng(tmp_path, monkeypatch):
-    from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+def test_lingbotvlav2_sft_restores_loader_and_rng(probe_pool, tmp_path):
+    tmp_dir = str(tmp_path)
 
-    class _SplitCollator:
-        num_micro_batch = 2
+    def _scenario(worker):
+        from rlinf.data.datasets.lingbotvlav2 import _MicroBatchDataLoader
 
-        def __call__(self, samples):
-            return torch.stack(samples).split(2)
+        class _SplitCollator:
+            num_micro_batch = 2
 
-    def make_worker():
-        worker = object.__new__(FSDPVlaSftWorker)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._data_epoch = 0
-        worker.data_loader = _MicroBatchDataLoader(
-            torch.arange(12),
-            batch_size=4,
-            collate_fn=_SplitCollator(),
-        )
-        worker.data_iter = iter(worker.data_loader)
-        return worker
+            def __call__(self, samples):
+                return torch.stack(samples).split(2)
 
-    def gather_one_rank(output, value):
-        output[0] = value
+        def _reset_loader():
+            worker.data_loader = _MicroBatchDataLoader(
+                torch.arange(12),
+                batch_size=4,
+                collate_fn=_SplitCollator(),
+            )
+            worker.data_iter = iter(worker.data_loader)
 
-    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_one_rank)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
-    baseline = make_worker()
-    assert len(baseline.data_loader) == 6
-    assert torch.equal(next(baseline.data_iter), torch.arange(2))
-    assert torch.equal(next(baseline.data_iter), torch.arange(2, 4))
-    baseline._save_data_checkpoint(str(tmp_path))
-    expected_batch = next(baseline.data_iter)
-    expected_noise = torch.rand(4)
+        _reset_loader()
+        assert len(worker.data_loader) == 6
+        assert torch.equal(next(worker.data_iter), torch.arange(2))
+        assert torch.equal(next(worker.data_iter), torch.arange(2, 4))
+        worker._save_data_checkpoint(tmp_dir)
+        expected_batch = next(worker.data_iter)
+        expected_noise = torch.rand(4)
 
-    resumed = make_worker()
-    resumed._load_data_checkpoint(str(tmp_path))
-    assert torch.equal(next(resumed.data_iter), expected_batch)
-    assert torch.equal(torch.rand(4), expected_noise)
+        _reset_loader()
+        worker._load_data_checkpoint(tmp_dir)
+        assert torch.equal(next(worker.data_iter), expected_batch)
+        assert torch.equal(torch.rand(4), expected_noise)
+
+    _run_vla_sft_scenario(probe_pool, None, _scenario)
 
 
 def test_lingbotvlav2_sft_dataloader_validation(tmp_path):
@@ -3916,9 +4015,10 @@ def test_lingbotvlav2_sft_future_targets_require_future_images(align_params):
         build_lingbotvlav2_sft_dataset(cfg, "robotwin.txt", training_config)
 
 
-def test_offline_lerobot_export_reuses_canonical_frame_conversion():
-    collector = object.__new__(CollectEpisode)
-    collector.num_envs = 1
+def test_offline_lerobot_export_reuses_canonical_frame_conversion(tmp_path):
+    collector = CollectEpisode(
+        SimpleNamespace(num_envs=1), save_dir=str(tmp_path), num_envs=1
+    )
     buffer = {
         "observations": [
             {
@@ -3971,146 +4071,154 @@ def _load_real_data_collector(monkeypatch):
 
 
 def test_replay_collector_skips_start_preview_and_aborted_transitions(
-    monkeypatch, tmp_path
+    tmp_path, probe_pool
 ):
-    module = _load_real_data_collector(monkeypatch)
-
-    class Accumulator:
-        def __init__(self, **kwargs):
-            self.samples = []
-
-        def append(self, step):
-            self.samples.append(
-                (step.curr_obs["states"].item(), step.next_obs["states"].item())
-            )
-
-        def to_trajectory(self):
-            return SimpleNamespace(
-                intervene_flags=torch.zeros(1), samples=self.samples.copy()
-            )
-
-    class Env:
-        index = 0
-
-        def reset(self, **kwargs):
-            return {"states": torch.tensor([[float(self.index)]])}, {}
-
-        def step(self, action):
-            self.index += 1
-            start = self.index in (2, 6)
-            abort = self.index == 4
-            invalid_done = self.index == 8
-            success = self.index == 10
-            done = invalid_done or success
-            pre = self.index in (1, 4, 5)
-            info = {
-                "keyboard_event": ["start" if start else "abort" if abort else None],
-                "keyboard_phase": ["pre" if pre else "rec"],
-                "record_reset": [start or abort],
-                "pre_record": [pre],
-                "manual_done": [done],
-                "recording_invalid": [invalid_done],
-            }
-            return (
-                {"states": torch.tensor([[float(self.index)]])},
-                torch.tensor([float(done)]),
-                torch.tensor([done]),
-                torch.tensor([False]),
-                info,
-            )
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    collector = object.__new__(module.DataCollector)
-    collector.cfg = SimpleNamespace(
-        runner=SimpleNamespace(
-            record_task_description=True, logger=SimpleNamespace(log_path=str(tmp_path))
-        ),
-        env=SimpleNamespace(eval=SimpleNamespace(max_episode_steps=100)),
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "num_data_episodes": 1,
+                "record_task_description": True,
+                "logger": {"log_path": str(tmp_path)},
+            },
+            "env": {"eval": {"max_episode_steps": 100}},
+        }
     )
-    saved = []
-    collector.replay_buffer = SimpleNamespace(
-        add_trajectories=saved.extend,
-        close=lambda: None,
-        auto_save_path=str(tmp_path / "demo_buffer"),
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
+
+    async def _scenario(collector):
+        import examples.embodiment.collect_real_data as collect_mod
+
+        class Accumulator:
+            def __init__(self, **kwargs):
+                self.samples = []
+
+            def append(self, step):
+                self.samples.append(
+                    (step.curr_obs["states"].item(), step.next_obs["states"].item())
+                )
+
+            def to_trajectory(self):
+                return SimpleNamespace(
+                    intervene_flags=torch.zeros(1), samples=self.samples.copy()
+                )
+
+        class Env:
+            index = 0
+            action_space = SimpleNamespace(shape=(14,))
+
+            def reset(self, **kwargs):
+                return {"states": torch.tensor([[float(self.index)]])}, {}
+
+            def step(self, action):
+                self.index += 1
+                start = self.index in (2, 6)
+                abort = self.index == 4
+                invalid_done = self.index == 8
+                success = self.index == 10
+                done = invalid_done or success
+                pre = self.index in (1, 4, 5)
+                info = {
+                    "keyboard_event": [
+                        "start" if start else "abort" if abort else None
+                    ],
+                    "keyboard_phase": ["pre" if pre else "rec"],
+                    "record_reset": [start or abort],
+                    "pre_record": [pre],
+                    "manual_done": [done],
+                    "recording_invalid": [invalid_done],
+                }
+                return (
+                    {"states": torch.tensor([[float(self.index)]])},
+                    torch.tensor([float(done)]),
+                    torch.tensor([done]),
+                    torch.tensor([False]),
+                    info,
+                )
+
+            def close(self):
+                pass
+
+        saved = []
+        env = Env()
+        logs = []
+        collector.env = env
+        collector.action_dim = 14
+        collector.manual_episode_control_only = True
+        collector.replay_buffer = SimpleNamespace(
+            add_trajectories=saved.extend,
+            close=lambda: None,
+            auto_save_path=str(tmp_path / "demo_buffer"),
+        )
+        collector.log_info = logs.append
+        with mock.patch.object(collect_mod, "TrajectoryAccumulator", Accumulator):
+            await collector.run()
+        assert env.index == 10
+        assert collector.total_cnt == 2
+        assert len(saved) == 1
+        assert saved[0].samples == [(8.0, 9.0), (9.0, 10.0)]
+        assert any("Recording overflow" in message for message in logs)
+        assert sum("Total: 1/1" in message for message in logs) == 1
+
+    wg.run_scenario(cfg, _scenario).wait()
+
+
+def test_lerobot_only_collector_does_not_build_replay_trajectories(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"num_data_episodes": 1},
+            "env": {"eval": {"override_cfg": {"manual_episode_control_only": True}}},
+        }
     )
-    env = Env()
-    collector.env = env
-    collector.num_data_episodes = 1
-    collector._preexisting_success = 0
-    collector._target_step_period = None
-    collector.action_dim = 14
-    collector.total_cnt = 0
-    collector.manual_episode_control_only = True
-    collector._stop_requested = threading.Event()
-    collector._run_future = None
-    collector._resources_closed = False
-    logs = []
-    collector.log_info = logs.append
-    asyncio.run(collector.run())
-    assert env.index == 10
-    assert collector.total_cnt == 2
-    assert len(saved) == 1
-    assert saved[0].samples == [(8.0, 9.0), (9.0, 10.0)]
-    assert any("Recording overflow" in message for message in logs)
-    assert sum("Total: 1/1" in message for message in logs) == 1
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
+
+    async def _scenario(collector):
+        import examples.embodiment.collect_real_data as collect_mod
+
+        class Accumulator:
+            def __init__(self, **kwargs):
+                raise AssertionError("replay accumulator should stay unused")
+
+        class Env:
+            resets = 0
+            action_space = SimpleNamespace(shape=(14,))
+
+            def reset(self, **kwargs):
+                self.resets += 1
+                return {"states": torch.tensor([[0.0]])}, {}
+
+            def step(self, action):
+                return (
+                    {"states": torch.tensor([[1.0]])},
+                    torch.tensor([1.0]),
+                    torch.tensor([True]),
+                    torch.tensor([False]),
+                    {"manual_done": [True]},
+                )
+
+            def close(self):
+                pass
+
+        logs = []
+        collector.env = Env()
+        collector.action_dim = 14
+        collector.replay_buffer = None
+        collector.log_info = logs.append
+        with mock.patch.object(collect_mod, "TrajectoryAccumulator", Accumulator):
+            await collector.run()
+        assert collector.total_cnt == 1
+        assert all("Replay buffer saved" not in message for message in logs)
+
+    wg.run_scenario(cfg, _scenario).wait()
 
 
-def test_lerobot_only_collector_does_not_build_replay_trajectories(monkeypatch):
-    module = _load_real_data_collector(monkeypatch)
-
-    class Accumulator:
-        def __init__(self, **kwargs):
-            raise AssertionError("replay accumulator should stay unused")
-
-    class Env:
-        resets = 0
-
-        def reset(self, **kwargs):
-            self.resets += 1
-            return {"states": torch.tensor([[0.0]])}, {}
-
-        def step(self, action):
-            return (
-                {"states": torch.tensor([[1.0]])},
-                torch.tensor([1.0]),
-                torch.tensor([True]),
-                torch.tensor([False]),
-                {"manual_done": [True]},
-            )
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(module, "TrajectoryAccumulator", Accumulator)
-    collector = object.__new__(module.DataCollector)
-    collector.replay_buffer = None
-    collector.env = Env()
-    collector.num_data_episodes = 1
-    collector._preexisting_success = 0
-    collector._target_step_period = None
-    collector.action_dim = 14
-    collector.total_cnt = 0
-    collector.manual_episode_control_only = True
-    collector._stop_requested = threading.Event()
-    collector._run_future = None
-    collector._resources_closed = False
-    logs = []
-    collector.log_info = logs.append
-    asyncio.run(collector.run())
-    assert collector.total_cnt == 1
-    assert all("Replay buffer saved" not in message for message in logs)
-
-
-def test_lerobot_frame_keeps_last_substep_of_flattened_intervene_chunk():
+def test_lerobot_frame_keeps_last_substep_of_flattened_intervene_chunk(tmp_path):
     action_dim = 20
     chunk = 20
     policy = np.arange(action_dim, dtype=np.float32)
     expert = np.arange(chunk * action_dim, dtype=np.float32) + 100
-    collector = object.__new__(CollectEpisode)
-    collector.num_envs = 1
+    collector = CollectEpisode(
+        SimpleNamespace(num_envs=1), save_dir=str(tmp_path), num_envs=1
+    )
     buffer = {
         "observations": [{"state": np.zeros(32, dtype=np.float32)}],
         "actions": [policy],
@@ -4344,16 +4452,16 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
 def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
     import logging
 
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.cfg = OmegaConf.create(
-        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}}
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
+        {"algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}}},
+        logger=logging.getLogger(__name__),
     )
-    actor._rank = actor._next_lerobot_archive_id = 0
-    actor._stacklevel = 1
-    actor._logger = logging.getLogger(__name__)
     actor.dataset = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True)
     partial = tmp_path / "rank_0" / "id_5"
     partial.mkdir(parents=True)
@@ -4365,14 +4473,15 @@ def test_lerobot_resume_reserves_incomplete_shard_ids(tmp_path, caplog):
 def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
     """Keep the pending episode and original error when the archive cannot be written."""
     import logging
-    import threading
+
+    from testing_workers import build_local_embodied_fsdp_actor
 
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
 
     pytest.importorskip("lerobot")
-    actor = object.__new__(EmbodiedDAGGERFSDPPolicy)
-    actor.cfg = OmegaConf.create(
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedDAGGERFSDPPolicy,
         {
             "algorithm": {
                 "dagger": {
@@ -4382,17 +4491,9 @@ def test_lerobot_archive_error_preserves_pending_episodes(tmp_path):
                     }
                 }
             }
-        }
+        },
+        logger=logging.getLogger(__name__),
     )
-    actor._rank = 0
-    actor._logger = logging.getLogger(__name__)
-    actor._accelerator_type = None
-    actor._timer_metrics = {}
-    actor._lerobot_archive_error = None
-    actor._last_lerobot_episode_time = actor._pending_archive_path = None
-    actor._pending_archive_episodes = []
-    actor._pending_archive_lock = threading.RLock()
-    actor._next_lerobot_archive_id = 0
     actor.dataset = RollingLeRobotDataset(
         root_dir=tmp_path, chunk_size=1, in_memory_mode=True
     )
@@ -4578,49 +4679,65 @@ def test_ur_openpi_transforms_preserve_tcp_state_and_cartesian_delta_actions(
     np.testing.assert_array_equal(output["actions"], actions)
 
 
-def test_policy_input_compression_preserves_attached_env_parts(monkeypatch):
+def test_policy_input_compression_preserves_attached_env_parts(probe_pool):
     """Trajectory requests remain lossless across split/compress/merge routing."""
-    monkeypatch.setattr(
-        obs_compression,
-        "_get_backend",
-        lambda _codec: (
-            lambda raw, _level: raw,
-            lambda raw: raw,
-        ),
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "obs_compression": {
+                    "enable": True,
+                    "codec": "lz4",
+                    "level": 1,
+                    "xor_delta": True,
+                }
+            }
+        }
     )
-    key = TrajectoryKey(0, 0, 0, 0, 0)
-    source = TrajectorySource(key=key, size=4)
-    current_images = torch.randint(0, 256, (4, 8, 8, 3), dtype=torch.uint8)
-    next_images = torch.randint(0, 256, (4, 8, 8, 3), dtype=torch.uint8)
-    policy_input = PolicyInput(
-        obs={"main_images": current_images},
-        sources=[source],
-        env_parts=[
-            EnvPart(
-                sources=[source],
-                transition=EnvTransition(rewards=torch.ones(4, 2)),
-                next_obs={"main_images": next_images},
+
+    def _scenario(env_worker):
+        import zlib
+
+        key = TrajectoryKey(0, 0, 0, 0, 0)
+        source = TrajectorySource(key=key, size=4)
+        current_images = torch.randint(0, 256, (4, 8, 8, 3), dtype=torch.uint8)
+        next_images = torch.randint(0, 256, (4, 8, 8, 3), dtype=torch.uint8)
+        policy_input = PolicyInput(
+            obs={"main_images": current_images},
+            sources=[source],
+            env_parts=[
+                EnvPart(
+                    sources=[source],
+                    transition=EnvTransition(rewards=torch.ones(4, 2)),
+                    next_obs={"main_images": next_images},
+                )
+            ],
+        )
+        fake_lz4 = ModuleType("lz4")
+        fake_lz4_frame = ModuleType("lz4.frame")
+        fake_lz4_frame.compress = lambda raw, compression_level=1: zlib.compress(raw)
+        fake_lz4_frame.decompress = zlib.decompress
+        fake_lz4.frame = fake_lz4_frame
+        extra_mods = (
+            {}
+            if importlib.util.find_spec("lz4") is not None
+            else {"lz4": fake_lz4, "lz4.frame": fake_lz4_frame}
+        )
+        with mock.patch.dict(sys.modules, extra_mods):
+            shards = env_worker._split_and_compress_policy_input(policy_input, [1, 3])
+            assert is_compressed_image(shards[0].obs["main_images"])
+            assert is_compressed_image(shards[0].env_parts[0].next_obs["main_images"])
+            merged = PolicyInput.merge(
+                MultiStepRolloutWorker._decompress_policy_inputs(shards)
             )
-        ],
-    )
-    env_worker = object.__new__(EnvWorker)
-    env_worker.obs_compression_cfg = {
-        "enable": True,
-        "codec": "lz4",
-        "level": 1,
-        "xor_delta": True,
-    }
+            assert torch.equal(merged.obs["main_images"], current_images)
+            assert torch.equal(
+                torch.cat(
+                    [part.next_obs["main_images"] for part in merged.env_parts], dim=0
+                ),
+                next_images,
+            )
 
-    shards = env_worker._split_and_compress_policy_input(policy_input, [1, 3])
-
-    assert is_compressed_image(shards[0].obs["main_images"])
-    assert is_compressed_image(shards[0].env_parts[0].next_obs["main_images"])
-    merged = PolicyInput.merge(MultiStepRolloutWorker._decompress_policy_inputs(shards))
-    assert torch.equal(merged.obs["main_images"], current_images)
-    assert torch.equal(
-        torch.cat([part.next_obs["main_images"] for part in merged.env_parts], dim=0),
-        next_images,
-    )
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 def test_sync_and_async_workers_share_the_part_channel_contract():
@@ -4636,12 +4753,8 @@ def test_sync_and_async_workers_share_the_part_channel_contract():
     )
 
 
-def test_decoupled_evaluation_service_is_reused_and_cancelled_on_stop():
-    async def run():
-        worker = object.__new__(AsyncMultiStepRolloutWorker)
-        worker.env_decoupled_mode = True
-        worker._generate_task = None
-        worker._evaluate_task = None
+def test_decoupled_evaluation_service_is_reused_and_cancelled_on_stop(probe_pool):
+    async def _scenario(worker):
         blocker = asyncio.Event()
         calls = 0
 
@@ -4662,20 +4775,42 @@ def test_decoupled_evaluation_service_is_reused_and_cancelled_on_stop():
         await asyncio.sleep(0)
         assert first_task.cancelled()
 
-    asyncio.run(run())
+    _run_async_rollout_scenario(
+        probe_pool,
+        OmegaConf.create({"runner": {"enable_decoupled_mode": True}}),
+        _scenario,
+    )
 
 
 def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
-    runner = object.__new__(AsyncEmbodiedRunner)
-    runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
+    rollout = Mock()
+    rollout.ensure_evaluate_service.return_value = Mock(wait=Mock(return_value=None))
+    env = Mock()
+    env.evaluate.return_value = Mock(wait=Mock(return_value=[{}]))
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        AsyncEmbodiedRunner,
+        OmegaConf.create(
+            {
+                "cluster": {},
+                "rollout": {},
+                "env": {},
+                "actor": {"sync_weight_no_wait": False},
+                "runner": {
+                    "enable_decoupled_mode": True,
+                    "max_epochs": 1,
+                    "weight_sync_interval": 1,
+                },
+            }
+        ),
+        actor=None,
+        rollout=rollout,
+        env=env,
+        reward=None,
+    )
     runner.env_channel = Mock()
     runner.rollout_channel = Mock()
-    runner.rollout = Mock()
-    runner.rollout.ensure_evaluate_service.return_value = Mock(
-        wait=Mock(return_value=None)
-    )
-    runner.env = Mock()
-    runner.env.evaluate.return_value = Mock(wait=Mock(return_value=[{}]))
 
     with patch(
         "rlinf.runners.async_embodied_runner.compute_evaluate_metrics",
@@ -4688,91 +4823,97 @@ def test_async_runner_reuses_decoupled_evaluation_service_across_validations():
     runner.rollout.evaluate.assert_not_called()
 
 
-def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get():
-    route_key = ("eval_route",)
-    plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)])
+def test_multistep_rollout_decoupled_eval_service_stops_and_cancels_inflight_get(
+    probe_pool,
+):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": True},
+            "env": {"group_name": "EnvGroup"},
+            "rollout": {"enable_offload": True, "rollout_queue_size": 1},
+        }
+    )
 
-    class _PendingChannel:
-        def __init__(self):
-            self.futures = []
+    async def _scenario(worker):
+        route_key = ("eval_route",)
+        plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)])
 
-        def get(self, *, key, async_op=True):
-            del key, async_op
-            future = asyncio.get_running_loop().create_future()
-            self.futures.append(future)
-            return _HangingGet(future)
+        class _PendingChannel:
+            def __init__(self):
+                self.futures = []
 
-    async def run():
-        worker = object.__new__(MultiStepRolloutWorker)
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker._world_size = 2
+            def get(self, *, key, async_op=True):
+                del key, async_op
+                future = asyncio.get_running_loop().create_future()
+                self.futures.append(future)
+                return _HangingGet(future)
+
+        orig_addr = worker._worker_address
+        orig_mgr = worker._worker_manager
         worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
         worker._worker_manager = None
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-        worker.env_decoupled_mode = True
-        worker.enable_offload = True
-        worker.prefix_runtime = None
         worker.eval_batch_size = 8
-        worker.rollout_queue_size = 1
-        worker.batch_router = {"rollout_results": []}
         worker.reload_model = Mock()
         worker.offload_model = Mock()
         channel = _PendingChannel()
+        try:
+            with (
+                patch("rlinf.scheduler.decoupled_build_recv_plan", return_value=plan),
+                patch("rlinf.scheduler.get_group_world_size", return_value=4),
+            ):
+                await worker.ensure_evaluate_service(channel, Mock())
+                eval_task = worker._evaluate_task
+                assert eval_task is not None and not eval_task.done()
+                await asyncio.sleep(0)
+                inflight_task = worker.decoupled_inflight_get_tasks[route_key]
+                assert not inflight_task.done()
 
-        await worker.ensure_evaluate_service(channel, Mock())
-        eval_task = worker._evaluate_task
-        assert eval_task is not None and not eval_task.done()
-        await asyncio.sleep(0)
-        inflight_task = worker.decoupled_inflight_get_tasks[route_key]
-        assert not inflight_task.done()
+                await worker.stop_evaluate_service()
+                await asyncio.sleep(0)
 
-        await worker.stop_evaluate_service()
-        await asyncio.sleep(0)
+                assert worker._evaluate_task is None
+                assert eval_task.cancelled()
+                assert inflight_task.cancelled()
+                assert worker.decoupled_inflight_get_tasks == {}
+                worker.reload_model.assert_called_once()
+                worker.offload_model.assert_called_once()
+                await worker.stop_evaluate_service()
+        finally:
+            worker._worker_address = orig_addr
+            worker._worker_manager = orig_mgr
 
-        assert worker._evaluate_task is None
-        assert eval_task.cancelled()
-        assert inflight_task.cancelled()
-        assert worker.decoupled_inflight_get_tasks == {}
-        worker.reload_model.assert_called_once()
-        worker.offload_model.assert_called_once()
-
-        # Stopping a second time is idempotent.
-        await worker.stop_evaluate_service()
-
-    with (
-        patch("rlinf.scheduler.decoupled_build_recv_plan", return_value=plan),
-        patch("rlinf.scheduler.get_group_world_size", return_value=4),
-    ):
-        asyncio.run(run())
+    _run_rollout_scenario(probe_pool, cfg, _scenario, world_size=2)
 
 
 def test_embodied_eval_runner_stops_decoupled_evaluation_service():
     from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
 
     def _make_runner(env_error: Exception | None = None):
-        runner = object.__new__(EmbodiedEvalRunner)
-        runner.cfg = OmegaConf.create({"runner": {"enable_decoupled_mode": True}})
-        runner.session_server = None
-        runner.env_channel = Mock()
-        runner.rollout_channel = Mock()
-        runner.logger = Mock()
-        runner.rollout = Mock()
-        runner.rollout.ensure_evaluate_service.return_value = Mock(
+        rollout = Mock()
+        rollout.ensure_evaluate_service.return_value = Mock(
             wait=Mock(return_value=None)
         )
-        runner.rollout.stop_evaluate_service.return_value = Mock(
-            wait=Mock(return_value=None)
-        )
-        runner.env = Mock()
-        runner.env.evaluate.return_value = Mock(
+        rollout.stop_evaluate_service.return_value = Mock(wait=Mock(return_value=None))
+        env = Mock()
+        env.evaluate.return_value = Mock(
             wait=Mock(side_effect=env_error)
             if env_error is not None
             else Mock(return_value=[{}])
         )
-        runner.env.execute_on.return_value.finalize_eval_results.return_value = Mock(
+        env.execute_on.return_value.finalize_eval_results.return_value = Mock(
             wait=Mock(return_value=[None])
         )
+        from testing_workers import build_local_embodied_runner
+
+        runner = build_local_embodied_runner(
+            EmbodiedEvalRunner,
+            OmegaConf.create({"runner": {"enable_decoupled_mode": True}}),
+            rollout=rollout,
+            env=env,
+            logger=Mock(),
+        )
+        runner.env_channel = Mock()
+        runner.rollout_channel = Mock()
         return runner
 
     runner = _make_runner()
@@ -4806,93 +4947,92 @@ def test_decoupled_rollout_workers_split_any_step_among_themselves():
     assert sum(shares) == 400
 
 
-def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(monkeypatch):
-    from omegaconf import OmegaConf
-
-    import rlinf.scheduler as scheduler_module
-    from rlinf.envs.layout import EnvLayout
-
-    items = [
+def test_decoupled_step_caps_receive_so_odd_shares_never_overshoot(probe_pool):
+    cfg = OmegaConf.create(
         {
-            "batch_index": f"{i}_0_train_policy",
-            "batch": PolicyInput(
-                sources=[TrajectorySource(TrajectoryKey(0, 0, i % 8, 0, 0), 1)],
-                obs={"states": torch.zeros(1, 2)},
-                env_parts=[None],
-                request_sizes=[1],
-            ),
+            "runner": {"enable_decoupled_mode": True},
+            "env": {"group_name": "EnvGroup"},
+            "rollout": {"rollout_queue_size": 2},
         }
-        for i in range(6)
-    ]
+    )
 
-    class _QueueChannel:
-        def __init__(self):
-            self.index = 0
+    async def _scenario(rollout):
+        import rlinf.scheduler as scheduler_module
+        from rlinf.envs.layout import EnvLayout
 
-        def get(self, key, async_op=True):
-            del key, async_op
-            loop = asyncio.get_running_loop()
-            future = loop.create_future()
-            future.set_result(items[self.index])
-            self.index += 1
-            return _HangingGet(future)
-
-    plan = SimpleNamespace(entries=[SimpleNamespace(key=("route",))] * 2)
-    monkeypatch.setattr(scheduler_module, "get_group_world_size", lambda *_: 8)
-    monkeypatch.setattr(scheduler_module, "decoupled_build_recv_plan", lambda **_: plan)
-
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-    rollout._world_size = 3
-    rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._worker_manager = None
-    rollout.batch_router = {"policy": []}
-    rollout.train_batch_size = 32
-    rollout.rollout_queue_size = 2
-    rollout.train_layout = EnvLayout(
-        OmegaConf.create(
+        items = [
             {
-                "env_type": "maniskill",
-                "total_num_envs": 8,
-                "rollout_epoch": 1,
-                "max_steps_per_rollout_epoch": 50,
-                "max_episode_steps": 50,
-                "auto_reset": True,
-                "ignore_terminations": False,
+                "batch_index": f"{i}_0_train_policy",
+                "batch": PolicyInput(
+                    sources=[TrajectorySource(TrajectoryKey(0, 0, i % 8, 0, 0), 1)],
+                    obs={"states": torch.zeros(1, 2)},
+                    env_parts=[None],
+                    request_sizes=[1],
+                ),
             }
-        ),
-        world_size=8,
-        path="env.train",
-    )
-    rollout.decoupled_requests_per_step = 5
-    rollout._decoupled_step = 0
-    rollout._serve_policy_inputs = Mock()
-    channel = _QueueChannel()
+            for i in range(6)
+        ]
 
-    asyncio.run(
-        inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)(
-            rollout, channel, None, None
+        class _QueueChannel:
+            def __init__(self):
+                self.index = 0
+
+            def get(self, key, async_op=True):
+                del key, async_op
+                loop = asyncio.get_running_loop()
+                future = loop.create_future()
+                future.set_result(items[self.index])
+                self.index += 1
+                return _HangingGet(future)
+
+        plan = SimpleNamespace(entries=[SimpleNamespace(key=("route",))] * 2)
+        orig_addr = rollout._worker_address
+        orig_mgr = rollout._worker_manager
+        rollout.train_layout = EnvLayout(
+            OmegaConf.create(
+                {
+                    "env_type": "maniskill",
+                    "total_num_envs": 8,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 50,
+                    "max_episode_steps": 50,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                }
+            ),
+            world_size=8,
+            path="env.train",
         )
-    )
+        rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+        rollout._worker_manager = None
+        rollout.train_batch_size = 32
+        rollout.decoupled_requests_per_step = 5
+        rollout._serve_policy_inputs = Mock()
+        channel = _QueueChannel()
+        try:
+            with (
+                patch.object(scheduler_module, "get_group_world_size", lambda *_: 8),
+                patch.object(
+                    scheduler_module, "decoupled_build_recv_plan", lambda **_: plan
+                ),
+            ):
+                await rollout._serve_decoupled_step(channel, None, None)
+            batch_sizes = [
+                len(call.args[0])
+                for call in rollout._serve_policy_inputs.call_args_list
+            ]
+            assert batch_sizes == [2, 2, 1]
+            assert channel.index == 5
+            assert rollout._decoupled_step == 1
+        finally:
+            rollout._worker_address = orig_addr
+            rollout._worker_manager = orig_mgr
 
-    batch_sizes = [
-        len(call.args[0]) for call in rollout._serve_policy_inputs.call_args_list
-    ]
-    assert batch_sizes == [2, 2, 1]
-    assert channel.index == 5
-    assert rollout._decoupled_step == 1
+    _run_rollout_scenario(probe_pool, cfg, _scenario, world_size=3, env_world_size=8)
 
 
-def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatch):
+def _make_decoupled_step_channel():
     from collections import deque
-
-    from omegaconf import OmegaConf
-
-    import rlinf.scheduler as scheduler_module
-    from rlinf.envs.layout import EnvLayout
 
     def _req(step_id: int, env_rank: int, chunk_id: int):
         key = TrajectoryKey(step_id, 0, env_rank, 0, chunk_id)
@@ -4937,289 +5077,305 @@ def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(monkeypatc
             future.set_result(self.queues[key].popleft())
             return _HangingGet(future)
 
-    monkeypatch.setattr(scheduler_module, "get_group_world_size", lambda *_: 2)
-    monkeypatch.setattr(
-        scheduler_module,
-        "decoupled_build_recv_plan",
-        lambda **kw: SimpleNamespace(
-            entries=[SimpleNamespace(key=("policy", kw["route_key"]))]
-        ),
-    )
-
-    # Two envs (fast: 1 chunk + 1 final = 2 msgs, slow: 2 chunks + 1 final = 3 msgs)
-    # feed two rollout ranks with uneven quotas [3, 2]. Step 1 messages are already
-    # queued before step 0 runs so any step leak would starve the other rank.
-    channel = _KeyedQueueChannel(
+    return _KeyedQueueChannel(
         {
-            ("policy", 0): [
-                {"batch_index": "0_0_train_policy", "batch": _req(0, 0, 0)},
-                {"batch_index": "0_0_train_policy", "batch": _final(0, 0, 0)},
-                {"batch_index": "1_0_train_policy", "batch": _req(0, 1, 0)},
-                {"batch_index": "1_0_train_policy", "batch": _req(0, 1, 1)},
-                {"batch_index": "1_0_train_policy", "batch": _final(0, 1, 1)},
-            ],
-            ("policy", 1): [
-                {"batch_index": "0_0_train_policy", "batch": _req(1, 0, 0)},
-                {"batch_index": "0_0_train_policy", "batch": _final(1, 0, 0)},
-                {"batch_index": "1_0_train_policy", "batch": _req(1, 1, 0)},
-                {"batch_index": "1_0_train_policy", "batch": _req(1, 1, 1)},
-                {"batch_index": "1_0_train_policy", "batch": _final(1, 1, 1)},
-            ],
+            ("policy", step): [
+                {"batch_index": "0_0_train_policy", "batch": _req(step, 0, 0)},
+                {"batch_index": "0_0_train_policy", "batch": _final(step, 0, 0)},
+                {"batch_index": "1_0_train_policy", "batch": _req(step, 1, 0)},
+                {"batch_index": "1_0_train_policy", "batch": _req(step, 1, 1)},
+                {"batch_index": "1_0_train_policy", "batch": _final(step, 1, 1)},
+            ]
+            for step in (0, 1)
         }
     )
 
-    layout = EnvLayout(
-        OmegaConf.create(
-            {
-                "envs": {
-                    "fast": {"env_type": "maniskill", "total_num_envs": 1},
-                    "slow": {"env_type": "maniskill", "total_num_envs": 1},
+
+def test_decoupled_two_rollout_ranks_isolate_steps_and_deliver_finals(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": True},
+            "env": {"group_name": "EnvGroup"},
+            "rollout": {"rollout_queue_size": 1},
+        }
+    )
+
+    async def _scenario(rollout):
+        import rlinf.scheduler as scheduler_module
+        from rlinf.envs.layout import EnvLayout
+
+        channel = _make_decoupled_step_channel()
+        layout = EnvLayout(
+            OmegaConf.create(
+                {
+                    "envs": {
+                        "fast": {"env_type": "maniskill", "total_num_envs": 1},
+                        "slow": {"env_type": "maniskill", "total_num_envs": 1},
+                    }
                 }
-            }
-        ),
-        world_size=2,
-        path="env.train",
-    )
-
-    served_by_step = {0: [], 1: []}
-    finals_by_step = {0: [], 1: []}
-
-    def _make_worker(rank: int, quota: int):
-        worker = object.__new__(AsyncMultiStepRolloutWorker)
-        worker.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-        worker._rank = rank
-        worker._world_size = 2
-        worker._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-        worker._worker_manager = None
-        worker.batch_router = {"policy": []}
-        worker.train_batch_size = 2
-        worker.rollout_queue_size = 1
-        worker.batch_bootstrap_inference = False
-        worker.train_layout = layout
-        worker.staleness_threshold = 0
-        worker._decoupled_step = 0
-        worker.decoupled_requests_per_step = quota
-        worker._serve_policy_inputs = lambda reqs, *a, **kw: served_by_step[
-            worker._decoupled_step
+            ),
+            world_size=2,
+            path="env.train",
+        )
+        served_by_step = {0: [], 1: []}
+        finals_by_step = {0: [], 1: []}
+        orig_addr = rollout._worker_address
+        orig_mgr = rollout._worker_manager
+        rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+        rollout._worker_manager = None
+        rollout.train_layout = layout
+        rollout.train_batch_size = 2
+        rollout.staleness_threshold = 0
+        rollout._serve_policy_inputs = lambda reqs, *a, **kw: served_by_step[
+            rollout._decoupled_step
         ].extend(req.sources[0].key for req in reqs)
-        worker._publish_env_parts = lambda item, *a, **kw: finals_by_step[
-            worker._decoupled_step
+        rollout._publish_env_parts = lambda item, *a, **kw: finals_by_step[
+            rollout._decoupled_step
         ].extend(part.sources[0].key for part in item.env_parts if part is not None)
-        return worker
+        try:
+            with (
+                patch.object(scheduler_module, "get_group_world_size", lambda *_: 2),
+                patch.object(
+                    scheduler_module,
+                    "decoupled_build_recv_plan",
+                    lambda **kw: SimpleNamespace(
+                        entries=[SimpleNamespace(key=("policy", kw["route_key"]))]
+                    ),
+                ),
+            ):
+                for step in (0, 1):
+                    for rank, req_count in ((0, 3), (1, 2)):
+                        rollout._rank = rank
+                        rollout._decoupled_step = step
+                        rollout.decoupled_requests_per_step = req_count
+                        await rollout._serve_decoupled_step(channel, None, None)
+                    assert len(channel.queues[("policy", step)]) == 0
+                    if step == 0:
+                        assert len(channel.queues[("policy", 1)]) == 5
+            for step in (0, 1):
+                assert set(served_by_step[step]) == {
+                    TrajectoryKey(step, 0, 0, 0, 0),
+                    TrajectoryKey(step, 0, 1, 0, 0),
+                    TrajectoryKey(step, 0, 1, 0, 1),
+                }
+                assert set(finals_by_step[step]) == {
+                    TrajectoryKey(step, 0, 0, 0, 0),
+                    TrajectoryKey(step, 0, 1, 0, 1),
+                }
+        finally:
+            rollout._worker_address = orig_addr
+            rollout._worker_manager = orig_mgr
 
-    rank0 = _make_worker(0, 3)
-    rank1 = _make_worker(1, 2)
-    step_fn = inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)
-
-    async def _run_two_steps():
-        await asyncio.gather(
-            step_fn(rank0, channel, None, None),
-            step_fn(rank1, channel, None, None),
-        )
-        # Step 1 queue stayed untouched until step 0 finished on both ranks.
-        assert len(channel.queues[("policy", 0)]) == 0
-        assert len(channel.queues[("policy", 1)]) == 5
-        await asyncio.gather(
-            step_fn(rank0, channel, None, None),
-            step_fn(rank1, channel, None, None),
-        )
-        assert len(channel.queues[("policy", 1)]) == 0
-
-    asyncio.run(_run_two_steps())
-    for step in (0, 1):
-        assert set(served_by_step[step]) == {
-            TrajectoryKey(step, 0, 0, 0, 0),
-            TrajectoryKey(step, 0, 1, 0, 0),
-            TrajectoryKey(step, 0, 1, 0, 1),
-        }
-        assert set(finals_by_step[step]) == {
-            TrajectoryKey(step, 0, 0, 0, 0),
-            TrajectoryKey(step, 0, 1, 0, 1),
-        }
+    _run_rollout_scenario(probe_pool, cfg, _scenario, world_size=2, env_world_size=2)
 
 
-def test_decoupled_nonzero_resume_syncs_step_through_async_runners(monkeypatch):
+def test_decoupled_nonzero_resume_syncs_step_through_async_runners(probe_pool):
     from omegaconf import OmegaConf
 
-    import rlinf.scheduler as scheduler_module
-    from rlinf.envs.layout import EnvLayout
     from rlinf.runners.async_embodied_runner import AsyncEmbodiedRunner
     from rlinf.runners.async_ppo_embodied_runner import AsyncPPOEmbodiedRunner
 
     class _StopRun(Exception):
         pass
 
+    runner_cfg = OmegaConf.create(
+        {
+            "cluster": {},
+            "rollout": {},
+            "env": {},
+            "actor": {"sync_weight_no_wait": False},
+            "runner": {
+                "max_epochs": 10,
+                "weight_sync_interval": 1,
+                "val_check_interval": -1,
+            },
+        }
+    )
+    from testing_workers import build_local_embodied_runner
+
     for runner_cls in (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner):
-        runner = object.__new__(runner_cls)
+        runner = build_local_embodied_runner(
+            runner_cls,
+            runner_cfg,
+            actor=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
+            ),
+            rollout=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
+            ),
+            env=SimpleNamespace(
+                set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
+                shutdown=Mock(),
+            ),
+            metric_logger=SimpleNamespace(finish=Mock()),
+            logger=SimpleNamespace(warning=Mock()),
+        )
         runner.global_step = 7
-        runner.max_steps = 10
-        runner.session_server = None
-        runner._session_stopped = False
-        runner._env_stopped = False
-        runner._log_stopped = True
-        runner.logger = SimpleNamespace(warning=Mock())
-        runner.metric_logger = SimpleNamespace(finish=Mock())
-        runner.actor = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
-        )
-        runner.rollout = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock()))
-        )
-        runner.env = SimpleNamespace(
-            set_global_step=Mock(return_value=SimpleNamespace(wait=Mock())),
-            shutdown=Mock(),
-        )
         runner.update_rollout_weights = Mock(side_effect=_StopRun)
         with pytest.raises(_StopRun):
             runner.run()
         runner.rollout.set_global_step.assert_called_once_with(7)
         runner.env.set_global_step.assert_called_once_with(7)
 
-    seen_route_keys = []
-    monkeypatch.setattr(scheduler_module, "get_group_world_size", lambda *_: 1)
+    async def _scenario(rollout):
+        import rlinf.scheduler as scheduler_module
+        from rlinf.envs.layout import EnvLayout
 
-    def _plan(**kw):
-        seen_route_keys.append(kw["route_key"])
-        return SimpleNamespace(
-            entries=[SimpleNamespace(key=("policy", kw["route_key"]))]
+        seen_route_keys = []
+
+        def _plan(**kw):
+            seen_route_keys.append(kw["route_key"])
+            return SimpleNamespace(
+                entries=[SimpleNamespace(key=("policy", kw["route_key"]))]
+            )
+
+        req7 = PolicyInput(
+            sources=[TrajectorySource(TrajectoryKey(7, 0, 0, 0, 0), 1)],
+            obs={"states": torch.zeros(1, 2)},
+            env_parts=[None],
+            request_sizes=[1],
         )
 
-    monkeypatch.setattr(scheduler_module, "decoupled_build_recv_plan", _plan)
+        class _Step7Channel:
+            def get(self, key, async_op=True):
+                del async_op
+                assert key == ("policy", 7)
+                loop = asyncio.get_running_loop()
+                fut = loop.create_future()
+                fut.set_result({"batch_index": "0_0_train_policy", "batch": req7})
+                return _HangingGet(fut)
 
-    req7 = PolicyInput(
-        sources=[TrajectorySource(TrajectoryKey(7, 0, 0, 0, 0), 1)],
-        obs={"states": torch.zeros(1, 2)},
-        env_parts=[None],
-        request_sizes=[1],
-    )
+        orig_addr = rollout._worker_address
+        orig_mgr = rollout._worker_manager
+        rollout.train_layout = EnvLayout(OmegaConf.create({}), 1, "env.train")
+        rollout.hf_model = SimpleNamespace()
+        rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+        rollout._worker_manager = None
+        rollout.train_batch_size = 1
+        rollout.decoupled_requests_per_step = 1
+        rollout._serve_policy_inputs = Mock()
+        rollout.set_global_step(7)
+        try:
+            with (
+                patch.object(scheduler_module, "get_group_world_size", lambda *_: 1),
+                patch.object(scheduler_module, "decoupled_build_recv_plan", _plan),
+            ):
+                await rollout._serve_decoupled_step(_Step7Channel(), None, None)
+            assert seen_route_keys == [7]
+            assert rollout._decoupled_step == 8
+        finally:
+            rollout._worker_address = orig_addr
+            rollout._worker_manager = orig_mgr
 
-    class _Step7Channel:
-        def get(self, key, async_op=True):
-            del async_op
-            assert key == ("policy", 7)
-            loop = asyncio.get_running_loop()
-            fut = loop.create_future()
-            fut.set_result({"batch_index": "0_0_train_policy", "batch": req7})
-            return _HangingGet(fut)
-
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-    rollout.hf_model = SimpleNamespace()
-    rollout._world_size = 1
-    rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._worker_manager = None
-    rollout.batch_router = {"policy": []}
-    rollout.train_batch_size = 1
-    rollout.rollout_queue_size = 1
-    rollout.batch_bootstrap_inference = False
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 1, "env.train")
-    rollout.decoupled_requests_per_step = 1
-    rollout._serve_policy_inputs = Mock()
-    rollout.set_global_step(7)
-
-    asyncio.run(
-        inspect.unwrap(MultiStepRolloutWorker._serve_decoupled_step)(
-            rollout, _Step7Channel(), None, None
-        )
-    )
-    assert seen_route_keys == [7]
-    assert rollout._decoupled_step == 8
-
-
-def test_dagger_beta_depends_on_each_requests_own_epoch():
-    from omegaconf import OmegaConf
-
-    from rlinf.envs.layout import EnvLayout
-
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.expert_model = object()
-    rollout.enable_dagger = True
-    rollout._dagger_sampling_params = {
-        "init_beta": 0.5,
-        "beta": 0.5,
-        "beta_schedule": "exponential",
-        "beta_min": 0.05,
-        "beta_decay": 0.8,
-    }
-    rollout.train_layout = EnvLayout(
+    _run_rollout_scenario(
+        probe_pool,
         OmegaConf.create(
             {
-                "envs": {
-                    "fast": {
-                        "env_type": "maniskill",
-                        "total_num_envs": 1,
-                        "rollout_epoch": 2,
-                    },
-                    "slow": {
-                        "env_type": "maniskill",
-                        "total_num_envs": 1,
-                        "rollout_epoch": 1,
-                    },
-                }
+                "runner": {"enable_decoupled_mode": True},
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 1},
             }
         ),
-        world_size=2,
-        path="env.train",
+        _scenario,
     )
 
-    fast_e1 = TrajectorySource(key=TrajectoryKey(0, 1, 0, 0, 0), size=1)
-    slow_e0 = TrajectorySource(key=TrajectoryKey(0, 0, 1, 0, 0), size=1)
-    assert rollout._dagger_beta_for_source(fast_e1) == pytest.approx(0.5 * 0.8**2)
-    assert rollout._dagger_beta_for_source(slow_e0) == pytest.approx(0.5 * 0.8**1)
 
+def test_dagger_beta_depends_on_each_requests_own_epoch(probe_pool):
+    def _scenario(rollout):
+        from rlinf.envs.layout import EnvLayout
 
-def test_decoupled_policy_route_round_trip():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.env_decoupled_mode = True
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="EnvGroup"))
-    rollout.train_batch_size = 32
-    rollout.rollout_queue_size = 0
-    rollout.batch_router = {"policy": ["stale"]}
-    rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
-        return_value=([_policy_input()], [8, 8])
+        rollout.expert_model = object()
+        rollout._dagger_sampling_params = {
+            "init_beta": 0.5,
+            "beta": 0.5,
+            "beta_schedule": "exponential",
+            "beta_min": 0.05,
+            "beta_decay": 0.8,
+        }
+        rollout.train_layout = EnvLayout(
+            OmegaConf.create(
+                {
+                    "envs": {
+                        "fast": {
+                            "env_type": "maniskill",
+                            "total_num_envs": 1,
+                            "rollout_epoch": 2,
+                        },
+                        "slow": {
+                            "env_type": "maniskill",
+                            "total_num_envs": 1,
+                            "rollout_epoch": 1,
+                        },
+                    }
+                }
+            ),
+            world_size=2,
+            path="env.train",
+        )
+        fast_e1 = TrajectorySource(key=TrajectoryKey(0, 1, 0, 0, 0), size=1)
+        slow_e0 = TrajectorySource(key=TrajectoryKey(0, 0, 1, 0, 0), size=1)
+        assert rollout._dagger_beta_for_source(fast_e1) == pytest.approx(0.5 * 0.8**2)
+        assert rollout._dagger_beta_for_source(slow_e0) == pytest.approx(0.5 * 0.8**1)
+
+    _run_rollout_scenario(
+        probe_pool,
+        OmegaConf.create({"algorithm": {"loss_type": "embodied_dagger"}}),
+        _scenario,
     )
-    rollout.send_to_recorded_batch_routes = Mock()
 
-    [policy_input], split_sizes = asyncio.run(
-        rollout._receive_decoupled_policy_inputs(None)
-    )
-    source = torch.zeros(16, 4, requires_grad=True)
-    output = source * 2
-    rollout._send_actions(None, output, 0, split_sizes)
 
-    assert policy_input.obs["states"].shape == (16, 4)
-    rollout.recv_from_and_record_batch_routes_with_timeout.assert_awaited_once_with(
-        group_name="EnvGroup",
-        channel=None,
-        route_key=None,
-        tag="policy",
-        batch_size=32,
-        merge_fn=rollout._decompress_policy_inputs,
-        infer_batch_size_fn=rollout._infer_policy_input_batch_size,
-        timeout_time=0.02,
-        recv_queue_size=0,
-        max_items=None,
-    )
-    sent_output = rollout.send_to_recorded_batch_routes.call_args.kwargs["data"]
-    assert torch.equal(sent_output, output)
-    assert not sent_output.requires_grad
-    assert sent_output.grad_fn is None
-    rollout.send_to_recorded_batch_routes.assert_called_once_with(
-        group_name="EnvGroup",
-        channel=None,
-        data=sent_output,
-        tag="policy",
-        split_fn=rollout._split_actions,
-        split_sizes=[8, 8],
+def test_decoupled_policy_route_round_trip(probe_pool):
+    async def _scenario(rollout):
+        rollout.train_batch_size = 32
+        rollout.batch_router = {"policy": ["stale"]}
+        rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
+            return_value=([_policy_input()], [8, 8])
+        )
+        rollout.send_to_recorded_batch_routes = Mock()
+
+        [policy_input], split_sizes = await rollout._receive_decoupled_policy_inputs(
+            None
+        )
+        source = torch.zeros(16, 4, requires_grad=True)
+        output = source * 2
+        rollout._send_actions(None, output, 0, split_sizes)
+
+        assert policy_input.obs["states"].shape == (16, 4)
+        rollout.recv_from_and_record_batch_routes_with_timeout.assert_awaited_once_with(
+            group_name="EnvGroup",
+            channel=None,
+            route_key=None,
+            tag="policy",
+            batch_size=32,
+            merge_fn=rollout._decompress_policy_inputs,
+            infer_batch_size_fn=rollout._infer_policy_input_batch_size,
+            timeout_time=0.02,
+            recv_queue_size=0,
+            max_items=None,
+        )
+        sent_output = rollout.send_to_recorded_batch_routes.call_args.kwargs["data"]
+        assert torch.equal(sent_output, output)
+        assert not sent_output.requires_grad
+        assert sent_output.grad_fn is None
+        rollout.send_to_recorded_batch_routes.assert_called_once_with(
+            group_name="EnvGroup",
+            channel=None,
+            data=sent_output,
+            tag="policy",
+            split_fn=rollout._split_actions,
+            split_sizes=[8, 8],
+        )
+
+    _run_rollout_scenario(
+        probe_pool,
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "env": {"group_name": "EnvGroup"},
+                "rollout": {"rollout_queue_size": 0},
+            }
+        ),
+        _scenario,
     )
 
 
@@ -5249,121 +5405,143 @@ class _PartialGatherChannel:
         return _HangingGet(future)
 
 
-def test_decoupled_gather_returns_a_partial_batch_at_the_deadline():
+def test_decoupled_gather_returns_a_partial_batch_at_the_deadline(probe_pool):
     """A shard still in flight at the deadline is the next gather's first shard."""
-    route_key = ("route",)
-    plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)] * 3)
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.batch_router = {"policy": []}
-    rollout._world_size = 2
-    rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
-    rollout._worker_manager = None
-    channel = _PartialGatherChannel()
 
-    async def _gather():
-        return await asyncio.wait_for(
-            rollout.recv_from_and_record_batch_routes_with_timeout(
-                "EnvGroup",
-                channel,
-                tag="policy",
-                batch_size=8,
-                merge_fn=lambda items: items,
-                infer_batch_size_fn=lambda item: 1,
-                timeout_time=0.05,
-                recv_queue_size=3,
-            ),
-            timeout=1.0,
-        )
+    async def _scenario(rollout):
+        route_key = ("route",)
+        plan = SimpleNamespace(entries=[SimpleNamespace(key=route_key)] * 3)
+        orig_addr = rollout._worker_address
+        orig_mgr = rollout._worker_manager
+        rollout._worker_address = SimpleNamespace(root_group_name="RolloutGroup")
+        rollout._worker_manager = None
+        channel = _PartialGatherChannel()
 
-    async def run():
-        started = time.monotonic()
-        merged, sizes = await _gather()
-        elapsed = time.monotonic() - started
-
-        assert 0.03 <= elapsed < 1.0
-        assert merged == [{"n": 1}]
-        assert sizes == [1]
-        assert channel.gets == 2
-        assert rollout.batch_router["policy"] == ["0_0_train_policy"]
-
-        async def _release_late_shard():
-            await asyncio.sleep(0.01)
-            channel.futures[1].set_result(
-                {"batch_index": "1_0_train_policy", "batch": {"n": 2}}
+        async def _gather():
+            return await asyncio.wait_for(
+                rollout.recv_from_and_record_batch_routes_with_timeout(
+                    "EnvGroup",
+                    channel,
+                    tag="policy",
+                    batch_size=8,
+                    merge_fn=lambda items: items,
+                    infer_batch_size_fn=lambda item: 1,
+                    timeout_time=0.05,
+                    recv_queue_size=3,
+                ),
+                timeout=1.0,
             )
 
-        release = asyncio.create_task(_release_late_shard())
-        merged, sizes = await _gather()
-        await release
+        try:
+            with (
+                patch("rlinf.scheduler.decoupled_build_recv_plan", return_value=plan),
+                patch("rlinf.scheduler.get_group_world_size", return_value=2),
+            ):
+                started = time.monotonic()
+                merged, sizes = await _gather()
+                elapsed = time.monotonic() - started
 
-        assert merged == [{"n": 2}]
-        assert sizes == [1]
-        assert channel.gets == 3
-        assert rollout.batch_router["policy"] == [
-            "0_0_train_policy",
-            "1_0_train_policy",
+                assert 0.03 <= elapsed < 1.0
+                assert merged == [{"n": 1}]
+                assert sizes == [1]
+                assert channel.gets == 2
+                assert rollout.batch_router["policy"] == ["0_0_train_policy"]
+
+                async def _release_late_shard():
+                    await asyncio.sleep(0.01)
+                    channel.futures[1].set_result(
+                        {"batch_index": "1_0_train_policy", "batch": {"n": 2}}
+                    )
+
+                release = asyncio.create_task(_release_late_shard())
+                merged, sizes = await _gather()
+                await release
+
+                assert merged == [{"n": 2}]
+                assert sizes == [1]
+                assert channel.gets == 3
+                assert rollout.batch_router["policy"] == [
+                    "0_0_train_policy",
+                    "1_0_train_policy",
+                ]
+                for future in channel.futures:
+                    if not future.done():
+                        future.set_result(
+                            {"batch_index": "2_0_train_policy", "batch": {"n": 3}}
+                        )
+                await asyncio.sleep(0)
+        finally:
+            rollout._worker_address = orig_addr
+            rollout._worker_manager = orig_mgr
+
+    _run_rollout_scenario(
+        probe_pool,
+        OmegaConf.create({"runner": {"enable_decoupled_mode": True}}),
+        _scenario,
+        world_size=2,
+    )
+
+
+def test_env_uses_mode_qualified_decoupled_response_tag(probe_pool):
+    async def _scenario(env):
+        env.train_batch_size = 32
+        expected_actions = torch.zeros(8, 4)
+        received_calls: list[dict] = []
+
+        class _PendingRecv:
+            async def async_wait(self):
+                return expected_actions
+
+        def _record_recv_from(**kwargs):
+            received_calls.append(kwargs)
+            return _PendingRecv()
+
+        env.recv_from = _record_recv_from
+        actions = await env._recv_actions(None, stage_id=0)
+        assert torch.equal(actions, expected_actions)
+        assert received_calls == [
+            {
+                "group_name": "RolloutGroup",
+                "channel": None,
+                "tag": "train_policy",
+                "route_key": None,
+                "batch_size": 32,
+                "merge_fn": env._merge_action_batches,
+                "infer_batch_size_fn": env._infer_action_batch_size,
+                "async_op": True,
+                "decoupled_mode": True,
+            }
         ]
-        for future in channel.futures:
-            if not future.done():
-                future.set_result(
-                    {"batch_index": "2_0_train_policy", "batch": {"n": 3}}
-                )
-        await asyncio.sleep(0)
 
-    with (
-        patch("rlinf.scheduler.decoupled_build_recv_plan", return_value=plan),
-        patch("rlinf.scheduler.get_group_world_size", return_value=2),
-    ):
-        asyncio.run(run())
-
-
-def test_env_uses_mode_qualified_decoupled_response_tag():
-    env = object.__new__(EnvWorker)
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env._session_proxy = None
-    env.env_decoupled_mode = True
-    env.train_batch_size = 32
-    env._supplied_actions = {}
-    env.recv_from = Mock(
-        return_value=SimpleNamespace(
-            async_wait=AsyncMock(return_value=torch.zeros(8, 4))
-        )
-    )
-
-    asyncio.run(env._recv_actions(None, stage_id=0))
-
-    env.recv_from.assert_called_once_with(
-        group_name="RolloutGroup",
-        channel=None,
-        tag="train_policy",
-        route_key=None,
-        batch_size=32,
-        merge_fn=env._merge_action_batches,
-        infer_batch_size_fn=env._infer_action_batch_size,
-        async_op=True,
-        decoupled_mode=True,
+    _run_env_scenario(
+        probe_pool,
+        OmegaConf.create(
+            {
+                "runner": {"enable_decoupled_mode": True},
+                "rollout": {"group_name": "RolloutGroup"},
+            }
+        ),
+        _scenario,
     )
 
 
-def test_async_env_worker_stop_cancels_pending_action_receive():
-    async def run():
-        worker = object.__new__(AsyncEnvWorker)
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
-        worker._interact_task = None
-        worker.rollout_epoch = 1
-        worker.stage_num = 1
-        worker.n_train_chunk_steps = 1
-        worker._prefetched_train_bootstrap = None
-        worker._trajectory_step = 0
-        worker.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-        worker.rollout_group_name = worker.cfg.rollout.group_name
-        worker.env_decoupled_mode = True
-        worker.train_batch_size = 4
-        worker._supplied_actions = {}
+def test_async_env_worker_stop_cancels_pending_action_receive(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": True},
+            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            "actor": {"model": {"num_action_chunks": 1}},
+            "env": {
+                "train": {
+                    "total_num_envs": 4,
+                    "max_steps_per_rollout_epoch": 1,
+                    "rollout_epoch": 1,
+                }
+            },
+        }
+    )
+
+    async def _scenario(worker):
         worker._bootstrap_and_send_train = Mock(
             return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
         )
@@ -5389,54 +5567,51 @@ def test_async_env_worker_stop_cancels_pending_action_receive():
         assert worker._interact_task.cancelled()
         assert worker.recv_from.call_args.kwargs["async_op"] is True
 
-    asyncio.run(run())
+    _run_async_env_scenario(probe_pool, cfg, _scenario)
 
 
-def test_env_evaluate_uses_async_channel_receive():
-    env = object.__new__(EnvWorker)
-    env._accelerator_type = AcceleratorType.NO_ACCEL
-    env._timer_metrics = {}
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env._session_proxy = None
-    env.env_decoupled_mode = True
-    env.eval_rollout_epoch = 1
-    env.stage_num = 1
-    env.n_eval_chunk_steps = 1
-    env.eval_num_envs_per_stage = 1
-    env.eval_batch_size = 1
-    env.eval_enable_offload = False
-    env.enable_prefix = False
-    env.should_stop = False
-    env.model_cfg = SimpleNamespace(num_action_chunks=1)
-    env.eval_assignment = EnvAssignment(
-        name=None,
-        cfg=OmegaConf.create({"auto_reset": True}),
-        rank=0,
-        world_size=1,
+def test_env_evaluate_uses_async_channel_receive(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": True, "only_eval": True},
+            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            "actor": {"model": {"num_action_chunks": 1}},
+            "env": {
+                "eval": {
+                    "total_num_envs": 1,
+                    "max_steps_per_rollout_epoch": 1,
+                    "auto_reset": True,
+                }
+            },
+        }
     )
-    env.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
-    env.eval_env_list = [
-        SimpleNamespace(
-            is_start=False,
-            reset=Mock(return_value=({"states": torch.zeros(1, 4)}, {})),
-        )
-    ]
-    env.send_to = Mock()
-    recv_work = Mock(wait=Mock(return_value=torch.zeros(1, 1, 4)))
-    env.recv_from = Mock(return_value=recv_work)
-    env.env_evaluate_step = Mock(
-        return_value=(
-            EnvOutput(obs={"states": torch.zeros(1, 4)}),
-            {"return": torch.tensor([1.0])},
-        )
-    )
-    env.finish_rollout = Mock()
 
-    metrics = asyncio.run(env.evaluate(Mock(), Mock()))
+    async def _scenario(env):
+        env.eval_prev_done = [torch.zeros(1, dtype=torch.bool)]
+        env.eval_env_list = [
+            SimpleNamespace(
+                is_start=False,
+                reset=Mock(return_value=({"states": torch.zeros(1, 4)}, {})),
+            )
+        ]
+        env.send_to = Mock()
+        recv_work = Mock(wait=Mock(return_value=torch.zeros(1, 1, 4)))
+        env.recv_from = Mock(return_value=recv_work)
+        env.env_evaluate_step = Mock(
+            return_value=(
+                EnvOutput(obs={"states": torch.zeros(1, 4)}),
+                {"return": torch.tensor([1.0])},
+            )
+        )
+        env.finish_rollout = Mock()
 
-    assert env.recv_from.call_args.kwargs["async_op"] is True
-    recv_work.wait.assert_called_once_with()
-    assert torch.equal(metrics["return"], torch.tensor([1.0]))
+        metrics = await env.evaluate(Mock(), Mock())
+
+        assert env.recv_from.call_args.kwargs["async_op"] is True
+        recv_work.wait.assert_called_once_with()
+        assert torch.equal(metrics["return"], torch.tensor([1.0]))
+
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 def test_smooth_intervention_builds_external_input_without_policy_history():
@@ -5533,73 +5708,57 @@ def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
             controller()
 
 
-def test_env_runs_its_own_actions_after_intervention_continues():
-    env = object.__new__(EnvWorker)
-    env.cfg = OmegaConf.create({"rollout": {"group_name": "rollout"}})
-    env.rollout_group_name = env.cfg.rollout.group_name
-    env._trajectory_step = 0
-    env._rank = 0
-    env.train_num_envs_per_stage = 1
-    env.train_batch_size = 1
-    env.n_train_chunk_steps = 2
-    env.enable_online_lerobot = True
-    env.env_decoupled_mode = False
-    env._policy_input_split_fn = None
-    env._supplied_actions = {}
-    env.env_list = [
-        SimpleNamespace(get_hold_actions=lambda fallback=None: [[1.0, 2.0]])
-    ]
-    env.smooth_intervene = SmoothInterveneController(1, 1, 2, 2, enabled=True)
-    env._build_env_transition = Mock(return_value=EnvTransition())
-    env.send_to = Mock()
-    env.recv_from = Mock(
-        return_value=SimpleNamespace(
-            async_wait=AsyncMock(return_value=torch.zeros(1, 2, 2))
+def test_env_runs_its_own_actions_after_intervention_continues(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "rollout": {"group_name": "rollout"},
+            "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+        }
+    )
+
+    async def _scenario(env):
+        env.rollout_group_name = env.cfg.rollout.group_name
+        env.train_num_envs_per_stage = 1
+        env.train_batch_size = 1
+        env.n_train_chunk_steps = 2
+        env.enable_online_lerobot = True
+        env._policy_input_split_fn = None
+        env.env_list = [
+            SimpleNamespace(get_hold_actions=lambda fallback=None: [[1.0, 2.0]])
+        ]
+        env.smooth_intervene = SmoothInterveneController(1, 1, 2, 2, enabled=True)
+        env._build_env_transition = Mock(return_value=EnvTransition())
+        env.send_to = Mock()
+        env.recv_from = Mock(
+            return_value=SimpleNamespace(
+                async_wait=AsyncMock(return_value=torch.zeros(1, 2, 2))
+            )
         )
-    )
-    env_output = EnvOutput(
-        obs={"states": torch.zeros(1, 4)},
-        transition=EnvTransition(
-            dones=torch.tensor([[False, False]]),
-            intervene_flags=torch.tensor([[False, True]]),
-        ),
-    )
-    hold_chunk = torch.tensor([[[1.0, 2.0], [1.0, 2.0]]])
+        env_output = EnvOutput(
+            obs={"states": torch.zeros(1, 4)},
+            transition=EnvTransition(
+                dones=torch.tensor([[False, False]]),
+                intervene_flags=torch.tensor([[False, True]]),
+            ),
+        )
+        hold_chunk = torch.tensor([[[1.0, 2.0], [1.0, 2.0]]])
 
-    env._publish_step(Mock(), env_output, EnvTransition(), None, {}, 0, 0, 0)
+        env._publish_step(Mock(), env_output, EnvTransition(), None, {}, 0, 0, 0)
 
-    send = env.send_to.call_args.kwargs
-    policy_input = send["data"]
-    assert send["async_op"]
-    assert not policy_input.requires_inference
-    assert policy_input.env_parts[0] is not None
-    assert policy_input.env_parts[0].next_obs is None
-    assert torch.equal(policy_input.obs["states"], env_output.obs["states"])
-    assert torch.equal(policy_input.external_actions, hold_chunk)
-    # Rollout sends nothing back, so the next chunk starts without a receive.
-    assert torch.equal(asyncio.run(env._recv_actions(Mock(), 0)), hold_chunk)
-    env.recv_from.assert_not_called()
-    # The chunk after that waits for the policy again.
-    asyncio.run(env._recv_actions(Mock(), 0))
-    env.recv_from.assert_called_once()
+        send = env.send_to.call_args.kwargs
+        policy_input = send["data"]
+        assert send["async_op"]
+        assert not policy_input.requires_inference
+        assert policy_input.env_parts[0] is not None
+        assert policy_input.env_parts[0].next_obs is None
+        assert torch.equal(policy_input.obs["states"], env_output.obs["states"])
+        assert torch.equal(policy_input.external_actions, hold_chunk)
+        assert torch.equal(await env._recv_actions(Mock(), 0), hold_chunk)
+        env.recv_from.assert_not_called()
+        await env._recv_actions(Mock(), 0)
+        env.recv_from.assert_called_once()
 
-
-def _publish_step_env(**overrides):
-    """Build the minimal EnvWorker used by _publish_step tests."""
-    env = object.__new__(EnvWorker)
-    env._trajectory_step = 0
-    env._rank = 0
-    env.train_num_envs_per_stage = 1
-    env.n_train_chunk_steps = 2
-    env.enable_online_lerobot = False
-    env.env_decoupled_mode = False
-    env.collect_final_values = True
-    env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
-    env._build_env_transition = Mock(return_value=EnvTransition())
-    env._send_policy_input = Mock()
-    for name, value in overrides.items():
-        setattr(env, name, value)
-    return env
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 def _terminal_env_output(reset_obs, terminal_obs, **transition):
@@ -5611,21 +5770,25 @@ def _terminal_env_output(reset_obs, terminal_obs, **transition):
     )
 
 
-def test_env_sends_terminal_observation_only_as_a_boundary_override():
-    env = _publish_step_env()
-    reset_obs = torch.zeros(1, 4)
-    terminal_obs = torch.ones(1, 4)
-    env_output = _terminal_env_output(
-        reset_obs,
-        terminal_obs,
-    )
+def test_env_sends_terminal_observation_only_as_a_boundary_override(probe_pool):
+    def _scenario(env):
+        env.train_num_envs_per_stage = 1
+        env.n_train_chunk_steps = 2
+        env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
+        env._build_env_transition = Mock(return_value=EnvTransition())
+        env._send_policy_input = Mock()
+        reset_obs = torch.zeros(1, 4)
+        terminal_obs = torch.ones(1, 4)
+        env_output = _terminal_env_output(reset_obs, terminal_obs)
 
-    env._publish_step(Mock(), env_output, EnvTransition(), None, None, 0, 0, 0)
+        env._publish_step(Mock(), env_output, EnvTransition(), None, None, 0, 0, 0)
 
-    policy_input = env._send_policy_input.call_args.args[1]
-    assert torch.equal(policy_input.obs["states"], reset_obs)
-    assert torch.equal(policy_input.env_parts[0].next_obs["states"], terminal_obs)
-    assert policy_input.env_parts[0].requires_inference
+        policy_input = env._send_policy_input.call_args.args[1]
+        assert torch.equal(policy_input.obs["states"], reset_obs)
+        assert torch.equal(policy_input.env_parts[0].next_obs["states"], terminal_obs)
+        assert policy_input.env_parts[0].requires_inference
+
+    _run_env_scenario(probe_pool, OmegaConf.create({}), _scenario)
 
 
 def _serve_one_source(rollout, *policy_inputs):
@@ -5640,246 +5803,216 @@ def _serve_one_source(rollout, *policy_inputs):
             for policy_input in policy_inputs
         ]
     )
-    serve_step = MultiStepRolloutWorker._serve_step
-    while hasattr(serve_step, "__wrapped__"):
-        serve_step = serve_step.__wrapped__
-    return serve_step
+    return rollout._serve_step
 
 
-def test_rollout_completes_each_epoch_through_policy_inputs():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = False
-    rollout.enable_dagger = False
-    rollout.n_train_chunk_steps = 2
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openpi")
-    rollout.hf_model = SimpleNamespace(value_head=object())
-    rollout.update_dagger_beta = Mock()
-    rollout._send_actions = Mock()
-    rollout._build_policy_output = Mock(
-        side_effect=[
-            PolicyOutput(
-                forward_inputs={"states": torch.tensor([[1]])},
-            ),
-            PolicyOutput(
-                forward_inputs={"states": torch.tensor([[2]])},
-            ),
-        ]
+def test_rollout_completes_each_epoch_through_policy_inputs(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "env": {"train": {"auto_reset": True}},
+            "actor": {"model": {"model_type": "openpi"}},
+        }
     )
-    key0 = TrajectoryKey(0, 0, 0, 0, 0)
-    key1 = TrajectoryKey(0, 0, 0, 0, 1)
-    completion0 = EnvPart(
-        sources=[TrajectorySource(key0, 1)],
-        transition=EnvTransition(),
-        next_obs={"states": torch.tensor([[2]])},
-        requires_inference=False,
-        initial_transition=EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool)),
-    )
-    completion1 = EnvPart(
-        sources=[TrajectorySource(key1, 1)],
-        transition=EnvTransition(),
-        next_obs={"states": torch.tensor([[3]])},
-        requires_inference=True,
-    )
-    policy_inputs = [
-        PolicyInput(
-            obs={"states": torch.tensor([[1]])},
+
+    async def _scenario(rollout):
+        rollout.n_train_chunk_steps = 2
+        rollout.hf_model = SimpleNamespace(value_head=object())
+        rollout.update_dagger_beta = Mock()
+        rollout._send_actions = Mock()
+        rollout._build_policy_output = Mock(
+            side_effect=[
+                PolicyOutput(forward_inputs={"states": torch.tensor([[1]])}),
+                PolicyOutput(forward_inputs={"states": torch.tensor([[2]])}),
+            ]
+        )
+        key0 = TrajectoryKey(0, 0, 0, 0, 0)
+        key1 = TrajectoryKey(0, 0, 0, 0, 1)
+        completion0 = EnvPart(
             sources=[TrajectorySource(key0, 1)],
-            env_parts=[None],
-            request_sizes=[1],
-        ),
-        PolicyInput(
-            obs={"states": torch.tensor([[2]])},
+            transition=EnvTransition(),
+            next_obs={"states": torch.tensor([[2]])},
+            requires_inference=False,
+            initial_transition=EnvTransition(dones=torch.zeros(1, 1, dtype=torch.bool)),
+        )
+        completion1 = EnvPart(
             sources=[TrajectorySource(key1, 1)],
-            env_parts=[completion0],
-            request_sizes=[1],
-        ),
-        PolicyInput(
-            obs={"states": torch.tensor([[3]])},
-            env_parts=[completion1],
-            request_sizes=[1],
-            is_last=True,
-        ),
-    ]
-    rollout._predict_rollout_actions = Mock(
-        side_effect=[
-            (torch.zeros(1, 1), {"forward_inputs": {"states": torch.tensor([[1]])}}),
-            (torch.zeros(1, 1), {"forward_inputs": {"states": torch.tensor([[2]])}}),
-            (
-                torch.zeros(1, 1),
-                {
-                    "forward_inputs": {"states": torch.tensor([[3]])},
-                    "prev_values": torch.tensor([[4.0, 5.0]]),
-                },
+            transition=EnvTransition(),
+            next_obs={"states": torch.tensor([[3]])},
+            requires_inference=True,
+        )
+        policy_inputs = [
+            PolicyInput(
+                obs={"states": torch.tensor([[1]])},
+                sources=[TrajectorySource(key0, 1)],
+                env_parts=[None],
+                request_sizes=[1],
+            ),
+            PolicyInput(
+                obs={"states": torch.tensor([[2]])},
+                sources=[TrajectorySource(key1, 1)],
+                env_parts=[completion0],
+                request_sizes=[1],
+            ),
+            PolicyInput(
+                obs={"states": torch.tensor([[3]])},
+                env_parts=[completion1],
+                request_sizes=[1],
+                is_last=True,
             ),
         ]
-    )
-    rollout.predict = rollout._predict_rollout_actions
-    actor_channel = Mock()
-    serve_step = _serve_one_source(rollout, *policy_inputs)
-
-    asyncio.run(
-        serve_step(
-            rollout,
+        rollout._predict_rollout_actions = Mock(
+            side_effect=[
+                (
+                    torch.zeros(1, 1),
+                    {"forward_inputs": {"states": torch.tensor([[1]])}},
+                ),
+                (
+                    torch.zeros(1, 1),
+                    {"forward_inputs": {"states": torch.tensor([[2]])}},
+                ),
+                (
+                    torch.zeros(1, 1),
+                    {
+                        "forward_inputs": {"states": torch.tensor([[3]])},
+                        "prev_values": torch.tensor([[4.0, 5.0]]),
+                    },
+                ),
+            ]
+        )
+        rollout.predict = rollout._predict_rollout_actions
+        actor_channel = Mock()
+        serve_step = _serve_one_source(rollout, *policy_inputs)
+        await serve_step(
             input_channel=Mock(),
             output_channel=Mock(),
             actor_channel=actor_channel,
         )
-    )
+        parts = [call.args[0] for call in actor_channel.put.call_args_list]
+        assert sum(isinstance(part, PolicyPart) for part in parts) == 2
+        env_parts = [part for part in parts if isinstance(part, EnvPart)]
+        assert len(env_parts) == 2
+        assert env_parts[0].initial_transition is completion0.initial_transition
+        assert env_parts[0].next_rlt_obs is None
+        assert env_parts[0].next_obs is None
+        assert torch.equal(env_parts[1].bootstrap_values, torch.tensor([[4.0]]))
+        assert torch.equal(env_parts[1].final_prev_values, torch.tensor([[4.0, 5.0]]))
+        assert rollout._predict_rollout_actions.call_count == 3
 
-    parts = [call.args[0] for call in actor_channel.put.call_args_list]
-    assert sum(isinstance(part, PolicyPart) for part in parts) == 2
-    env_parts = [part for part in parts if isinstance(part, EnvPart)]
-    assert len(env_parts) == 2
-    assert env_parts[0].initial_transition is completion0.initial_transition
-    assert env_parts[0].next_rlt_obs is None
-    assert env_parts[0].next_obs is None
-    assert torch.equal(env_parts[1].bootstrap_values, torch.tensor([[4.0]]))
-    assert torch.equal(env_parts[1].final_prev_values, torch.tensor([[4.0, 5.0]]))
-    assert rollout._predict_rollout_actions.call_count == 3
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
-def test_rollout_runs_one_forward_pass_per_observation_format():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 3, "env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout._send_actions = Mock()
-    rollout._publish_env_parts = Mock()
-    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
-    batch_sizes = []
-
-    def predict(obs, **kwargs):
-        batch = next(iter(obs.values())).shape[0]
-        batch_sizes.append(batch)
-        return torch.full((batch, 1), float(obs["states"].shape[-1])), {}
-
-    rollout.predict = Mock(side_effect=predict)
-    requests = [
-        PolicyInput(
-            obs={"states": torch.zeros(batch, width)},
-            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), batch)],
-            env_parts=[None],
-            request_sizes=[batch],
+def test_rollout_runs_one_forward_pass_per_observation_format(probe_pool):
+    def _scenario(rollout):
+        rollout.train_layout = EnvLayout(OmegaConf.create({}), 3, "env.train")
+        rollout._send_actions = Mock()
+        rollout._publish_env_parts = Mock()
+        rollout._build_policy_output = Mock(
+            return_value=PolicyOutput(forward_inputs={})
         )
-        for rank, (batch, width) in enumerate([(1, 2), (2, 3), (3, 2)])
-    ]
+        batch_sizes = []
 
-    rollout._serve_policy_inputs(
-        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1, 2]
-    )
+        def predict(obs, **kwargs):
+            batch = next(iter(obs.values())).shape[0]
+            batch_sizes.append(batch)
+            return torch.full((batch, 1), float(obs["states"].shape[-1])), {}
 
-    # The two width-2 requests share one call; actions return in request order.
-    assert sorted(batch_sizes) == [2, 4]
-    actions = rollout._send_actions.call_args.args[1]
-    assert actions.squeeze(-1).tolist() == [2.0, 3.0, 3.0, 2.0, 2.0, 2.0]
-
-
-def test_rollout_sends_different_action_widths_separately():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.train_layout = EnvLayout(OmegaConf.create({}), 2, "env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.enable_rlt = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout._send_actions = Mock()
-    rollout._publish_env_parts = Mock()
-    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
-
-    def predict(obs, **kwargs):
-        del kwargs
-        states = obs["states"]
-        return torch.zeros(states.shape[0], states.shape[-1]), {}
-
-    rollout.predict = Mock(side_effect=predict)
-    requests = [
-        PolicyInput(
-            obs={"states": torch.zeros(1, width)},
-            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
-            env_parts=[None],
-            request_sizes=[1],
+        rollout.predict = Mock(side_effect=predict)
+        requests = [
+            PolicyInput(
+                obs={"states": torch.zeros(batch, width)},
+                sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), batch)],
+                env_parts=[None],
+                request_sizes=[batch],
+            )
+            for rank, (batch, width) in enumerate([(1, 2), (2, 3), (3, 2)])
+        ]
+        rollout._serve_policy_inputs(
+            requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1, 2]
         )
-        for rank, width in [(0, 7), (1, 14)]
-    ]
+        assert sorted(batch_sizes) == [2, 4]
+        actions = rollout._send_actions.call_args.args[1]
+        assert actions.squeeze(-1).tolist() == [2.0, 3.0, 3.0, 2.0, 2.0, 2.0]
 
-    rollout._serve_policy_inputs(
-        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+    _run_rollout_scenario(probe_pool, OmegaConf.create({}), _scenario)
+
+
+def test_rollout_sends_different_action_widths_separately(probe_pool):
+    def _scenario(rollout):
+        rollout.train_layout = EnvLayout(OmegaConf.create({}), 2, "env.train")
+        rollout._send_actions = Mock()
+        rollout._publish_env_parts = Mock()
+        rollout._build_policy_output = Mock(
+            return_value=PolicyOutput(forward_inputs={})
+        )
+
+        def predict(obs, **kwargs):
+            del kwargs
+            states = obs["states"]
+            return torch.zeros(states.shape[0], states.shape[-1]), {}
+
+        rollout.predict = Mock(side_effect=predict)
+        requests = [
+            PolicyInput(
+                obs={"states": torch.zeros(1, width)},
+                sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
+                env_parts=[None],
+                request_sizes=[1],
+            )
+            for rank, width in [(0, 7), (1, 14)]
+        ]
+        rollout._serve_policy_inputs(
+            requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+        )
+        sent = [call.args[1].shape[-1] for call in rollout._send_actions.call_args_list]
+        peers = [
+            call.kwargs["peer_ranks"] for call in rollout._send_actions.call_args_list
+        ]
+        assert sent == [7, 14]
+        assert peers == [[0], [1]]
+
+    _run_rollout_scenario(probe_pool, OmegaConf.create({}), _scenario)
+
+
+def test_rollout_passes_env_name_for_model_envs_and_isolates_passes(probe_pool):
+    cfg = OmegaConf.create(
+        {"actor": {"model": {"envs": {"libero": {}, "robolab": {}}}}}
     )
 
-    sent = [call.args[1].shape[-1] for call in rollout._send_actions.call_args_list]
-    peers = [call.kwargs["peer_ranks"] for call in rollout._send_actions.call_args_list]
-    assert sent == [7, 14]
-    assert peers == [[0], [1]]
-
-
-def test_rollout_passes_env_name_for_model_envs_and_isolates_passes():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.train_layout = EnvLayout(
-        OmegaConf.create(
-            {
-                "envs": {
-                    "libero": {"env_type": "libero", "total_num_envs": 1},
-                    "robolab": {"env_type": "robolab", "total_num_envs": 1},
+    def _scenario(rollout):
+        rollout.train_layout = EnvLayout(
+            OmegaConf.create(
+                {
+                    "envs": {
+                        "libero": {"env_type": "libero", "total_num_envs": 1},
+                        "robolab": {"env_type": "robolab", "total_num_envs": 1},
+                    }
                 }
-            }
-        ),
-        2,
-        "env.train",
-    )
-    rollout._model_env_names = frozenset({"libero", "robolab"})
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.enable_rlt = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout._send_actions = Mock()
-    rollout._publish_env_parts = Mock()
-    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    # Identical obs shapes across both envs must still run separate passes
-    # because each env has its own model.envs entry.
-    requests = [
-        PolicyInput(
-            obs={"states": torch.full((1, 8), float(rank))},
-            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
-            env_parts=[None],
-            request_sizes=[1],
+            ),
+            2,
+            "env.train",
         )
-        for rank in (0, 1)
-    ]
+        rollout._send_actions = Mock()
+        rollout._publish_env_parts = Mock()
+        rollout._build_policy_output = Mock(
+            return_value=PolicyOutput(forward_inputs={})
+        )
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        requests = [
+            PolicyInput(
+                obs={"states": torch.full((1, 8), float(rank))},
+                sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
+                env_parts=[None],
+                request_sizes=[1],
+            )
+            for rank in (0, 1)
+        ]
+        rollout._serve_policy_inputs(
+            requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+        )
+        assert calls == [(1, {"env_name": "libero"}), (1, {"env_name": "robolab"})]
 
-    rollout._serve_policy_inputs(
-        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
-    )
-
-    assert calls == [
-        (1, {"env_name": "libero"}),
-        (1, {"env_name": "robolab"}),
-    ]
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
 def _policy_field_layout(path: str) -> EnvLayout:
@@ -5912,114 +6045,97 @@ def _record_predictions(calls: list):
     return Mock(side_effect=predict)
 
 
-def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_passes():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.train_layout = _policy_field_layout("env.train")
-    rollout.env_decoupled_mode = False
-    rollout.collect_transitions = False
-    rollout.enable_prefix = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout._send_actions = Mock()
-    rollout._publish_env_parts = Mock()
-    rollout._build_policy_output = Mock(return_value=PolicyOutput(forward_inputs={}))
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    requests = [
-        PolicyInput(
-            obs={"states": torch.full((batch, 2), float(rank))},
-            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), batch)],
-            env_parts=[None],
-            request_sizes=[batch],
+def test_rollout_keeps_envs_with_different_policy_fields_in_separate_forward_passes(
+    probe_pool,
+):
+    def _scenario(rollout):
+        rollout.train_layout = _policy_field_layout("env.train")
+        rollout._send_actions = Mock()
+        rollout._publish_env_parts = Mock()
+        rollout._build_policy_output = Mock(
+            return_value=PolicyOutput(forward_inputs={})
         )
-        for rank, batch in [(0, 1), (1, 2), (0, 3)]
-    ]
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        requests = [
+            PolicyInput(
+                obs={"states": torch.full((batch, 2), float(rank))},
+                sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), batch)],
+                env_parts=[None],
+                request_sizes=[batch],
+            )
+            for rank, batch in [(0, 1), (1, 2), (0, 3)]
+        ]
+        rollout._serve_policy_inputs(
+            requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+        )
+        assert sorted(calls, key=lambda call: call[0]) == [
+            (2, {"unnorm_key": "bridge_orig"}),
+            (4, {}),
+        ]
+        actions = rollout._send_actions.call_args.args[1]
+        assert actions.squeeze(-1).tolist() == [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
 
-    rollout._serve_policy_inputs(
-        requests, Mock(), Mock(), stage_id=0, peer_ranks=[0, 1]
+    _run_rollout_scenario(probe_pool, OmegaConf.create({}), _scenario)
+
+
+def test_rollout_bootstraps_each_env_final_with_its_policy_fields(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "env": {"group_name": "env"},
+            "actor": {"model": {"model_type": "openvla_oft"}},
+            "rollout": {"batch_bootstrap_inference": True},
+        }
     )
 
-    # Same observation format, but only the two LIBERO requests share a pass.
-    assert sorted(calls, key=lambda call: call[0]) == [
-        (2, {"unnorm_key": "bridge_orig"}),
-        (4, {}),
-    ]
-    actions = rollout._send_actions.call_args.args[1]
-    assert actions.squeeze(-1).tolist() == [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-
-
-def test_rollout_bootstraps_each_env_final_with_its_policy_fields():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
-    rollout.train_layout = _policy_field_layout("env.train")
-    rollout.train_batch_size = 2
-    rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
-    rollout.batch_bootstrap_inference = True
-    rollout.value_only_bootstrap = False
-    rollout.enable_prefix = False
-    rollout.enable_dagger = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.collect_transitions = False
-    rollout.model_cfg = SimpleNamespace(model_type="openvla_oft")
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    finals = [
-        PolicyInput(
-            obs={},
-            env_parts=[
-                EnvPart(
-                    sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
-                    transition=EnvTransition(),
-                    next_obs={"states": torch.zeros(1, 2)},
-                    requires_inference=True,
-                )
-            ],
-            request_sizes=[1],
-            is_last=True,
+    async def _scenario(rollout):
+        rollout.train_layout = _policy_field_layout("env.train")
+        rollout.train_batch_size = 2
+        rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        finals = [
+            PolicyInput(
+                obs={},
+                env_parts=[
+                    EnvPart(
+                        sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 1)],
+                        transition=EnvTransition(),
+                        next_obs={"states": torch.zeros(1, 2)},
+                        requires_inference=True,
+                    )
+                ],
+                request_sizes=[1],
+                is_last=True,
+            )
+            for rank in (0, 1)
+        ]
+        rollout.recv_from = Mock(
+            return_value=SimpleNamespace(async_wait=AsyncMock(return_value=finals))
         )
-        for rank in (0, 1)
-    ]
-    rollout.recv_from = Mock(
-        return_value=SimpleNamespace(async_wait=AsyncMock(return_value=finals))
-    )
-    serve_step = MultiStepRolloutWorker._serve_step
-    while hasattr(serve_step, "__wrapped__"):
-        serve_step = serve_step.__wrapped__
+        await rollout._serve_step(Mock(), Mock(), Mock())
+        assert sorted(calls, key=str) == [(1, {"unnorm_key": "bridge_orig"}), (1, {})]
 
-    asyncio.run(serve_step(rollout, Mock(), Mock(), Mock()))
-
-    # Same observation format, but each env's terminal values use its own fields.
-    assert sorted(calls, key=str) == [(1, {"unnorm_key": "bridge_orig"}), (1, {})]
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
 class _StopServing(Exception):
     pass
 
 
-def _eval_rollout(decoupled: bool) -> MultiStepRolloutWorker:
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
+def _eval_rollout_cfg(decoupled: bool):
+    return OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": decoupled},
+            "env": {"group_name": "env"},
+            "rollout": {"enable_offload": False, "rollout_queue_size": 0},
+        }
+    )
+
+
+def _setup_eval_rollout(rollout):
     rollout.eval_layout = _policy_field_layout("env.eval")
-    rollout.env_decoupled_mode = decoupled
-    rollout.enable_offload = False
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(group_name="env"))
     rollout.eval_batch_size = 3
-    rollout.rollout_queue_size = 0
-    return rollout
 
 
 def _received(recv_kwargs: dict, shards: list[dict]) -> SimpleNamespace:
@@ -6029,118 +6145,118 @@ def _received(recv_kwargs: dict, shards: list[dict]) -> SimpleNamespace:
     )
 
 
-def _unwrapped_evaluate():
-    evaluate = MultiStepRolloutWorker.evaluate
-    while hasattr(evaluate, "__wrapped__"):
-        evaluate = evaluate.__wrapped__
-    return evaluate
+def test_decoupled_eval_runs_one_forward_pass_per_env_policy_fields(probe_pool):
+    async def _scenario(rollout):
+        _setup_eval_rollout(rollout)
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        shards = [
+            {"obs": {"states": torch.full((size, 2), float(rank))}}
+            for rank, size in [(1, 1), (0, 2)]
+        ]
+        rollout.batch_router = {
+            "rollout_results": [
+                "1_0_eval_rollout_results",
+                "0_0_eval_rollout_results",
+            ]
+        }
+        rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
+            side_effect=[(shards, [1, 2]), _StopServing()]
+        )
+        rollout.send_to_recorded_batch_routes = Mock()
+        with pytest.raises(_StopServing):
+            await rollout.evaluate(Mock(), Mock())
+        assert calls == [(1, {"unnorm_key": "bridge_orig"}), (2, {})]
+        sent = rollout.send_to_recorded_batch_routes.call_args.kwargs
+        assert sent["data"].squeeze(-1).tolist() == [1.0, 0.0, 0.0]
+        assert sent["split_sizes"] == [1, 2]
+
+    _run_rollout_scenario(probe_pool, _eval_rollout_cfg(decoupled=True), _scenario)
 
 
-def test_decoupled_eval_runs_one_forward_pass_per_env_policy_fields():
-    rollout = _eval_rollout(decoupled=True)
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    shards = [
-        {"obs": {"states": torch.full((size, 2), float(rank))}}
-        for rank, size in [(1, 1), (0, 2)]
-    ]
-    rollout.batch_router = {
-        "rollout_results": ["1_0_eval_rollout_results", "0_0_eval_rollout_results"]
-    }
-    rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
-        side_effect=[(shards, [1, 2]), _StopServing()]
-    )
-    rollout.send_to_recorded_batch_routes = Mock()
+def test_decoupled_rollout_and_eval_bucket_different_action_widths(probe_pool):
+    async def _scenario(rollout):
+        _setup_eval_rollout(rollout)
+        rollout.train_layout = rollout.eval_layout
+        rollout.model_cfg = SimpleNamespace(model_type="openpi")
+        rollout._model_env_names = {"libero", "maniskill"}
+        rollout.expert_model = None
+        rollout.enable_dagger = False
+        rollout.collect_transitions = False
+        rollout.batch_bootstrap_inference = False
+        rollout.value_only_bootstrap = False
+        rollout._publish_env_parts = Mock()
+        rollout._build_policy_output = lambda actions, result: PolicyOutput(
+            forward_inputs={"action": actions}
+        )
 
-    with pytest.raises(_StopServing):
-        asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
+        def predict(obs, **kwargs):
+            batch = obs["states"].shape[0]
+            width = 7 if kwargs["policy_kwargs"].get("env_name") == "libero" else 14
+            return torch.full((batch, 2, width), float(width)), {}
 
-    assert calls == [(1, {"unnorm_key": "bridge_orig"}), (2, {})]
-    sent = rollout.send_to_recorded_batch_routes.call_args.kwargs
-    # Actions go back in shard order, matching the recorded routes.
-    assert sent["data"].squeeze(-1).tolist() == [1.0, 0.0, 0.0]
-    assert sent["split_sizes"] == [1, 2]
+        rollout.predict = predict
+        sent_calls: list[tuple[list[str], tuple[int, ...], list[int]]] = []
 
-
-def test_decoupled_rollout_and_eval_bucket_different_action_widths():
-    rollout = _eval_rollout(decoupled=True)
-    rollout.train_layout = rollout.eval_layout
-    rollout.model_cfg = SimpleNamespace(model_type="openpi")
-    rollout._model_env_names = {"libero", "maniskill"}
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout.collect_transitions = False
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = False
-    rollout._publish_env_parts = Mock()
-    rollout._build_policy_output = lambda actions, result: PolicyOutput(
-        forward_inputs={"action": actions}
-    )
-
-    def predict(obs, **kwargs):
-        batch = obs["states"].shape[0]
-        width = 7 if kwargs["policy_kwargs"].get("env_name") == "libero" else 14
-        return torch.full((batch, 2, width), float(width)), {}
-
-    rollout.predict = predict
-    sent_calls: list[tuple[list[str], tuple[int, ...], list[int]]] = []
-
-    def record_send(**kwargs):
-        tag = kwargs["tag"]
-        sent_calls.append(
-            (
-                list(rollout.batch_router[tag]),
-                tuple(kwargs["data"].shape),
-                list(kwargs["split_sizes"]),
+        def record_send(**kwargs):
+            tag = kwargs["tag"]
+            sent_calls.append(
+                (
+                    list(rollout.batch_router[tag]),
+                    tuple(kwargs["data"].shape),
+                    list(kwargs["split_sizes"]),
+                )
             )
+            rollout.batch_router[tag] = []
+
+        rollout.send_to_recorded_batch_routes = Mock(side_effect=record_send)
+        rollout.batch_router = {
+            "policy": ["0_0_train_policy", "1_0_train_policy"],
+            "rollout_results": [
+                "1_0_eval_rollout_results",
+                "0_0_eval_rollout_results",
+            ],
+        }
+        requests = [
+            PolicyInput(
+                obs={"states": torch.zeros(2, 2)},
+                sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 2)],
+                request_sizes=[2],
+            )
+            for rank in (0, 1)
+        ]
+        rollout._serve_policy_inputs(
+            requests, Mock(), Mock(), stage_id=0, split_sizes=[2, 2], peer_ranks=None
         )
-        rollout.batch_router[tag] = []
+        assert rollout.batch_router["policy"] == []
+        assert sent_calls == [
+            (["0_0_train_policy"], (2, 2, 7), [2]),
+            (["1_0_train_policy"], (2, 2, 14), [2]),
+        ]
 
-    rollout.send_to_recorded_batch_routes = Mock(side_effect=record_send)
-
-    # Decoupled training step (_serve_policy_inputs with peer_ranks=None)
-    rollout.batch_router = {
-        "policy": ["0_0_train_policy", "1_0_train_policy"],
-        "rollout_results": ["1_0_eval_rollout_results", "0_0_eval_rollout_results"],
-    }
-    requests = [
-        PolicyInput(
-            obs={"states": torch.zeros(2, 2)},
-            sources=[TrajectorySource(TrajectoryKey(0, 0, rank, 0, 0), 2)],
-            request_sizes=[2],
+        sent_calls.clear()
+        shards = [
+            {"obs": {"states": torch.zeros(1, 2)}},
+            {"obs": {"states": torch.zeros(2, 2)}},
+        ]
+        rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
+            side_effect=[(shards, [1, 2]), _StopServing()]
         )
-        for rank in (0, 1)
-    ]
-    rollout._serve_policy_inputs(
-        requests, Mock(), Mock(), stage_id=0, split_sizes=[2, 2], peer_ranks=None
+        with pytest.raises(_StopServing):
+            await rollout.evaluate(Mock(), Mock())
+        assert rollout.batch_router["rollout_results"] == []
+        assert sent_calls == [
+            (["1_0_eval_rollout_results"], (1, 2, 14), [1]),
+            (["0_0_eval_rollout_results"], (2, 2, 7), [2]),
+        ]
+
+    _run_rollout_scenario(probe_pool, _eval_rollout_cfg(decoupled=True), _scenario)
+
+
+def test_env_interact_step_forwards_valid_action_mask_uniformly(probe_pool):
+    mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
     )
-    assert rollout.batch_router["policy"] == []
-    assert sent_calls == [
-        (["0_0_train_policy"], (2, 2, 7), [2]),
-        (["1_0_train_policy"], (2, 2, 14), [2]),
-    ]
-
-    # Decoupled evaluation with different action widths
-    sent_calls.clear()
-    shards = [
-        {"obs": {"states": torch.zeros(1, 2)}},
-        {"obs": {"states": torch.zeros(2, 2)}},
-    ]
-    rollout.recv_from_and_record_batch_routes_with_timeout = AsyncMock(
-        side_effect=[(shards, [1, 2]), _StopServing()]
-    )
-    with pytest.raises(_StopServing):
-        asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
-
-    assert rollout.batch_router["rollout_results"] == []
-    assert sent_calls == [
-        (["1_0_eval_rollout_results"], (1, 2, 14), [1]),
-        (["0_0_eval_rollout_results"], (2, 2, 7), [2]),
-    ]
-
-
-def test_env_interact_step_forwards_valid_action_mask_uniformly():
-    from rlinf.workers.env.env_worker import EnvWorker
 
     def _run(
         model_type: str,
@@ -6152,18 +6268,12 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         model_action_dim: int = 7,
         model_envs: dict | None = None,
     ):
-        worker = object.__new__(EnvWorker)
         train_cfg = OmegaConf.create(
             {
                 "env_type": "libero",
                 "auto_reset": False,
                 "ignore_terminations": False,
             }
-        )
-        worker.cfg = OmegaConf.create({"env": {"train": train_cfg}})
-        worker.train_assignment = SimpleNamespace(
-            name=env_name,
-            cfg=train_cfg,
         )
         model_cfg = {
             "model_type": model_type,
@@ -6172,50 +6282,54 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         }
         if model_envs is not None:
             model_cfg["envs"] = model_envs
-        worker.model_cfg = OmegaConf.create(model_cfg)
-        worker.enable_online_lerobot = enable_online_lerobot
-        worker.use_external_reward_model = False
-        worker.env_list = [
-            SimpleNamespace(
-                chunk_step=lambda actions: (
-                    [{"states": torch.zeros(2, 8)}],
-                    torch.zeros(2, 4),
-                    torch.zeros(2, 4, dtype=torch.bool),
-                    torch.zeros(2, 4, dtype=torch.bool),
-                    [dict(info_payload)],
-                )
-            )
-        ]
-        interact = EnvWorker.env_interact_step
-        while hasattr(interact, "__wrapped__"):
-            interact = interact.__wrapped__
-        env_output, _, payload = interact(worker, torch.zeros(2, 4, 7), stage_id=0)
-        step = TrajectoryStep.from_parts(
-            PolicyPart(
-                sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
-                obs={},
-                output=PolicyOutput(
-                    prev_logprobs=prev_logprobs.clone(),
-                    forward_inputs={"action": torch.zeros(2, 28)},
-                ),
-            ),
-            EnvPart(
-                sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
-                transition=env_output.transition,
-            ),
-            rewards=torch.zeros(2, 4),
-            collect_prev_infos=True,
-            collect_transitions=False,
-            enable_prefix=False,
-            include_final_value=False,
-        )
-        return env_output, payload, step
 
-    mask = torch.tensor(
-        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
-    )
-    # 1. valid_action_mask forwards to EnvTransition, TrajectoryStep, and online LeRobot
-    # without mutating 2D logprobs during trajectory assembly.
+        def _scenario(worker):
+            worker.train_assignment = SimpleNamespace(name=env_name, cfg=train_cfg)
+            worker.enable_online_lerobot = enable_online_lerobot
+            worker.use_external_reward_model = False
+            worker.env_list = [
+                SimpleNamespace(
+                    chunk_step=lambda actions: (
+                        [{"states": torch.zeros(2, 8)}],
+                        torch.zeros(2, 4),
+                        torch.zeros(2, 4, dtype=torch.bool),
+                        torch.zeros(2, 4, dtype=torch.bool),
+                        [dict(info_payload)],
+                    )
+                )
+            ]
+            env_output, _, payload = worker.env_interact_step(
+                torch.zeros(2, 4, 7), stage_id=0
+            )
+            step = TrajectoryStep.from_parts(
+                PolicyPart(
+                    sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
+                    obs={},
+                    output=PolicyOutput(
+                        prev_logprobs=prev_logprobs.clone(),
+                        forward_inputs={"action": torch.zeros(2, 28)},
+                    ),
+                ),
+                EnvPart(
+                    sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)],
+                    transition=env_output.transition,
+                ),
+                rewards=torch.zeros(2, 4),
+                collect_prev_infos=True,
+                collect_transitions=False,
+                enable_prefix=False,
+                include_final_value=False,
+            )
+            return env_output, payload, step
+
+        return _run_env_scenario(
+            probe_pool,
+            OmegaConf.create(
+                {"env": {"train": train_cfg}, "actor": {"model": model_cfg}}
+            ),
+            _scenario,
+        )
+
     out_oft, payload_oft, step_oft = _run(
         "openvla_oft",
         {"valid_action_mask": mask},
@@ -6227,8 +6341,6 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
     assert torch.equal(payload_oft["valid_action_mask"], mask)
     assert step_oft.prev_logprobs.sum().item() == -56.0
 
-    # 2. 3D logprob models (including gr00t and psi0) share the same unified path;
-    # logprob masking is deferred to preprocess_loss_inputs().
     for model_type in ("gr00t", "psi0"):
         out_3d, _, step_3d = _run(
             model_type, {"valid_action_mask": mask}, torch.full((2, 4, 7), -1.0)
@@ -6239,19 +6351,6 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
         assert step_3d.prev_logprobs[0].sum().item() == -28.0
         assert step_3d.prev_logprobs[1].sum().item() == -28.0
 
-    # 3. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
-    het_worker = object.__new__(EnvWorker)
-    het_worker.model_cfg = OmegaConf.create(
-        {
-            "model_type": "openpi",
-            "action_dim": 14,
-            "envs": {"libero": {"action_dim": 7}, "robodojo": {"action_dim": 14}},
-        }
-    )
-    assert het_worker._env_action_dim("libero") == 7
-    assert het_worker._env_action_dim("robodojo") == 14
-    assert het_worker._env_action_dim("other") == 14
-    assert het_worker._env_action_dim(None) == 14
     out_het, _, step_het = _run(
         "openpi",
         {"valid_action_mask": mask},
@@ -6263,45 +6362,86 @@ def test_env_interact_step_forwards_valid_action_mask_uniformly():
     assert torch.equal(out_het.transition.valid_action_mask, mask)
     assert torch.equal(step_het.valid_action_mask, mask)
 
-    # 4. env_evaluate_step strips valid_action_mask from eval env_infos after wrappers run.
-    eval_worker = object.__new__(EnvWorker)
+
+def test_env_action_dim_override_and_eval_strips_valid_action_mask(probe_pool):
+    mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
+    )
+    het_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {
+                    "model_type": "openpi",
+                    "action_dim": 14,
+                    "envs": {
+                        "libero": {"action_dim": 7},
+                        "robodojo": {"action_dim": 14},
+                    },
+                }
+            }
+        }
+    )
+
+    def _check_dims(worker):
+        assert worker._env_action_dim("libero") == 7
+        assert worker._env_action_dim("robodojo") == 14
+        assert worker._env_action_dim("other") == 14
+        assert worker._env_action_dim(None) == 14
+
+    _run_env_scenario(probe_pool, het_cfg, _check_dims)
+
     eval_cfg = OmegaConf.create(
         {
             "env_type": "libero",
             "auto_reset": True,
             "ignore_terminations": False,
+            "total_num_envs": 2,
         }
     )
-    eval_worker.cfg = OmegaConf.create({"env": {"eval": eval_cfg}})
-    eval_worker.eval_assignment = SimpleNamespace(name=None, cfg=eval_cfg)
-    eval_worker.model_cfg = OmegaConf.create(
-        {"model_type": "openpi", "num_action_chunks": 4, "action_dim": 7}
-    )
-    eval_worker.use_external_reward_model = False
-    eval_worker.eval_env_list = [
-        SimpleNamespace(
-            chunk_step=lambda actions: (
-                [{"states": torch.zeros(2, 8)}],
-                torch.zeros(2, 4),
-                torch.tensor(
-                    [[False, True, False, False], [False, False, False, False]]
-                ),
-                torch.zeros(2, 4, dtype=torch.bool),
-                [
-                    {
-                        "valid_action_mask": mask,
-                        "final_observation": {"states": torch.ones(2, 8)},
-                        "final_info": {"episode": {"return": torch.tensor([1.0, 0.0])}},
-                    }
-                ],
+
+    def _check_eval(worker):
+        worker.eval_env_list = [
+            SimpleNamespace(
+                chunk_step=lambda actions: (
+                    [{"states": torch.zeros(2, 8)}],
+                    torch.zeros(2, 4),
+                    torch.tensor(
+                        [[False, True, False, False], [False, False, False, False]]
+                    ),
+                    torch.zeros(2, 4, dtype=torch.bool),
+                    [
+                        {
+                            "valid_action_mask": mask,
+                            "final_observation": {"states": torch.ones(2, 8)},
+                            "final_info": {
+                                "episode": {"return": torch.tensor([1.0, 0.0])}
+                            },
+                        }
+                    ],
+                )
             )
-        )
-    ]
-    eval_out, eval_info = eval_worker.env_evaluate_step(
-        torch.zeros(2, 4, 7), stage_id=0
+        ]
+        eval_out, eval_info = worker.env_evaluate_step(torch.zeros(2, 4, 7), stage_id=0)
+        assert "valid_action_mask" not in eval_out.env_infos
+        assert eval_info["return"].tolist() == [1.0]
+
+    _run_env_scenario(
+        probe_pool,
+        OmegaConf.create(
+            {
+                "runner": {"only_eval": True},
+                "env": {"eval": eval_cfg},
+                "rollout": {
+                    "model": {
+                        "model_type": "openpi",
+                        "num_action_chunks": 4,
+                        "action_dim": 7,
+                    }
+                },
+            }
+        ),
+        _check_eval,
     )
-    assert "valid_action_mask" not in eval_out.env_infos
-    assert eval_info["return"].tolist() == [1.0]
 
 
 def test_env_transition_and_trajectory_align_mid_chunk_bootstrap_and_valid_mask():
@@ -6447,305 +6587,305 @@ def test_env_transition_and_trajectory_align_mid_chunk_bootstrap_and_valid_mask(
     assert torch.equal(batch["valid_action_mask"][:, 1:], traj_masked.valid_action_mask)
 
 
-def test_eval_receives_envs_with_different_policy_fields_separately():
-    rollout = _eval_rollout(decoupled=False)
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
-    rollout.recv_from = Mock(
-        side_effect=lambda **kwargs: _received(
-            kwargs,
-            [
-                {"obs": {"states": torch.zeros(1, 2)}, "eval_epoch_done": False}
-                for _ in kwargs["peer_ranks"]
-            ],
+def test_eval_receives_envs_with_different_policy_fields_separately(probe_pool):
+    async def _scenario(rollout):
+        _setup_eval_rollout(rollout)
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
+        rollout.recv_from = Mock(
+            side_effect=lambda **kwargs: _received(
+                kwargs,
+                [
+                    {"obs": {"states": torch.zeros(1, 2)}, "eval_epoch_done": False}
+                    for _ in kwargs["peer_ranks"]
+                ],
+            )
         )
-    )
-    rollout.send_to = Mock()
+        rollout.send_to = Mock()
+        await rollout.evaluate(Mock(), Mock())
+        received = [
+            call.kwargs["peer_ranks"] for call in rollout.recv_from.call_args_list
+        ]
+        sent = [call.kwargs["peer_ranks"] for call in rollout.send_to.call_args_list]
+        assert received == sent == [[0], [1]]
+        assert [policy_kwargs for _, policy_kwargs in calls] == [
+            {},
+            {"unnorm_key": "bridge_orig"},
+        ]
 
-    asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
-
-    received = [call.kwargs["peer_ranks"] for call in rollout.recv_from.call_args_list]
-    sent = [call.kwargs["peer_ranks"] for call in rollout.send_to.call_args_list]
-    assert received == sent == [[0], [1]]
-    assert [policy_kwargs for _, policy_kwargs in calls] == [
-        {},
-        {"unnorm_key": "bridge_orig"},
-    ]
+    _run_rollout_scenario(probe_pool, _eval_rollout_cfg(decoupled=False), _scenario)
 
 
-def test_eval_runs_one_forward_pass_per_observation_format():
-    rollout = _eval_rollout(decoupled=False)
-    # Both envs use the model's own policy fields but send different states.
-    rollout.eval_layout = EnvLayout(
-        OmegaConf.create(
-            {
-                "envs": {
-                    "libero": {"env_type": "libero", "total_num_envs": 1},
-                    "maniskill": {"env_type": "maniskill", "total_num_envs": 1},
+def test_eval_runs_one_forward_pass_per_observation_format(probe_pool):
+    async def _scenario(rollout):
+        _setup_eval_rollout(rollout)
+        rollout.eval_layout = EnvLayout(
+            OmegaConf.create(
+                {
+                    "envs": {
+                        "libero": {"env_type": "libero", "total_num_envs": 1},
+                        "maniskill": {"env_type": "maniskill", "total_num_envs": 1},
+                    }
                 }
+            ),
+            2,
+            "env.eval",
+        )
+        rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        shards = [
+            {
+                "obs": {"states": torch.full((1, dim), float(rank))},
+                "eval_epoch_done": False,
             }
-        ),
-        2,
-        "env.eval",
-    )
-    rollout._source_budgets = Mock(return_value={0: {0: 1, 1: 1}})
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    shards = [
-        {"obs": {"states": torch.full((1, dim), float(rank))}, "eval_epoch_done": False}
-        for rank, dim in [(0, 2), (1, 3)]
-    ]
-    rollout.recv_from = Mock(side_effect=lambda **kwargs: _received(kwargs, shards))
-    rollout.send_to = Mock()
+            for rank, dim in [(0, 2), (1, 3)]
+        ]
+        rollout.recv_from = Mock(side_effect=lambda **kwargs: _received(kwargs, shards))
+        rollout.send_to = Mock()
+        await rollout.evaluate(Mock(), Mock())
+        assert rollout.recv_from.call_args.kwargs["peer_ranks"] == [0, 1]
+        assert calls == [(1, {}), (1, {})]
+        sent = rollout.send_to.call_args.kwargs
+        assert sent["data"].squeeze(-1).tolist() == [0.0, 1.0]
+        assert sent["peer_ranks"] == [0, 1]
 
-    asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
-
-    assert rollout.recv_from.call_args.kwargs["peer_ranks"] == [0, 1]
-    assert calls == [(1, {}), (1, {})]
-    # Actions go back in env rank order.
-    sent = rollout.send_to.call_args.kwargs
-    assert sent["data"].squeeze(-1).tolist() == [0.0, 1.0]
-    assert sent["peer_ranks"] == [0, 1]
+    _run_rollout_scenario(probe_pool, _eval_rollout_cfg(decoupled=False), _scenario)
 
 
-def test_eval_skips_the_rest_of_an_epoch_an_env_worker_ended_early():
-    rollout = _eval_rollout(decoupled=False)
-    rollout.eval_layout = EnvLayout(
-        OmegaConf.create({"max_steps_per_rollout_epoch": 4}), 1, "env.eval"
-    )
-    rollout.model_cfg = SimpleNamespace(num_action_chunks=1)
-    # Two epochs of four chunk steps from env rank 0.
-    rollout._source_budgets = Mock(return_value={0: {0: 8}})
-    calls = []
-    rollout.predict = _record_predictions(calls)
-    # Epoch 0 ends after two answered requests; epoch 1 runs all four steps.
-    done_flags = [False, False, True, False, False, False, False]
-    flags = iter(done_flags)
-    rollout.recv_from = Mock(
-        side_effect=lambda **kwargs: _received(
-            kwargs,
-            [{"obs": {"states": torch.zeros(1, 2)}, "eval_epoch_done": next(flags)}],
+def test_eval_skips_the_rest_of_an_epoch_an_env_worker_ended_early(probe_pool):
+    async def _scenario(rollout):
+        _setup_eval_rollout(rollout)
+        rollout.eval_layout = EnvLayout(
+            OmegaConf.create({"max_steps_per_rollout_epoch": 4}), 1, "env.eval"
         )
-    )
-    rollout.send_to = Mock()
-
-    asyncio.run(_unwrapped_evaluate()(rollout, Mock(), Mock()))
-
-    assert rollout.recv_from.call_count == len(done_flags)
-    # The early-stop marker gets no actions.
-    assert rollout.send_to.call_count == len(calls) == 6
-
-
-def test_rollout_routes_external_input_without_model_inference():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.cfg = OmegaConf.create({"env": {"train": {"auto_reset": True}}})
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = False
-    rollout.enable_dagger = False
-    rollout.n_train_chunk_steps = 2
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = False
-    rollout.expert_model = None
-    rollout.enable_dagger = False
-    rollout.hf_model = SimpleNamespace(value_head=object())
-    rollout.update_dagger_beta = Mock()
-    rollout._send_actions = Mock()
-    rollout._build_policy_output = Mock(
-        return_value=PolicyOutput(
-            forward_inputs={"action": torch.ones(1, 6)},
+        rollout.model_cfg = SimpleNamespace(num_action_chunks=1)
+        rollout._source_budgets = Mock(return_value={0: {0: 8}})
+        calls = []
+        rollout.predict = _record_predictions(calls)
+        done_flags = [False, False, True, False, False, False, False]
+        flags = iter(done_flags)
+        rollout.recv_from = Mock(
+            side_effect=lambda **kwargs: _received(
+                kwargs,
+                [
+                    {
+                        "obs": {"states": torch.zeros(1, 2)},
+                        "eval_epoch_done": next(flags),
+                    }
+                ],
+            )
         )
-    )
-    key0 = TrajectoryKey(0, 0, 0, 0, 0)
-    key1 = TrajectoryKey(0, 0, 0, 0, 1)
-    completion0 = EnvPart(
-        sources=[TrajectorySource(key0, 1)],
-        transition=EnvTransition(),
-        next_obs={"states": torch.ones(1, 4)},
-        requires_inference=False,
-    )
-    completion1 = EnvPart(
-        sources=[TrajectorySource(key1, 1)],
-        transition=EnvTransition(),
-        next_obs={"states": torch.ones(1, 4)},
-        requires_inference=False,
-    )
-    dummy_actions = torch.full((1, 2, 3), 2.0)
-    policy_inputs = [
-        PolicyInput(
-            obs={"states": torch.zeros(1, 4)},
+        rollout.send_to = Mock()
+        await rollout.evaluate(Mock(), Mock())
+        assert rollout.recv_from.call_count == len(done_flags)
+        assert rollout.send_to.call_count == len(calls) == 6
+
+    _run_rollout_scenario(probe_pool, _eval_rollout_cfg(decoupled=False), _scenario)
+
+
+def test_rollout_routes_external_input_without_model_inference(probe_pool):
+    async def _scenario(rollout):
+        rollout.n_train_chunk_steps = 2
+        rollout.hf_model = SimpleNamespace(value_head=object())
+        rollout.update_dagger_beta = Mock()
+        rollout._send_actions = Mock()
+        rollout._build_policy_output = Mock(
+            return_value=PolicyOutput(forward_inputs={"action": torch.ones(1, 6)})
+        )
+        key0 = TrajectoryKey(0, 0, 0, 0, 0)
+        key1 = TrajectoryKey(0, 0, 0, 0, 1)
+        completion0 = EnvPart(
             sources=[TrajectorySource(key0, 1)],
-            env_parts=[None],
-            request_sizes=[1],
-        ),
-        PolicyInput(
-            obs={"states": torch.ones(1, 4)},
-            external_actions=dummy_actions,
-            sources=[TrajectorySource(key1, 1)],
-            env_parts=[completion0],
-            request_sizes=[1],
-        ),
-        PolicyInput(
-            obs={"states": torch.ones(1, 4)},
-            env_parts=[completion1],
-            request_sizes=[1],
-            is_last=True,
-        ),
-    ]
-    rollout._predict_rollout_actions = Mock(
-        return_value=(
-            torch.ones(1, 2, 3),
-            {"forward_inputs": {"action": torch.ones(1, 6)}},
+            transition=EnvTransition(),
+            next_obs={"states": torch.ones(1, 4)},
+            requires_inference=False,
         )
+        completion1 = EnvPart(
+            sources=[TrajectorySource(key1, 1)],
+            transition=EnvTransition(),
+            next_obs={"states": torch.ones(1, 4)},
+            requires_inference=False,
+        )
+        dummy_actions = torch.full((1, 2, 3), 2.0)
+        policy_inputs = [
+            PolicyInput(
+                obs={"states": torch.zeros(1, 4)},
+                sources=[TrajectorySource(key0, 1)],
+                env_parts=[None],
+                request_sizes=[1],
+            ),
+            PolicyInput(
+                obs={"states": torch.ones(1, 4)},
+                external_actions=dummy_actions,
+                sources=[TrajectorySource(key1, 1)],
+                env_parts=[completion0],
+                request_sizes=[1],
+            ),
+            PolicyInput(
+                obs={"states": torch.ones(1, 4)},
+                env_parts=[completion1],
+                request_sizes=[1],
+                is_last=True,
+            ),
+        ]
+        rollout._predict_rollout_actions = Mock(
+            return_value=(
+                torch.ones(1, 2, 3),
+                {"forward_inputs": {"action": torch.ones(1, 6)}},
+            )
+        )
+        actor_channel = Mock()
+        serve_step = _serve_one_source(rollout, *policy_inputs)
+        await serve_step(Mock(), Mock(), actor_channel)
+        parts = [call.args[0] for call in actor_channel.put.call_args_list]
+        inferred_parts = [
+            part for part in parts if isinstance(part, PolicyPart) and part.inferred
+        ]
+        assert len(inferred_parts) == 1
+        external_part = next(
+            part for part in parts if isinstance(part, PolicyPart) and not part.inferred
+        )
+        assert torch.equal(external_part.external_actions, dummy_actions)
+        assert rollout._predict_rollout_actions.call_count == 1
+        rollout._send_actions.assert_called_once()
+
+    _run_rollout_scenario(
+        probe_pool,
+        OmegaConf.create({"env": {"train": {"auto_reset": True}}}),
+        _scenario,
     )
-    actor_channel = Mock()
-    serve_step = _serve_one_source(rollout, *policy_inputs)
-
-    asyncio.run(serve_step(rollout, Mock(), Mock(), actor_channel))
-
-    parts = [call.args[0] for call in actor_channel.put.call_args_list]
-    inferred_parts = [
-        part for part in parts if isinstance(part, PolicyPart) and part.inferred
-    ]
-    assert len(inferred_parts) == 1
-    external_part = next(
-        part for part in parts if isinstance(part, PolicyPart) and not part.inferred
-    )
-    assert torch.equal(external_part.external_actions, dummy_actions)
-    assert rollout._predict_rollout_actions.call_count == 1
-    # Only the inferred chunk gets a reply; the env already runs its own actions.
-    rollout._send_actions.assert_called_once()
 
 
-def test_decoupled_final_completion_sends_final_on_step_route():
-    env = object.__new__(EnvWorker)
-    env._trajectory_step = 3
-    env._rank = 0
-    env.stage_num = 1
-    env.train_num_envs_per_stage = 1
-    env.n_train_chunk_steps = 1
-    env.enable_online_lerobot = False
-    env.env_decoupled_mode = True
-    env.collect_final_values = False
-    env.cfg = OmegaConf.create({"rollout": {"group_name": "RolloutGroup"}})
-    env.rollout_group_name = env.cfg.rollout.group_name
-    env.train_batch_size = 1
-    env._policy_input_split_fn = None
-    env._supplied_actions = {}
-    env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
-    env._build_env_transition = Mock(return_value=EnvTransition())
-    env.send_to = Mock()
-    env_output = EnvOutput(obs={"states": torch.zeros(1, 4)})
-
-    completion = env._publish_step(
-        rollout_channel=Mock(),
-        env_output=env_output,
-        initial_transition=EnvTransition(),
-        reward_model_output=None,
-        chunk_step_data=None,
-        epoch_id=0,
-        chunk_id=0,
-        stage_id=0,
+def test_decoupled_final_completion_sends_final_on_step_route(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": True},
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "collect_final_values": False,
+            },
+        }
     )
 
-    assert completion is None
-    env.send_to.assert_called_once()
-    kwargs = env.send_to.call_args.kwargs
-    assert kwargs["route_key"] == 3
-    assert kwargs["decoupled_mode"] is True
-    policy_input = kwargs["data"]
-    assert policy_input.is_last is True
-    assert len(policy_input.env_parts) == 1
-    assert policy_input.env_parts[0].initial_transition is not None
+    def _scenario(env):
+        env._trajectory_step = 3
+        env.train_num_envs_per_stage = 1
+        env.n_train_chunk_steps = 1
+        env.rollout_group_name = env.cfg.rollout.group_name
+        env.train_batch_size = 1
+        env._policy_input_split_fn = None
+        env.smooth_intervene = SmoothInterveneController(1, 1, 1, 4)
+        env._build_env_transition = Mock(return_value=EnvTransition())
+        env.send_to = Mock()
+        env_output = EnvOutput(obs={"states": torch.zeros(1, 4)})
+        completion = env._publish_step(
+            rollout_channel=Mock(),
+            env_output=env_output,
+            initial_transition=EnvTransition(),
+            reward_model_output=None,
+            chunk_step_data=None,
+            epoch_id=0,
+            chunk_id=0,
+            stage_id=0,
+        )
+        assert completion is None
+        env.send_to.assert_called_once()
+        kwargs = env.send_to.call_args.kwargs
+        assert kwargs["route_key"] == 3
+        assert kwargs["decoupled_mode"] is True
+        policy_input = kwargs["data"]
+        assert policy_input.is_last is True
+        assert len(policy_input.env_parts) == 1
+        assert policy_input.env_parts[0].initial_transition is not None
+
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_reward_request_forwards_done_masks_and_final_info(chunked):
-    worker = object.__new__(EnvWorker)
-    worker._accelerator_type = AcceleratorType.NO_ACCEL
-    worker._timer_metrics = {}
-    worker.reward_mode = "per_step"
-    worker.env_infos_reward_keys = ("success", "episode", "final_info", "_final_info")
-    worker.cfg = OmegaConf.create({"reward": {"group_name": "reward"}})
-    worker.env_decoupled_mode = False
-    worker.train_batch_size = 2
-    worker.send_to = Mock()
-    worker.recv_from = Mock()
-    done = torch.tensor([True, False])
-    valid = torch.tensor([False, True])
-    dones = torch.stack([done, torch.zeros_like(done)], dim=-1) if chunked else done
-    env_output = EnvOutput(
-        obs={"states": torch.zeros(2, 1)},
-        transition=EnvTransition(dones=dones),
-        env_infos={"final_info": {"success": done}, "_final_info": valid},
-    )
-
-    worker.get_reward_model_output(env_output, Mock(), Mock())
-
-    payload = worker.send_to.call_args.kwargs["data"]
-    assert torch.equal(payload["dones"], done)
-    assert torch.equal(payload["env_infos"]["_final_info"], valid)
-    assert torch.equal(payload["env_infos"]["final_info"]["success"], done)
-
-
-def test_env_closes_reward_stream_with_final_chunk():
-    env = object.__new__(EnvWorker)
-    env.rollout_epoch = 2
-    env.stage_num = 1
-    env.n_train_chunk_steps = 2
-    env._prefetched_train_bootstrap = None
-    env._trajectory_step = 0
-    env._rank = 0
-    env.env_list = [SimpleNamespace()]
-    env.use_training_pipeline = False
-    env.env_decoupled_mode = False
-    env.enable_online_lerobot = False
-    env.train_assignment = EnvAssignment(
-        name=None,
-        cfg=SimpleNamespace(auto_reset=True, ignore_terminations=False),
-        rank=0,
-        world_size=1,
-    )
-    env._bootstrap_and_send_train = Mock(
-        return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
-    )
-    env._maybe_wait_env_delay = AsyncMock()
-    env._recv_actions = AsyncMock(return_value=torch.zeros(1, 4))
-    env.smooth_intervene = SmoothInterveneController(1, 1, 2, 4)
-    env.env_interact_step = Mock(
-        return_value=(
-            EnvOutput(
-                obs={"states": torch.zeros(1, 4)},
-                transition=EnvTransition(rewards=torch.zeros(1, 1)),
-            ),
-            {},
-            {},
+def test_reward_request_forwards_done_masks_and_final_info(probe_pool, chunked):
+    def _scenario(worker, is_chunked=chunked):
+        worker.train_batch_size = 2
+        worker.send_to = Mock()
+        worker.recv_from = Mock()
+        done = torch.tensor([True, False])
+        valid = torch.tensor([False, True])
+        dones = (
+            torch.stack([done, torch.zeros_like(done)], dim=-1) if is_chunked else done
         )
+        env_output = EnvOutput(
+            obs={"states": torch.zeros(2, 1)},
+            transition=EnvTransition(dones=dones),
+            env_infos={"final_info": {"success": done}, "_final_info": valid},
+        )
+        worker.get_reward_model_output(env_output, Mock(), Mock())
+        payload = worker.send_to.call_args.kwargs["data"]
+        assert torch.equal(payload["dones"], done)
+        assert torch.equal(payload["env_infos"]["_final_info"], valid)
+        assert torch.equal(payload["env_infos"]["final_info"]["success"], done)
+
+    _run_env_scenario(
+        probe_pool,
+        OmegaConf.create(
+            {"reward": {"group_name": "reward", "reward_mode": "per_step"}}
+        ),
+        _scenario,
     )
-    env.get_reward_model_output = Mock(return_value=torch.zeros(1, 1))
-    env._publish_step = Mock()
-    env.record_env_metrics = Mock()
-    env.store_last_obs_and_intervened_info = Mock()
-    env.finish_rollout = Mock()
-    asyncio.run(
-        EnvWorker._run_interact_once.__wrapped__(
-            env,
+
+
+def test_env_closes_reward_stream_with_final_chunk(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "total_num_envs": 1,
+                    "rollout_epoch": 2,
+                    "max_steps_per_rollout_epoch": 2,
+                    "auto_reset": True,
+                    "ignore_terminations": False,
+                }
+            },
+            "actor": {"model": {"num_action_chunks": 1}},
+        }
+    )
+
+    async def _scenario(env):
+        env.env_list = [SimpleNamespace()]
+        env._bootstrap_and_send_train = Mock(
+            return_value=[EnvOutput(obs={"states": torch.zeros(1, 4)})]
+        )
+        env._maybe_wait_env_delay = AsyncMock()
+        env._recv_actions = AsyncMock(return_value=torch.zeros(1, 4))
+        env.smooth_intervene = SmoothInterveneController(1, 1, 2, 4)
+        env.env_interact_step = Mock(
+            return_value=(
+                EnvOutput(
+                    obs={"states": torch.zeros(1, 4)},
+                    transition=EnvTransition(rewards=torch.zeros(1, 1)),
+                ),
+                {},
+                {},
+            )
+        )
+        env.get_reward_model_output = Mock(return_value=torch.zeros(1, 1))
+        env._publish_step = Mock()
+        env.record_env_metrics = Mock()
+        env.store_last_obs_and_intervened_info = Mock()
+        env.finish_rollout = Mock()
+        await env._run_interact_once(
             input_channel=Mock(),
             rollout_channel=Mock(),
             reward_channel=Mock(),
             cooperative_yield=False,
         )
-    )
+        assert env.get_reward_model_output.call_count == 4
+        assert [
+            call.kwargs["last_run"]
+            for call in env.get_reward_model_output.call_args_list
+        ] == [False, False, False, True]
 
-    assert env.get_reward_model_output.call_count == 4
-    assert [
-        call.kwargs["last_run"] for call in env.get_reward_model_output.call_args_list
-    ] == [False, False, False, True]
+    _run_env_scenario(probe_pool, cfg, _scenario)
 
 
 def test_smooth_intervention_holds_at_the_last_commanded_step():
@@ -6776,220 +6916,225 @@ def test_smooth_intervention_holds_at_the_last_commanded_step():
 
 
 @pytest.mark.parametrize("early_stop", [False, True])
-def test_rollout_merges_episode_boundaries_and_eval_early_stop(early_stop):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    dones = torch.tensor([[False, True]])
-    batches = [
-        {"obs": {"states": torch.zeros(1, 4)}, "dones": dones},
-        {
-            "obs": {"states": torch.ones(1, 4)},
-            "eval_epoch_done": early_stop,
-        },
-    ]
+def test_rollout_merges_episode_boundaries_and_eval_early_stop(probe_pool, early_stop):
+    def _scenario(rollout):
+        dones = torch.tensor([[False, True]])
+        batches = [
+            {"obs": {"states": torch.zeros(1, 4)}, "dones": dones},
+            {
+                "obs": {"states": torch.ones(1, 4)},
+                "eval_epoch_done": early_stop,
+            },
+        ]
 
-    merged = rollout._merge_obs_batches(batches)
+        merged = rollout._merge_obs_batches(batches)
 
-    torch.testing.assert_close(
-        merged["obs"]["states"],
-        torch.cat([batch["obs"]["states"] for batch in batches]),
-    )
-    torch.testing.assert_close(merged["dones"], torch.tensor([True, False]))
-    assert merged["eval_epoch_done"] is early_stop
+        torch.testing.assert_close(
+            merged["obs"]["states"],
+            torch.cat([batch["obs"]["states"] for batch in batches]),
+        )
+        torch.testing.assert_close(merged["dones"], torch.tensor([True, False]))
+        assert merged["eval_epoch_done"] is early_stop
+
+    _run_rollout_scenario(probe_pool, None, _scenario)
 
 
 @pytest.mark.parametrize("value_only", [False, True])
-def test_rollout_runs_requested_terminal_inference_without_a_value_head(value_only):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_prefix = False
-    rollout.batch_bootstrap_inference = False
-    rollout.value_only_bootstrap = value_only
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openpi")
-    rollout.hf_model = SimpleNamespace()
-    rollout.collect_transitions = False
-    rollout.predict = Mock(
-        return_value=(
-            torch.zeros(1, 1),
-            {
-                "prev_values": torch.zeros(1, 1),
-                "forward_inputs": {"states": torch.ones(1, 1)},
-            },
+def test_rollout_runs_requested_terminal_inference_without_a_value_head(
+    probe_pool, value_only
+):
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_type": "openpi"}},
+            "rollout": {"value_only_bootstrap": value_only},
+        }
+    )
+
+    def _scenario(rollout):
+        rollout.hf_model = SimpleNamespace()
+        rollout.predict = Mock(
+            return_value=(
+                torch.zeros(1, 1),
+                {
+                    "prev_values": torch.zeros(1, 1),
+                    "forward_inputs": {"states": torch.ones(1, 1)},
+                },
+            )
         )
+        actor_channel = Mock()
+        completion = EnvPart(
+            sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 1)],
+            transition=EnvTransition(),
+            next_obs={"states": torch.zeros(1, 4)},
+            requires_inference=True,
+        )
+        rollout._publish_env_part(completion, None, None, actor_channel)
+        rollout.predict.assert_called_once_with(
+            completion.next_obs, mode="train", policy_kwargs=None, dagger_beta=None
+        )
+        part = actor_channel.put.call_args.args[0]
+        assert torch.equal(part.bootstrap_values, torch.zeros(1, 1))
+        assert torch.equal(part.final_prev_values, torch.zeros(1, 1))
+        assert part.next_rlt_obs is None
+        assert part.next_obs is None
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
+
+
+def test_rollout_reuses_policy_obs_for_transition_next_obs(probe_pool):
+    def _scenario(rollout):
+        actor_channel = Mock()
+        policy_obs = {"states": torch.ones(1, 4)}
+        completion = EnvPart(
+            sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 1)],
+            transition=EnvTransition(),
+        )
+        rollout._publish_env_part(
+            completion,
+            policy_obs,
+            {"unused": torch.ones(1, 1)},
+            actor_channel,
+        )
+        part = actor_channel.put.call_args.args[0]
+        assert part.next_obs is policy_obs
+        assert part.next_rlt_obs is None
+
+    _run_rollout_scenario(
+        probe_pool,
+        OmegaConf.create({"rollout": {"collect_transitions": True}}),
+        _scenario,
     )
-    actor_channel = Mock()
-    completion = EnvPart(
-        sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 1)],
-        transition=EnvTransition(),
-        next_obs={"states": torch.zeros(1, 4)},
-        requires_inference=True,
-    )
-
-    rollout._publish_env_part(completion, None, None, actor_channel)
-
-    rollout.predict.assert_called_once_with(
-        completion.next_obs, mode="train", policy_kwargs=None, dagger_beta=None
-    )
-    part = actor_channel.put.call_args.args[0]
-    assert torch.equal(part.bootstrap_values, torch.zeros(1, 1))
-    assert torch.equal(part.final_prev_values, torch.zeros(1, 1))
-    assert part.next_rlt_obs is None
-    assert part.next_obs is None
-
-
-def test_rollout_reuses_policy_obs_for_transition_next_obs():
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_prefix = False
-    rollout.collect_transitions = True
-    actor_channel = Mock()
-    policy_obs = {"states": torch.ones(1, 4)}
-    completion = EnvPart(
-        sources=[TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 1)],
-        transition=EnvTransition(),
-    )
-
-    rollout._publish_env_part(
-        completion,
-        policy_obs,
-        {"unused": torch.ones(1, 1)},
-        actor_channel,
-    )
-
-    part = actor_channel.put.call_args.args[0]
-    assert part.next_obs is policy_obs
-    assert part.next_rlt_obs is None
 
 
 @pytest.mark.parametrize("prefix", [False, True])
-def test_rollout_keeps_feature_observations_for_rlt_and_prefix(prefix):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = not prefix
-    rollout.enable_prefix = prefix
-    rollout.batch_bootstrap_inference = False
-    rollout.enable_dagger = False
-    rollout.collect_transitions = True
-    actor_channel = Mock()
-    key = TrajectoryKey(0, 0, 0, 0, 0)
-    policy_input = PolicyInput(
-        obs={"states": torch.zeros(1, 4)},
-        env_parts=[
-            EnvPart(
-                sources=[TrajectorySource(key, 1)],
-                transition=EnvTransition(),
-            )
-        ],
-        request_sizes=[1],
+def test_rollout_keeps_feature_observations_for_rlt_and_prefix(probe_pool, prefix):
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"loss_type": "prefix_off_policy" if prefix else "rlt_ac"},
+            "rollout": {"collect_transitions": True},
+        }
     )
-    forward_inputs = {
-        "rlt_transition_z_rl": torch.ones(1, 2),
-        "rlt_transition_proprio": torch.ones(1, 3),
-        "rlt_transition_ref_chunk": torch.ones(1, 4),
-        "unrelated": torch.ones(1, 8),
-    }
 
-    rollout._publish_env_parts(policy_input, forward_inputs, actor_channel)
+    def _scenario(rollout):
+        actor_channel = Mock()
+        key = TrajectoryKey(0, 0, 0, 0, 0)
+        policy_input = PolicyInput(
+            obs={"states": torch.zeros(1, 4)},
+            env_parts=[
+                EnvPart(
+                    sources=[TrajectorySource(key, 1)],
+                    transition=EnvTransition(),
+                )
+            ],
+            request_sizes=[1],
+        )
+        forward_inputs = {
+            "rlt_transition_z_rl": torch.ones(1, 2),
+            "rlt_transition_proprio": torch.ones(1, 3),
+            "rlt_transition_ref_chunk": torch.ones(1, 4),
+            "unrelated": torch.ones(1, 8),
+        }
+        rollout._publish_env_parts(policy_input, forward_inputs, actor_channel)
+        part = actor_channel.put.call_args.args[0]
+        assert part.next_obs is None
+        assert torch.equal(
+            part.next_rlt_obs["z_rl"],
+            forward_inputs["rlt_transition_z_rl"],
+        )
+        assert set(part.next_rlt_obs) == {"z_rl", "proprio", "ref_chunk"}
 
-    part = actor_channel.put.call_args.args[0]
-    assert part.next_obs is None
-    assert torch.equal(
-        part.next_rlt_obs["z_rl"],
-        forward_inputs["rlt_transition_z_rl"],
-    )
-    assert set(part.next_rlt_obs) == {"z_rl", "proprio", "ref_chunk"}
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
 @pytest.mark.parametrize("batch_bootstrap", [False, True])
-def test_rollout_terminal_values_preserve_observations_and_routes(batch_bootstrap):
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.batch_bootstrap_inference = batch_bootstrap
-    rollout.value_only_bootstrap = True
-    rollout.enable_prefix = False
-    rollout.prefix_runtime = None
-    rollout.rlt_feature_model = None
-    rollout.enable_rlt = False
-    rollout.enable_dagger = False
-    rollout.model_cfg = SimpleNamespace(model_type="openvla")
-    rollout.collect_transitions = True
-    rollout.n_train_chunk_steps = 0
-    rollout.num_pipeline_stages = 1
-    rollout.env_decoupled_mode = False
-    rollout.update_dagger_beta = lambda: None
-    rollout.cfg = SimpleNamespace(env=SimpleNamespace(train={"auto_reset": True}))
-
-    class ValuePolicy:
-        value_head = object()
-
-        def predict_value_batch(self, env_obs):
-            return env_obs["states"][:, :1].float() * 2
-
-    rollout.hf_model = ValuePolicy()
-    sizes = [1, 1, 2]
-    keys = [TrajectoryKey(0, rank, 0, 0, 1) for rank in range(3)]
-    sources = [TrajectorySource(key, size) for key, size in zip(keys, sizes)]
-    parts = [
-        EnvPart(
-            sources=[sources[0]],
-            transition=EnvTransition(truncations=torch.ones(1, 1, dtype=torch.bool)),
-            next_obs={"states": torch.tensor([[9]])},
-            requires_inference=True,
-        ),
-        EnvPart(sources=[sources[1]], transition=EnvTransition()),
-        EnvPart(
-            sources=[sources[2]],
-            transition=EnvTransition(),
-            requires_inference=True,
-        ),
-    ]
-    request = PolicyInput(
-        obs={"states": torch.tensor([[0], [1], [2], [3]])},
-        env_parts=parts,
-        request_sizes=sizes,
-        is_last=True,
+def test_rollout_terminal_values_preserve_observations_and_routes(
+    probe_pool, batch_bootstrap
+):
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_type": "openvla"}},
+            "env": {"train": {"auto_reset": True}},
+            "rollout": {
+                "batch_bootstrap_inference": batch_bootstrap,
+                "value_only_bootstrap": True,
+                "collect_transitions": True,
+            },
+        }
     )
 
-    class ActorChannel:
-        def __init__(self):
-            self.parts = []
+    async def _scenario(rollout):
+        rollout.n_train_chunk_steps = 0
+        rollout.update_dagger_beta = lambda: None
 
-        def put(self, item, *, async_op):
-            self.parts.append(item)
+        class ValuePolicy:
+            value_head = object()
 
-    actor_channel = ActorChannel()
-    serve_step = _serve_one_source(rollout, request)
-    asyncio.run(serve_step(rollout, Mock(), Mock(), actor_channel))
+            def predict_value_batch(self, env_obs):
+                return env_obs["states"][:, :1].float() * 2
 
-    completed = actor_channel.parts
-    assert [part.sources for part in completed] == [[source] for source in sources]
-    assert all(not part.requires_inference for part in completed)
-    assert completed[0].transition is parts[0].transition
-    assert completed[0].next_obs["states"].tolist() == [[9]]
-    assert completed[0].bootstrap_values.tolist() == [[18.0]]
-    assert completed[1].bootstrap_values is None
-    assert completed[1].next_obs["states"].tolist() == [[1]]
-    assert completed[2].next_obs["states"].tolist() == [[2], [3]]
-    assert completed[2].final_prev_values.tolist() == [[4.0], [6.0]]
+        rollout.hf_model = ValuePolicy()
+        sizes = [1, 1, 2]
+        keys = [TrajectoryKey(0, rank, 0, 0, 1) for rank in range(3)]
+        sources = [TrajectorySource(key, size) for key, size in zip(keys, sizes)]
+        parts = [
+            EnvPart(
+                sources=[sources[0]],
+                transition=EnvTransition(
+                    truncations=torch.ones(1, 1, dtype=torch.bool)
+                ),
+                next_obs={"states": torch.tensor([[9]])},
+                requires_inference=True,
+            ),
+            EnvPart(sources=[sources[1]], transition=EnvTransition()),
+            EnvPart(
+                sources=[sources[2]],
+                transition=EnvTransition(),
+                requires_inference=True,
+            ),
+        ]
+        request = PolicyInput(
+            obs={"states": torch.tensor([[0], [1], [2], [3]])},
+            env_parts=parts,
+            request_sizes=sizes,
+            is_last=True,
+        )
+
+        class ActorChannel:
+            def __init__(self):
+                self.parts = []
+
+            def put(self, item, *, async_op):
+                self.parts.append(item)
+
+        actor_channel = ActorChannel()
+        serve_step = _serve_one_source(rollout, request)
+        await serve_step(Mock(), Mock(), actor_channel)
+
+        completed = actor_channel.parts
+        assert [part.sources for part in completed] == [[source] for source in sources]
+        assert all(not part.requires_inference for part in completed)
+        assert completed[0].transition is parts[0].transition
+        assert completed[0].next_obs["states"].tolist() == [[9]]
+        assert completed[0].bootstrap_values.tolist() == [[18.0]]
+        assert completed[1].bootstrap_values is None
+        assert completed[1].next_obs["states"].tolist() == [[1]]
+        assert completed[2].next_obs["states"].tolist() == [[2], [3]]
+        assert completed[2].final_prev_values.tolist() == [[4.0], [6.0]]
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
 
 @pytest.mark.parametrize("use_chat_template", [False, True])
 def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
-    use_chat_template,
+    tmp_path, monkeypatch, use_chat_template
 ):
+    """VLMTrendRewardSFTDataset aligns SFT prompt-mask boundary with inference prefix."""
+    import json
+
+    from rlinf.data.datasets.vlm import vlm_trend_reward as vlm_trend_mod
     from rlinf.data.datasets.vlm.vlm_trend_reward import VLMTrendRewardSFTDataset
 
-    class Processor:
+    class _Processor:
         video_token = "<|video_pad|>"
         assistant_prefix = "<|im_start|>assistant\n"
 
@@ -7002,28 +7147,63 @@ def test_vlm_trend_sft_uses_inference_prefix_without_trailing_assistant(
             return text + self.assistant_prefix if add_generation_prompt else text
 
         def __call__(self, *, text, **kwargs):
+            del kwargs
             input_ids = torch.tensor([[ord(char) for char in text[0]]])
             return {
                 "input_ids": input_ids,
                 "attention_mask": torch.ones_like(input_ids),
             }
 
-    dataset = object.__new__(VLMTrendRewardSFTDataset)
-    dataset._processor = Processor()
-    dataset.system_prompt = "Score the attempt."
-    dataset.use_chat_template = use_chat_template
-    dataset._video_fps = 24.0
+    processor = _Processor()
+    monkeypatch.setattr(
+        vlm_trend_mod.AutoProcessor,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: processor),
+    )
+
+    data_file = tmp_path / "vlm_trend.jsonl"
+    data_file.write_text(
+        json.dumps(
+            {
+                "question": "Did the robot finish?",
+                "answer": "Yes",
+                "full_video": "full.mp4",
+                "video_clip": "clip.mp4",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_path": str(tmp_path)}},
+            "data": {
+                "system_prompt": "Score the attempt.",
+                "use_chat_template": use_chat_template,
+                "image_keys": [],
+                "prompt_key": "question",
+                "answer_key": "answer",
+                "max_prompt_length": 512,
+                "video_fps": 24.0,
+            },
+        }
+    )
+    dataset = VLMTrendRewardSFTDataset(
+        str(data_file),
+        cfg,
+        tokenizer=SimpleNamespace(eos_token_id=2),
+    )
     videos = [torch.zeros(2, 3, 2, 2), torch.zeros(1, 3, 2, 2)]
     question, answer = "Did the robot finish?", "Yes"
     prompt, prefix, _ = dataset.process_inputs(
-        dataset._processor, dataset.system_prompt, use_chat_template, [question], videos
+        processor, dataset.system_prompt, use_chat_template, [question], videos
     )
     ids, length, attention_mask, label_mask, _ = dataset.encode_prompt(
         question, videos, answer
     )
 
-    assert prompt.count(dataset._processor.video_token) == 2
-    assert prompt.endswith(dataset._processor.assistant_prefix)
+    assert prompt.count(processor.video_token) == 2
+    assert prompt.endswith(processor.assistant_prefix)
     assert label_mask.shape == prefix["input_ids"].shape
     prefix_length = int(label_mask.sum())
     torch.testing.assert_close(ids[:prefix_length], prefix["input_ids"][0])
@@ -7220,22 +7400,42 @@ def _build_reward_loaders(
     world_size: int,
     val_check_interval: int,
 ):
-    """Run ``FSDPRewardWorker.build_dataloader`` as rank 0 without launching it."""
-    worker = object.__new__(FSDPRewardWorker)
-    worker.cfg = OmegaConf.create(
+    """Run ``FSDPRewardWorker`` initialization locally to build its dataloaders."""
+    from testing_workers import (
+        local_cpu_fsdp_env,
+        local_worker_env,
+        make_fsdp_model_manager_cfg,
+    )
+
+    actor_cfg = make_fsdp_model_manager_cfg(
+        {
+            "micro_batch_size": micro_batch_size,
+            "global_batch_size": micro_batch_size,
+        }
+    )
+    cfg = OmegaConf.create(
         {
             "data": {
                 "train_data_paths": str(train_path),
                 "val_data_paths": str(val_path),
                 "num_workers": 0,
             },
-            "actor": {"micro_batch_size": micro_batch_size},
+            "actor": actor_cfg,
             "runner": {"val_check_interval": val_check_interval},
         }
     )
-    worker._world_size = world_size
-    worker._rank = 0
-    return worker.build_dataloader()
+    with (
+        local_cpu_fsdp_env(rank=0, world_size=1),
+        local_worker_env(
+            group_name="RewardGroup", rank=0, world_size=1, cpu_torch=True
+        ),
+    ):
+        worker = FSDPRewardWorker(cfg)
+    worker._port_lock.close()
+    if world_size != 1:
+        worker._world_size = world_size
+        return worker.build_dataloader()
+    return worker.data_loader, worker.val_loader
 
 
 @pytest.mark.parametrize(
@@ -7566,7 +7766,9 @@ def test_openwam_sft_dataloader_places_mixture_sources_under_one_root(
         build_openwam_sft_dataloader(cfg, 1, 0, ["/a", "/b"])
 
 
-def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
+def test_action_payload_routes_feedback_and_preserves_plain_action_responses(
+    probe_pool,
+):
     from rlinf.envs.utils import RolloutInfoReceiver, get_rollout_info_receiver
 
     class Env(RolloutInfoReceiver):
@@ -7598,11 +7800,14 @@ def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
     response = SimpleNamespace(actions=actions)
     assert EnvWorker._consume_action_payload(response, env) is actions
     assert EnvWorker._merge_action_batches([response]) is response
-    worker = object.__new__(EnvWorker)
-    worker.export_trajectory_infos = True
-    selected = worker._select_trajectory_infos(
-        {"custom_sensor": actions, "unexported": actions}, env
-    )
+
+    def _select(worker):
+        worker.export_trajectory_infos = True
+        return worker._select_trajectory_infos(
+            {"custom_sensor": actions, "unexported": actions}, env
+        )
+
+    selected = _run_env_scenario(probe_pool, OmegaConf.create({}), _select)
     assert set(selected) == {"custom_sensor"}
     torch.testing.assert_close(selected["custom_sensor"], actions[:, -1:])
 
@@ -7611,83 +7816,99 @@ def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
 @pytest.mark.parametrize("typed", [False, True])
 @pytest.mark.parametrize("decoupled,rollout_ranks", [(False, 1), (False, 2), (True, 2)])
 def test_env_receives_actions_and_feedback_in_both_modes(
-    mode, typed, decoupled, rollout_ranks
+    probe_pool, mode, typed, decoupled, rollout_ranks
 ):
-    from rlinf.scheduler.worker.routing import build_route_channel_key
+    cfg = OmegaConf.create(
+        {
+            "runner": {"enable_decoupled_mode": decoupled, "val_check_interval": 1},
+            "rollout": {"group_name": "RolloutGroup", "pipeline_stage_num": 1},
+            "env": {
+                "train": {"total_num_envs": 4},
+                "eval": {"total_num_envs": 8},
+            },
+        }
+    )
 
-    env = object.__new__(EnvWorker)
-    env.cfg = SimpleNamespace(rollout=SimpleNamespace(group_name="RolloutGroup"))
-    env.rollout_group_name = env.cfg.rollout.group_name
-    env.env_decoupled_mode = decoupled
-    env.train_batch_size = 4
-    env.eval_batch_size = 8
-    supplied_actions = torch.full((env.train_batch_size, 2, 3), -1.0)
-    env._supplied_actions = {3: supplied_actions} if mode == "eval" else {}
-    env._rank, env._world_size = 0, 1
-    env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
-    env._worker_manager = SimpleNamespace(
-        get_worker_info=lambda _address: SimpleNamespace(
-            group_world_size=rollout_ranks, alive=True
-        ),
-        get_group_ranks=lambda group_name: (
-            list(range(rollout_ranks)) if group_name == "RolloutGroup" else [0]
-        ),
-    )
-    env.batch_router = {}
-    batch_size = env.eval_batch_size if mode == "eval" else env.train_batch_size
-    actions = torch.arange(batch_size * 6).reshape(batch_size, 2, 3).float()
-    feedback = {"actor_active": torch.arange(batch_size) % 2 == 0}
-    payload = (
-        ActionPayload(actions=actions, rollout_infos=feedback) if typed else actions
-    )
-    shards = split_batch_value(payload, [batch_size // rollout_ranks] * rollout_ranks)
-    base_tag = "rollout_results" if mode == "eval" else "policy"
-    tag = f"{mode}_{base_tag}" if decoupled or mode == "eval" else base_tag
-    ranks = list(range(rollout_ranks))
-    # Decoupled responses may arrive out of source-row order.
-    if decoupled:
-        ranks.reverse()
-    items = iter(
-        (
-            build_route_channel_key(
-                "RolloutGroup",
-                "EnvGroup",
-                None if decoupled else rank,
-                0,
-                tag,
-                route_key=None if decoupled else 3,
+    async def _scenario(env):
+        from rlinf.scheduler.worker.routing import build_route_channel_key
+
+        orig_addr = env._worker_address
+        orig_mgr = env._worker_manager
+        supplied_actions = torch.full((env.train_batch_size, 2, 3), -1.0)
+        env._supplied_actions = {3: supplied_actions} if mode == "eval" else {}
+        env._worker_address = SimpleNamespace(root_group_name="EnvGroup")
+        env._worker_manager = SimpleNamespace(
+            get_worker_info=lambda _address: SimpleNamespace(
+                group_world_size=rollout_ranks, alive=True
             ),
-            {
-                "batch_index": f"0_{rank}_{mode}_{base_tag}",
-                "batch": shards[rank],
-            }
-            if decoupled
-            else shards[rank],
+            get_group_ranks=lambda group_name: (
+                list(range(rollout_ranks)) if group_name == "RolloutGroup" else [0]
+            ),
         )
-        for rank in ranks
-    )
+        env.batch_router = {}
+        try:
+            batch_size = env.eval_batch_size if mode == "eval" else env.train_batch_size
+            actions = torch.arange(batch_size * 6).reshape(batch_size, 2, 3).float()
+            feedback = {"actor_active": torch.arange(batch_size) % 2 == 0}
+            payload = (
+                ActionPayload(actions=actions, rollout_infos=feedback)
+                if typed
+                else actions
+            )
+            shards = split_batch_value(
+                payload, [batch_size // rollout_ranks] * rollout_ranks
+            )
+            base_tag = "rollout_results" if mode == "eval" else "policy"
+            tag = f"{mode}_{base_tag}" if decoupled or mode == "eval" else base_tag
+            ranks = list(range(rollout_ranks))
+            if decoupled:
+                ranks.reverse()
+            items = iter(
+                (
+                    build_route_channel_key(
+                        "RolloutGroup",
+                        "EnvGroup",
+                        None if decoupled else rank,
+                        0,
+                        tag,
+                        route_key=None if decoupled else 3,
+                    ),
+                    {
+                        "batch_index": f"0_{rank}_{mode}_{base_tag}",
+                        "batch": shards[rank],
+                    }
+                    if decoupled
+                    else shards[rank],
+                )
+                for rank in ranks
+            )
 
-    def receive(*, key, async_op):
-        assert async_op is True
-        expected_key, item = next(items)
-        assert key == expected_key
-        return SimpleNamespace(async_wait=AsyncMock(return_value=item))
+            def receive(*, key, async_op):
+                assert async_op is True
+                expected_key, item = next(items)
+                assert key == expected_key
+                return SimpleNamespace(async_wait=AsyncMock(return_value=item))
 
-    result = asyncio.run(
-        env._recv_actions(SimpleNamespace(get=receive), stage_id=3, mode=mode)
-    )
-    if mode == "eval":
-        assert env._supplied_actions[3] is supplied_actions
-    if rollout_ranks == 1:
-        assert result is shards[0]
-    if typed:
-        assert isinstance(result, ActionPayload)
-        torch.testing.assert_close(result.actions, actions)
-        torch.testing.assert_close(
-            result.rollout_infos["actor_active"], feedback["actor_active"]
-        )
-    else:
-        torch.testing.assert_close(result, actions)
+            result = await env._recv_actions(
+                SimpleNamespace(get=receive), stage_id=3, mode=mode
+            )
+            if mode == "eval":
+                assert env._supplied_actions[3] is supplied_actions
+            if rollout_ranks == 1:
+                assert result is shards[0]
+            if typed:
+                assert isinstance(result, ActionPayload)
+                torch.testing.assert_close(result.actions, actions)
+                torch.testing.assert_close(
+                    result.rollout_infos["actor_active"], feedback["actor_active"]
+                )
+            else:
+                torch.testing.assert_close(result, actions)
+        finally:
+            env._worker_address = orig_addr
+            env._worker_manager = orig_mgr
+
+    _run_env_scenario(probe_pool, cfg, _scenario, rank=0, world_size=1)
 
 
 def test_prefix_replay_rejects_recorded_row_without_current_observation():
@@ -8811,63 +9032,55 @@ def test_dynamic_versions_and_training_rows_share_merge_split_order(versioned):
         assert actual.group_id is None and actual.task_name is None
 
 
-def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(monkeypatch):
+def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(probe_pool):
     from rlinf.config import validate_embodied_cfg
-    from rlinf.models.embodiment.base_policy import BasePolicy
-    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
 
-    class _NoValuePolicy(torch.nn.Module, BasePolicy):
-        def default_forward(self, **kwargs):
-            return {}
-
-        def predict_action_batch(self, **kwargs):
-            return np.zeros((1, 1, 1)), {}
-
-    class _CustomValuePolicy(_NoValuePolicy):
-        def predict_value_batch(self, env_obs):
-            return torch.ones(1, 1)
-
-    assert not _NoValuePolicy().supports_value_only_bootstrap()
-    assert _CustomValuePolicy().supports_value_only_bootstrap()
-
-    def _make_worker(policy_cls):
-        worker = object.__new__(MultiStepRolloutWorker)
-        worker.model_cfg = OmegaConf.create({"model_type": "openvla"})
-        worker.cfg = OmegaConf.create(
-            {
-                "rollout": {
-                    "model": {"model_type": "openvla"},
-                    "enable_torch_compile": False,
-                },
-                "runner": {},
-            }
-        )
-        worker.value_only_bootstrap = True
-        worker.enable_opd = False
-        worker.enable_cuda_graph = False
-        worker.enable_offload = False
-        worker.enable_prefix = False
-        worker.prefix_runtime = None
-        worker.rlt_feature_model = None
-        worker.enable_rlt = False
-        worker.torch_device_type = "cpu"
-        worker.device = 0
-        worker.expert_model = None
-        worker.setup_sample_params = lambda: None
-        monkeypatch.setattr(hf_mod, "get_model", lambda cfg: policy_cls())
-        return worker
-
-    with pytest.raises(ValueError, match="predict_value_batch"):
-        _make_worker(_NoValuePolicy).init_worker()
-
-    ok_worker = _make_worker(_CustomValuePolicy)
-    ok_worker.init_worker()
-    ok_worker.enable_prefix = False
-    ok_worker.enable_dagger = False
-    assert torch.equal(
-        ok_worker._predict_bootstrap({"states": torch.zeros(1, 2)})["prev_values"],
-        torch.ones(1, 1),
+    cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"model_type": "openvla"}},
+            "rollout": {
+                "model": {"model_type": "openvla"},
+                "enable_torch_compile": False,
+                "value_only_bootstrap": True,
+            },
+            "runner": {},
+        }
     )
+
+    def _scenario(worker):
+        from rlinf.models.embodiment.base_policy import BasePolicy
+        from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+        class _NoValuePolicy(torch.nn.Module, BasePolicy):
+            def default_forward(self, **kwargs):
+                return {}
+
+            def predict_action_batch(self, **kwargs):
+                return np.zeros((1, 1, 1)), {}
+
+        class _CustomValuePolicy(_NoValuePolicy):
+            def predict_value_batch(self, env_obs):
+                return torch.ones(1, 1)
+
+        assert not _NoValuePolicy().supports_value_only_bootstrap()
+        assert _CustomValuePolicy().supports_value_only_bootstrap()
+
+        worker.device = 0
+        worker.setup_sample_params = lambda: None
+        with patch.object(hf_mod, "get_model", lambda _cfg: _NoValuePolicy()):
+            with pytest.raises(ValueError, match="predict_value_batch"):
+                worker.init_worker()
+
+        with patch.object(hf_mod, "get_model", lambda _cfg: _CustomValuePolicy()):
+            worker.init_worker()
+        worker.enable_prefix = False
+        worker.enable_dagger = False
+        assert torch.equal(
+            worker._predict_bootstrap({"states": torch.zeros(1, 2)})["prev_values"],
+            torch.ones(1, 1),
+        )
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
 
     bad_type_cfg = OmegaConf.create(
         {
@@ -9647,29 +9860,24 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["first_reset", "step", "next_reset"])
-def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, phase):
-    DataCollector = _load_real_data_collector(monkeypatch).DataCollector
+def test_data_collector_stop_requests_stop_and_closes_resources(probe_pool, phase):
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "num_data_episodes": 2,
+                "record_task_description": False,
+                "logger": {"log_path": "."},
+            },
+            "env": {"eval": {"max_episode_steps": 10}},
+        }
+    )
+    wg = probe_pool.get(make_probe_data_collector_cls(), _DATA_COLLECTOR_DEFAULT_CFG)
 
-    async def run():
-        collector = object.__new__(DataCollector)
-        collector._stop_requested = threading.Event()
-        collector._resources_closed = False
-        collector._run_future = None
-        collector._preexisting_success = collector.total_cnt = 0
-        collector.num_data_episodes = 2
+    async def _scenario(collector, cur_phase=phase):
         collector.action_dim = 1
         collector._target_step_period = 60
         collector.manual_episode_control_only = False
         collector.log_info = Mock()
-        collector.cfg = OmegaConf.create(
-            {
-                "runner": {
-                    "record_task_description": False,
-                    "logger": {"log_path": "."},
-                },
-                "env": {"eval": {"max_episode_steps": 10}},
-            }
-        )
         ready = asyncio.Event()
         loop = asyncio.get_running_loop()
         release = threading.Event()
@@ -9680,15 +9888,15 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
             assert release.wait(3), "collector stop did not interrupt Pico wait"
 
         def reset(**kwargs):
-            if phase == "first_reset" or (phase == "next_reset" and kwargs):
+            if cur_phase == "first_reset" or (cur_phase == "next_reset" and kwargs):
                 wait_for_stop()
                 raise KeyboardInterrupt()
             return obs, {}
 
         def step(action):
-            if phase == "step":
+            if cur_phase == "step":
                 wait_for_stop()
-            done = torch.tensor([phase == "next_reset"])
+            done = torch.tensor([cur_phase == "next_reset"])
             return obs, done.float(), done, torch.tensor([False]), {}
 
         collector.replay_buffer = Mock()
@@ -9706,13 +9914,13 @@ def test_data_collector_stop_requests_stop_and_closes_resources(monkeypatch, pha
         await collector.stop()
 
         assert collector.replay_buffer.add_trajectories.call_count == int(
-            phase == "next_reset"
+            cur_phase == "next_reset"
         )
         collector.env.request_stop.assert_called_once_with()
         collector.env.close.assert_called_once_with()
         collector.replay_buffer.close.assert_called_once_with()
 
-    asyncio.run(run())
+    wg.run_scenario(cfg, _scenario).wait()
 
 
 def test_collect_launcher_skips_cooperative_stop_for_blocking_envs(monkeypatch):
@@ -9877,93 +10085,61 @@ def test_collect_launcher_sigint(tmp_path):
                 import ray
 
                 import rlinf.envs.real as real
-                from rlinf.scheduler.worker.worker_group import (
-                    WorkerGroup,
-                    WorkerGroupFuncResult,
-                )
+                from omegaconf import OmegaConf
+                from rlinf.scheduler import Cluster, NodePlacementStrategy
 
                 real.RealWorldEnv = object
-                from examples.embodiment.collect_real_data import DataCollector, _run_collection
+                from examples.embodiment.collect_real_data import (
+                    DataCollector,
+                    _run_collection,
+                )
 
                 markers = Path(os.environ["RLINF_LOG_DIR"])
 
-                @ray.remote
-                class SimulatedCollector:
-                    def __init__(self):
-                        self.collector = object.__new__(DataCollector)
-                        c = self.collector
-                        c._run_future = None
-                        c._resources_closed = False
-                        c._stop_requested = threading.Event()
-                        c.log_info = print
-                        release = threading.Event()
-
-                        def wait_for_b():
-                            (markers / "waiting").touch()
-                            if not release.wait(60):
-                                raise RuntimeError("stop RPC never arrived")
-                            raise KeyboardInterrupt
-
-                        c._run_collection = wait_for_b
-                        c.env = SimpleNamespace(
+                class SimulatedCollector(DataCollector):
+                    def _build_env(self, cfg):
+                        del cfg
+                        self._release = threading.Event()
+                        return SimpleNamespace(
+                            action_space=SimpleNamespace(shape=(1,)),
                             supports_cooperative_stop=True,
-                            request_stop=release.set,
+                            request_stop=self._release.set,
                             close=lambda: (markers / "parked").touch(),
                         )
-                        c.replay_buffer = SimpleNamespace(
+
+                    def _build_replay_buffer(self, cfg):
+                        del cfg
+                        return SimpleNamespace(
                             close=lambda: (markers / "flushed").touch()
                         )
 
-                    def supports_cooperative_stop(self):
-                        return self.collector.supports_cooperative_stop()
-
-                    async def run(self):
-                        return await self.collector.run()
-
-                    async def stop(self):
-                        return await self.collector.stop()
+                    def _run_collection(self):
+                        (markers / "waiting").touch()
+                        if not self._release.wait(60):
+                            raise RuntimeError("stop RPC never arrived")
+                        raise KeyboardInterrupt
 
                 # Use a private Ray instance. Never submit work to an existing robot cluster.
-                import tempfile
-
-                with tempfile.TemporaryDirectory(prefix="ray-sigint-") as ray_dir:
-                    ray.init(
-                        address="local",
-                        num_cpus=1,
-                        num_gpus=0,
-                        include_dashboard=False,
-                        _temp_dir=ray_dir,
-                    )
-                    try:
-                        actor = SimulatedCollector.remote()
-                        group = WorkerGroup(DataCollector, (), {})
-
-                        def handle(method):
-                            return WorkerGroupFuncResult(
-                                group,
-                                {0: method.remote()},
-                                "collection",
-                                "test",
-                                [0],
-                                (),
-                                {},
-                                0,
-                                0,
-                            )
-
-                        _run_collection(
-                            lambda: SimpleNamespace(
-                                supports_cooperative_stop=lambda: handle(
-                                    actor.supports_cooperative_stop
-                                ),
-                                run=lambda: handle(actor.run),
-                                stop=lambda: handle(actor.stop),
-                            )
-                        )
-                        assert (markers / "parked").exists() and (markers / "flushed").exists()
-                        print("parking acknowledged before driver exit", flush=True)
-                    finally:
-                        ray.shutdown()
+                cluster = Cluster(num_nodes=1)
+                cfg = OmegaConf.create(
+                    {"runner": {"num_data_episodes": 1}, "env": {"eval": {}}}
+                )
+                wg = SimulatedCollector.create_group(cfg).launch(
+                    cluster=cluster,
+                    name="collection",
+                    placement_strategy=NodePlacementStrategy([0]),
+                    disable_distributed_log=True,
+                    failover=False,
+                )
+                try:
+                    _run_collection(lambda: wg)
+                    assert (markers / "parked").exists() and (
+                        markers / "flushed"
+                    ).exists()
+                    print("parking acknowledged before driver exit", flush=True)
+                finally:
+                    wg.shutdown()
+                    ray.shutdown()
 
             simulated_driver()
             """
@@ -10577,10 +10753,9 @@ def test_batch_resizing_iterator_ragged_dynamic_actor_batch():
     assert metrics["reward_scores_traj"] == pytest.approx(0.75)
 
 
-def test_unified_advantage_estimators_token_rows_match_dense():
+def test_unified_advantage_single_turn_ragged_matches_dense():
     from rlinf.algorithms.registry import calculate_adv_and_returns
 
-    # 1. Single-turn grpo, reinpp, raw: exact match against dense tensors.
     rewards = torch.tensor([1.0, 3.0, 2.0, 4.0])
     dense_mask = torch.ones(4, 6, dtype=torch.bool)
     prompt_pad = torch.tensor([False, False])
@@ -10608,42 +10783,28 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             torch.testing.assert_close(ragged_adv[i][:2], torch.zeros(2))
             torch.testing.assert_close(ragged_adv[i][2:], dense_adv[i])
 
-    # 2. Variable-length reinpp with group baseline and KL penalty places reward
-    # at each sequence's exact final valid token.
-    var_masks = [
-        torch.tensor([False, False, True, True]),
-        torch.tensor([False, True, True, True, True]),
-    ]
-    logprobs = [
-        torch.tensor([0.0, 0.0, -0.5, -0.2]),
-        torch.tensor([0.0, -0.3, -0.4, -0.1, -0.6]),
-    ]
-    ref_logprobs = [
-        torch.tensor([0.0, 0.0, -0.4, -0.2]),
-        torch.tensor([0.0, -0.2, -0.4, -0.2, -0.5]),
-    ]
-    reinpp_adv, _ = calculate_adv_and_returns(
+    # Single valid token under raw normalize_advantages=True must not produce NaN.
+    single_raw, _ = calculate_adv_and_returns(
         task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 3.0]),
-        loss_mask=var_masks,
-        group_size=2,
-        use_reinpp_baseline=True,
-        kl_beta=0.1,
-        logprob=logprobs,
-        ref_logprob=ref_logprobs,
-        kl_penalty_type="kl",
+        adv_type="raw",
+        rewards=torch.tensor([2.5]),
+        loss_mask=[torch.tensor([False, False, True])],
+        normalize_advantages=True,
     )
-    assert [len(row) for row in reinpp_adv] == [4, 5]
-    torch.testing.assert_close(reinpp_adv[0][:2], torch.zeros(2))
-    torch.testing.assert_close(reinpp_adv[1][:1], torch.zeros(1))
-    valid_vals = torch.cat([row[m] for row, m in zip(reinpp_adv, var_masks)])
-    torch.testing.assert_close(valid_vals.mean(), torch.tensor(0.0), atol=1e-6, rtol=0)
-    torch.testing.assert_close(
-        valid_vals.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
-    )
+    assert torch.isfinite(single_raw[0]).all()
+    torch.testing.assert_close(single_raw[0], torch.zeros(3))
+    with pytest.raises(ValueError, match="Rewards size mismatch"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="raw",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=[torch.tensor([False, True])],
+        )
 
-    # 3. Single-turn and multi-turn GAE via unified adv_type="gae".
+
+def test_unified_gae_ragged_matches_dense_and_gae_dynamic():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
     values_dense = torch.tensor([[0.2, 0.4, 0.6], [0.1, 0.3, 0.5]])
     dense_gae_mask = torch.ones(2, 3, dtype=torch.bool)
     dense_gae_adv, dense_gae_ret = calculate_adv_and_returns(
@@ -10673,119 +10834,47 @@ def test_unified_advantage_estimators_token_rows_match_dense():
         torch.testing.assert_close(ragged_gae_adv[i][2:], dense_gae_adv[i])
         torch.testing.assert_close(ragged_gae_ret[i][2:], dense_gae_ret[i])
 
-    # Multi-turn GAE through adv_type="gae" matches adv_type="gae_dynamic".
+    # Multi-turn GAE through adv_type="gae" matches adv_type="gae_dynamic",
+    # and integer 0/1 masks match boolean masks.
     mt_mask = [
         torch.tensor([False, True, True]),
         torch.tensor([False, False, False, True]),
     ]
+    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
     mt_values = [
         torch.tensor([0.0, 0.2, 0.3]),
         torch.tensor([0.0, 0.0, 0.0, 0.5]),
     ]
+    base_kwargs = {
+        "task_type": "reasoning",
+        "rewards": torch.tensor([1.0, 1.0]),
+        "values": mt_values,
+        "idx_to_traj": [0, 0],
+        "prompt_lengths": torch.tensor([1, 3]),
+        "gamma": 0.9,
+        "gae_lambda": 0.95,
+        "normalize_advantages": True,
+    }
     gae_adv, gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
+        adv_type="gae", loss_mask=mt_mask, **base_kwargs
     )
-    dyn_adv, dyn_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae_dynamic",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    for a, b, c, d in zip(gae_adv, dyn_adv, gae_ret, dyn_ret):
-        torch.testing.assert_close(a, b)
-        torch.testing.assert_close(c, d)
-
-    # Integer 0/1 loss_mask rows must match boolean masks for gae and gae_dynamic.
-    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
-    int_gae_adv, int_gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_int_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    int_dyn_adv, int_dyn_ret = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="gae_dynamic",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
-        loss_mask=mt_int_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=True,
-    )
-    for a, b, c, d, e, f in zip(
-        gae_adv, int_gae_adv, int_dyn_adv, gae_ret, int_gae_ret, int_dyn_ret
+    for adv_type, mask in (
+        ("gae_dynamic", mt_mask),
+        ("gae", mt_int_mask),
+        ("gae_dynamic", mt_int_mask),
     ):
-        torch.testing.assert_close(a, b)
-        torch.testing.assert_close(a, c)
-        torch.testing.assert_close(d, e)
-        torch.testing.assert_close(d, f)
-
-    # 4. Single valid token under raw normalize_advantages=True must not produce NaN.
-    single_raw, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="raw",
-        rewards=torch.tensor([2.5]),
-        loss_mask=[torch.tensor([False, False, True])],
-        normalize_advantages=True,
-    )
-    assert torch.isfinite(single_raw[0]).all()
-    torch.testing.assert_close(single_raw[0], torch.zeros(3))
-    with pytest.raises(ValueError, match="Rewards size mismatch"):
-        calculate_adv_and_returns(
-            task_type="reasoning",
-            adv_type="raw",
-            rewards=torch.tensor([1.0, 2.0]),
-            loss_mask=[torch.tensor([False, True])],
+        other_adv, other_ret = calculate_adv_and_returns(
+            adv_type=adv_type, loss_mask=mask, **base_kwargs
         )
+        for a, b, c, d in zip(gae_adv, other_adv, gae_ret, other_ret):
+            torch.testing.assert_close(a, b)
+            torch.testing.assert_close(c, d)
 
-    # 5. reinpp with normalize_advantages=False keeps raw returns for global DP norm.
-    unnorm_reinpp, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 1.0]),
-        loss_mask=[torch.tensor([False, True, True]), torch.tensor([False, True])],
-        normalize_advantages=False,
-    )
-    torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
-    torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
-
-    # 6. GAE TokenRows supports normalize_returns and validates reward count.
+    # GAE TokenRows supports normalize_returns and validates reward count.
     _, norm_gae_ret = calculate_adv_and_returns(
-        task_type="reasoning",
         adv_type="gae",
-        rewards=torch.tensor([1.0, 1.0]),
-        values=mt_values,
         loss_mask=mt_mask,
-        idx_to_traj=[0, 0],
-        prompt_lengths=torch.tensor([1, 3]),
-        gamma=0.9,
-        gae_lambda=0.95,
-        normalize_advantages=False,
-        normalize_returns=True,
+        **{**base_kwargs, "normalize_advantages": False, "normalize_returns": True},
     )
     valid_norm_ret = torch.cat([row[m] for row, m in zip(norm_gae_ret, mt_mask)])
     torch.testing.assert_close(
@@ -10805,14 +10894,11 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             prompt_lengths=torch.tensor([1, 3]),
         )
 
-    # 7. Unified grpo defaults advantage_mode to "turn" (matching grpo_dynamic),
-    # while explicit "trajectory" equal-weights trajectories regardless of turn count.
-    unbal_masks = [
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-        torch.tensor([False, True]),
-    ]
+
+def test_unified_grpo_turn_vs_trajectory_mode():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    unbal_masks = [torch.tensor([False, True]) for _ in range(4)]
     unbal_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
     unbal_traj = [0, 0, 0, 1]
     grpo_default, _ = calculate_adv_and_returns(
@@ -10844,8 +10930,55 @@ def test_unified_advantage_estimators_token_rows_match_dense():
         torch.testing.assert_close(a, b)
     assert not torch.allclose(grpo_default[0], grpo_traj_mode[0])
 
-    # 8. reinpp remaps non-zero-based/gapped idx_to_traj without phantom trajectories
-    # and accumulates KL across turns when kl_beta > 0 on multi-turn trajectories.
+
+def test_unified_reinpp_variable_length_kl_and_trajectory_remapping():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    # Variable-length reinpp with group baseline and KL penalty normalizes valid tokens.
+    var_masks = [
+        torch.tensor([False, False, True, True]),
+        torch.tensor([False, True, True, True, True]),
+    ]
+    reinpp_adv, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 3.0]),
+        loss_mask=var_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        kl_beta=0.1,
+        logprob=[
+            torch.tensor([0.0, 0.0, -0.5, -0.2]),
+            torch.tensor([0.0, -0.3, -0.4, -0.1, -0.6]),
+        ],
+        ref_logprob=[
+            torch.tensor([0.0, 0.0, -0.4, -0.2]),
+            torch.tensor([0.0, -0.2, -0.4, -0.2, -0.5]),
+        ],
+        kl_penalty_type="kl",
+    )
+    assert [len(row) for row in reinpp_adv] == [4, 5]
+    torch.testing.assert_close(reinpp_adv[0][:2], torch.zeros(2))
+    torch.testing.assert_close(reinpp_adv[1][:1], torch.zeros(1))
+    valid_vals = torch.cat([row[m] for row, m in zip(reinpp_adv, var_masks)])
+    torch.testing.assert_close(valid_vals.mean(), torch.tensor(0.0), atol=1e-6, rtol=0)
+    torch.testing.assert_close(
+        valid_vals.var(unbiased=False), torch.tensor(1.0), atol=1e-5, rtol=0
+    )
+
+    # normalize_advantages=False keeps raw returns for global DP normalization.
+    unnorm_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 1.0]),
+        loss_mask=[torch.tensor([False, True, True]), torch.tensor([False, True])],
+        normalize_advantages=False,
+    )
+    torch.testing.assert_close(unnorm_reinpp[0], torch.tensor([0.0, 1.0, 1.0]))
+    torch.testing.assert_close(unnorm_reinpp[1], torch.tensor([0.0, 1.0]))
+
+    # Gapped and interleaved idx_to_traj preserve sorted trajectory group boundaries.
+    unbal_masks = [torch.tensor([False, True]) for _ in range(4)]
     gapped_reinpp, _ = calculate_adv_and_returns(
         task_type="reasoning",
         adv_type="reinpp",
@@ -10868,16 +11001,28 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     )
     for a, b in zip(gapped_reinpp, contiguous_reinpp):
         torch.testing.assert_close(a, b)
-    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
-        calculate_adv_and_returns(
-            task_type="reasoning",
-            adv_type="reinpp",
-            rewards=torch.tensor([1.0, 2.0]),
-            loss_mask=mt_mask,
-            group_size=2,
-            idx_to_traj=[-1, 0],
-        )
 
+    interleaved_reinpp, _ = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="reinpp",
+        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
+        loss_mask=unbal_masks,
+        group_size=2,
+        use_reinpp_baseline=True,
+        idx_to_traj=[0, 2, 1, 3],
+        normalize_advantages=False,
+    )
+    for row in interleaved_reinpp:
+        torch.testing.assert_close(row, torch.zeros_like(row))
+
+
+def test_unified_reinpp_multiturn_kl_accumulation_and_validation():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    mt_mask = [
+        torch.tensor([False, True, True]),
+        torch.tensor([False, False, False, True]),
+    ]
     mt_lp = [
         torch.tensor([0.0, -0.2, -0.5]),
         torch.tensor([0.0, 0.0, 0.0, -0.8]),
@@ -10904,6 +11049,16 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     # episode rewards = [0.05, 0.20, 1.30] => reverse cumsum = [1.55, 1.50, 1.30].
     torch.testing.assert_close(mt_reinpp[0], torch.tensor([0.0, 1.55, 1.50]))
     torch.testing.assert_close(mt_reinpp[1], torch.tensor([0.0, 0.0, 0.0, 1.30]))
+
+    with pytest.raises(ValueError, match="nonnegative trajectory indices"):
+        calculate_adv_and_returns(
+            task_type="reasoning",
+            adv_type="reinpp",
+            rewards=torch.tensor([1.0, 2.0]),
+            loss_mask=mt_mask,
+            group_size=2,
+            idx_to_traj=[-1, 0],
+        )
     with pytest.raises(ValueError, match="prompt_lengths"):
         calculate_adv_and_returns(
             task_type="reasoning",
@@ -10919,20 +11074,173 @@ def test_unified_advantage_estimators_token_rows_match_dense():
             normalize_advantages=False,
         )
 
-    # 9. Out-of-order interleaved idx_to_traj preserves question-group boundaries
-    # under use_reinpp_baseline=True (sorted trajectory IDs, not first-seen order).
-    interleaved_reinpp, _ = calculate_adv_and_returns(
-        task_type="reasoning",
-        adv_type="reinpp",
-        rewards=torch.tensor([1.0, 10.0, 1.0, 10.0]),
-        loss_mask=unbal_masks,
-        group_size=2,
-        use_reinpp_baseline=True,
-        idx_to_traj=[0, 2, 1, 3],
-        normalize_advantages=False,
+
+@pytest.mark.cpu_only
+def test_env_layout_partition_and_weighting_invariants_property() -> None:
+    """Hypothesis property test: EnvLayout partitions ranks cleanly and preserves trajectory weighting."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+    from omegaconf import OmegaConf
+
+    from rlinf.envs.layout import EnvLayout
+
+    env_spec_st = st.tuples(
+        st.integers(min_value=1, max_value=4),  # rank width
+        st.integers(min_value=1, max_value=4),  # rollout_epoch
+        st.integers(min_value=4, max_value=32),  # max_steps_per_rollout_epoch
+        st.integers(min_value=4, max_value=32),  # max_episode_steps
+        st.booleans(),  # auto_reset
+        st.booleans(),  # ignore_terminations
     )
-    for row in interleaved_reinpp:
-        torch.testing.assert_close(row, torch.zeros_like(row))
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        envs_per_rank=st.integers(min_value=1, max_value=4),
+        specs=st.lists(env_spec_st, min_size=1, max_size=5),
+    )
+    def _check(
+        envs_per_rank: int,
+        specs: list[tuple[int, int, int, int, bool, bool]],
+    ) -> None:
+        world_size = sum(width for width, *_ in specs)
+        envs_cfg = {
+            f"env_{idx}": {
+                "env_type": "maniskill",
+                "total_num_envs": width * envs_per_rank,
+                "rollout_epoch": epoch,
+                "max_steps_per_rollout_epoch": max_steps,
+                "max_episode_steps": max_ep,
+                "auto_reset": auto_reset,
+                "ignore_terminations": ignore_term,
+                "group_size": idx + 1,
+            }
+            for idx, (
+                width,
+                epoch,
+                max_steps,
+                max_ep,
+                auto_reset,
+                ignore_term,
+            ) in enumerate(specs)
+        }
+        layout = EnvLayout(
+            OmegaConf.create({"envs": envs_cfg}), world_size, "env.train"
+        )
+
+        covered: list[int] = []
+        for spec in layout.specs:
+            covered.extend(spec.ranks)
+            assert spec.cfg.total_num_envs == len(spec.ranks) * envs_per_rank
+            assert layout.spec(spec.name) == spec
+        assert covered == list(range(world_size))
+
+        for rank in range(world_size):
+            assignment = layout.assign(rank)
+            spec = layout.spec_of_rank(rank)
+            assert assignment.name == spec.name
+            assert assignment.world_size == len(spec.ranks)
+            assert assignment.rank == rank - spec.ranks.start
+
+        mode_fields = layout.mode_fields()
+        assert mode_fields["total_num_envs"] == world_size * envs_per_rank
+
+        sample_lens = layout.reference_lengths("sample")
+        traj_lens = layout.reference_lengths("trajectory")
+        assert len(set(traj_lens.values())) == 1
+        counts = {
+            spec.name: spec.cfg.total_num_envs * spec.cfg.rollout_epoch
+            for spec in layout.specs
+        }
+        assert sum(counts[k] * traj_lens[k] for k in counts) == pytest.approx(
+            sum(counts[k] * sample_lens[k] for k in counts)
+        )
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_terminal_obs_and_reward_scatter_invariants_property(probe_pool) -> None:
+    """Hypothesis property test: EnvWorker terminal obs restoration and sparse reward scattering."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    def _scenario(worker):
+        @settings(
+            max_examples=80,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        )
+        @given(
+            num_envs=st.integers(min_value=1, max_value=6),
+            num_steps=st.integers(min_value=1, max_value=5),
+            seed=st.integers(min_value=0, max_value=10_000),
+        )
+        def _check(num_envs: int, num_steps: int, seed: int) -> None:
+            gen = torch.Generator().manual_seed(seed)
+            last_states = torch.randn((num_envs, 3), generator=gen)
+            last_obs = {
+                "states": last_states.clone(),
+                "task_descriptions": [f"cur-{i}" for i in range(num_envs)],
+            }
+            infos: list[dict[str, object]] = []
+            expected_states = last_states.clone()
+            expected_tasks = list(last_obs["task_descriptions"])
+            for step in range(num_steps):
+                reset_mask = torch.randint(0, 2, (num_envs,), generator=gen).bool()
+                term_states = torch.randn((num_envs, 3), generator=gen)
+                term_tasks = [f"term-{step}-{i}" for i in range(num_envs)]
+                infos.append(
+                    {
+                        "final_observation": {
+                            "states": term_states,
+                            "task_descriptions": term_tasks,
+                        },
+                        "_final_observation": reset_mask,
+                    }
+                )
+                expected_states[reset_mask] = term_states[reset_mask]
+                for idx in torch.nonzero(reset_mask, as_tuple=False).flatten().tolist():
+                    expected_tasks[idx] = term_tasks[idx]
+
+            merged = worker._build_chunk_final_obs([last_obs], infos)
+            assert torch.equal(merged["states"], expected_states)
+            assert merged["task_descriptions"] == expected_tasks
+            assert torch.equal(last_obs["states"], last_states)
+
+            from rlinf.data.schema.embodied_types import EnvTransition
+
+            dones = torch.randint(0, 2, (num_envs, num_steps), generator=gen).bool()
+            reward_out = torch.randn((num_envs,), generator=gen)
+            env_out = EnvOutput(
+                obs={},
+                transition=EnvTransition(
+                    rewards=torch.zeros((num_envs, num_steps), dtype=reward_out.dtype),
+                    dones=dones,
+                ),
+            )
+            scattered = worker._scatter_terminal_reward_output(env_out, reward_out)
+            assert scattered.shape == (num_envs, num_steps)
+            for env_idx in range(num_envs):
+                if dones[env_idx].any():
+                    first_done = int(
+                        torch.nonzero(dones[env_idx], as_tuple=False)[0].item()
+                    )
+                    assert scattered[env_idx, first_done].item() == pytest.approx(
+                        reward_out[env_idx].item()
+                    )
+                    assert scattered[env_idx].sum().item() == pytest.approx(
+                        reward_out[env_idx].item()
+                    )
+                else:
+                    assert torch.equal(scattered[env_idx], torch.zeros(num_steps))
+
+        _check()
+
+    _run_env_scenario(probe_pool, None, _scenario)
 
 
 def test_openpi_fake_torch_data_loader_yields_observation_and_actions(
@@ -11007,3 +11315,2049 @@ def test_openpi_fake_torch_data_loader_yields_observation_and_actions(
         ("meta", str(local_ds), local_ds.resolve()),
         ("ds", str(local_ds), local_ds.resolve()),
     ]
+
+
+@pytest.mark.cpu_only
+def test_ppo_actor_loss_algebraic_invariants() -> None:
+    """Hypothesis property & differential test for PPO and decoupled PPO actor losses.
+
+    Verifies mask-out invariance, fast-path vs standard equivalence, zero-KL
+    identity, decoupled-vs-standard equivalence, and positive advantage scaling.
+    """
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.losses import (
+        compute_decoupled_ppo_actor_loss,
+        compute_ppo_actor_loss,
+    )
+    from rlinf.utils.utils import get_loss_agg_func
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        bsz=st.integers(min_value=1, max_value=4),
+        seq_len=st.integers(min_value=1, max_value=6),
+        seed=st.integers(min_value=0, max_value=10_000),
+        clip_low=st.floats(min_value=0.05, max_value=0.4),
+        clip_high=st.floats(min_value=0.05, max_value=0.4),
+        scale=st.floats(min_value=0.25, max_value=4.0),
+        aggregation=st.sampled_from(
+            ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
+        ),
+        data=st.data(),
+    )
+    def _check(
+        bsz: int,
+        seq_len: int,
+        seed: int,
+        clip_low: float,
+        clip_high: float,
+        scale: float,
+        aggregation: str,
+        data: st.DataObject,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        base_lp = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32) * 0.3
+        old_lp = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32) * 0.3
+        adv = torch.randn((bsz, seq_len), generator=gen, dtype=torch.float32)
+        mask = torch.tensor(
+            data.draw(
+                st.lists(st.booleans(), min_size=bsz * seq_len, max_size=bsz * seq_len)
+            ),
+            dtype=torch.bool,
+        ).reshape(bsz, seq_len)
+        agg = get_loss_agg_func(aggregation)
+
+        def _eval(
+            lp: torch.Tensor, old: torch.Tensor, a: torch.Tensor, **extra: object
+        ):
+            lp_var = lp.clone().requires_grad_(True)
+            loss, metrics = compute_ppo_actor_loss(
+                logprobs=lp_var,
+                old_logprobs=old,
+                advantages=a,
+                clip_ratio_low=clip_low,
+                clip_ratio_high=clip_high,
+                loss_mask=mask,
+                loss_agg_func=agg,
+                **extra,
+            )
+            loss.backward()
+            return loss.detach(), lp_var.grad, metrics
+
+        # 1. Fast-path vs standard differential equivalence (loss and gradients).
+        loss_std, grad_std, _ = _eval(
+            base_lp, old_lp, adv, fast_path_zero_loss_mask=False
+        )
+        loss_fast, grad_fast, _ = _eval(
+            base_lp, old_lp, adv, fast_path_zero_loss_mask=True
+        )
+        torch.testing.assert_close(loss_fast, loss_std, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(grad_fast, grad_std, atol=1e-5, rtol=1e-5)
+
+        # 2. Mask-out invariance: perturbing masked-out positions leaves loss & grads identical.
+        loss_pert, grad_pert, _ = _eval(
+            torch.where(mask, base_lp, torch.full_like(base_lp, 1e4)),
+            torch.where(mask, old_lp, torch.full_like(old_lp, -1e4)),
+            torch.where(mask, adv, torch.full_like(adv, 1e5)),
+        )
+        torch.testing.assert_close(loss_pert, loss_std, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(grad_pert, grad_std, atol=1e-5, rtol=1e-5)
+        assert torch.equal(grad_pert[~mask], torch.zeros_like(grad_pert[~mask]))
+
+        # 3. Positive advantage scaling homogeneity (without dual-clip).
+        loss_scaled, grad_scaled, _ = _eval(base_lp, old_lp, adv * scale)
+        torch.testing.assert_close(loss_scaled, loss_std * scale, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(grad_scaled, grad_std * scale, atol=1e-4, rtol=1e-4)
+
+        # 4. Zero-divergence identity + decoupled PPO equivalence when proximal == old.
+        loss_zero, _, metrics_zero = _eval(old_lp, old_lp, adv)
+        torch.testing.assert_close(loss_zero, agg(-adv, mask), atol=1e-5, rtol=1e-5)
+        assert metrics_zero["actor/clip_fraction"].item() == pytest.approx(
+            0.0, abs=1e-6
+        )
+        assert metrics_zero["actor/approx_kl"].item() == pytest.approx(0.0, abs=1e-6)
+
+        loss_dec, _ = compute_decoupled_ppo_actor_loss(
+            logprobs=base_lp.clone(),
+            old_logprobs=old_lp,
+            advantages=adv,
+            clip_ratio_low=clip_low,
+            clip_ratio_high=clip_high,
+            loss_mask=mask,
+            loss_agg_func=agg,
+        )
+        torch.testing.assert_close(loss_dec, loss_std, atol=1e-5, rtol=1e-5)
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_gae_and_grpo_algebraic_and_differential_invariants() -> None:
+    """Hypothesis differential & invariance test for GAE (ragged vs dense) and GRPO."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.advantages import (
+        compute_gae_advantages_and_returns,
+        compute_grpo_turn_advantages,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        num_trajs=st.integers(min_value=2, max_value=4),
+        gamma=st.floats(min_value=0.0, max_value=1.0),
+        gae_lambda=st.floats(min_value=0.0, max_value=1.0),
+        shift=st.floats(min_value=-10.0, max_value=10.0),
+        seed=st.integers(min_value=0, max_value=10_000),
+        data=st.data(),
+    )
+    def _check(
+        num_trajs: int,
+        gamma: float,
+        gae_lambda: float,
+        shift: float,
+        seed: int,
+        data: st.DataObject,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        resp_lens = [
+            data.draw(st.integers(min_value=1, max_value=5)) for _ in range(num_trajs)
+        ]
+        prompt_lens = [
+            data.draw(st.integers(min_value=1, max_value=3)) for _ in range(num_trajs)
+        ]
+        masks = [
+            torch.cat(
+                [
+                    torch.zeros(plen, dtype=torch.bool),
+                    torch.ones(rlen, dtype=torch.bool),
+                ]
+            )
+            for plen, rlen in zip(prompt_lens, resp_lens, strict=True)
+        ]
+        values = [
+            torch.randn(plen + rlen, generator=gen, dtype=torch.float32)
+            for plen, rlen in zip(prompt_lens, resp_lens, strict=True)
+        ]
+        rewards = torch.randn(num_trajs, generator=gen, dtype=torch.float32)
+
+        # 1. Ragged TokenRows GAE matches dense [max_T, B] GAE at every active token.
+        ragged_adv, ragged_ret = compute_gae_advantages_and_returns(
+            rewards=rewards,
+            values=values,
+            loss_mask=masks,
+            idx_to_traj=list(range(num_trajs)),
+            prompt_lengths=torch.tensor(prompt_lens, dtype=torch.long),
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=False,
+        )
+        max_len = max(resp_lens)
+        dense_rewards = torch.zeros((max_len, num_trajs), dtype=torch.float32)
+        dense_values = torch.zeros((max_len + 1, num_trajs), dtype=torch.float32)
+        dones = torch.zeros((max_len + 1, num_trajs), dtype=torch.bool)
+        for i, (plen, rlen) in enumerate(zip(prompt_lens, resp_lens, strict=True)):
+            dense_rewards[rlen - 1, i] = rewards[i]
+            dense_values[:rlen, i] = values[i][plen:]
+            dones[rlen, i] = True
+        dense_adv, dense_ret = compute_gae_advantages_and_returns(
+            rewards=dense_rewards,
+            values=dense_values,
+            dones=dones,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=False,
+        )
+        for i, (plen, rlen) in enumerate(zip(prompt_lens, resp_lens, strict=True)):
+            torch.testing.assert_close(ragged_adv[i][:plen], torch.zeros(plen))
+            torch.testing.assert_close(ragged_ret[i][:plen], torch.zeros(plen))
+            torch.testing.assert_close(
+                ragged_adv[i][plen:], dense_adv[:rlen, i], atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                ragged_ret[i][plen:], dense_ret[:rlen, i], atol=1e-5, rtol=1e-5
+            )
+
+        # 2. GRPO shift invariance & equal-reward zero property (float64 avoids
+        # float32 ULP amplification by 1/1e-6 when std == 0).
+        idx_to_traj = list(range(num_trajs))
+        rewards64 = rewards.double()
+        grpo_base = compute_grpo_turn_advantages(
+            rewards64, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        grpo_shifted = compute_grpo_turn_advantages(
+            rewards64 + shift, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        torch.testing.assert_close(grpo_shifted, grpo_base, atol=1e-6, rtol=1e-6)
+
+        const_rewards = torch.full((num_trajs,), shift, dtype=torch.float64)
+        grpo_const = compute_grpo_turn_advantages(
+            const_rewards, group_size=num_trajs, idx_to_traj=idx_to_traj
+        )
+        torch.testing.assert_close(grpo_const, torch.zeros_like(grpo_const))
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_dynamic_rollout_result_merge_split_roundtrip() -> None:
+    """Hypothesis roundtrip test: merge_result_list -> split_results conserves all fields."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        data=st.data(),
+        num_items=st.integers(min_value=1, max_value=6),
+    )
+    def _check(data: st.DataObject, num_items: int) -> None:
+        results: list[DynamicRolloutResult] = []
+        for idx in range(num_items):
+            plen = data.draw(st.integers(min_value=1, max_value=4))
+            rlen = data.draw(st.integers(min_value=1, max_value=5))
+            total = plen + rlen
+            results.append(
+                DynamicRolloutResult(
+                    num_sequence=1,
+                    group_size=1,
+                    idx_to_traj=[0],
+                    input_ids=[[idx * 100 + t for t in range(total)]],
+                    prompt_lengths=[plen],
+                    response_lengths=[rlen],
+                    is_end=[data.draw(st.booleans())],
+                    rewards=[float(idx)],
+                    recomputed_logprobs=[torch.arange(rlen, dtype=torch.float32) - idx],
+                    ref_logprobs=[torch.arange(rlen, dtype=torch.float32) * -0.1],
+                    version_start=[idx],
+                    version_end=[idx + 1],
+                )
+            )
+        merged = DynamicRolloutResult.merge_result_list(results)
+        assert merged.num_sequence == num_items
+        remaining = num_items
+        partition: list[int] = []
+        while remaining > 0:
+            take = data.draw(st.integers(min_value=1, max_value=remaining))
+            partition.append(take)
+            remaining -= take
+        chunks = DynamicRolloutResult.split_results(merged, partition)
+        assert len(chunks) == len(partition)
+        assert [c.num_sequence for c in chunks] == partition
+        re_merged = DynamicRolloutResult.merge_result_list(chunks)
+        assert re_merged.input_ids == merged.input_ids
+        assert re_merged.prompt_lengths == merged.prompt_lengths
+        assert re_merged.response_lengths == merged.response_lengths
+        assert re_merged.is_end == merged.is_end
+        assert re_merged.rewards == merged.rewards
+        assert re_merged.version_start == merged.version_start
+        assert re_merged.version_end == merged.version_end
+        for lhs, rhs in zip(
+            re_merged.recomputed_logprobs, merged.recomputed_logprobs, strict=True
+        ):
+            torch.testing.assert_close(lhs, rhs)
+        for lhs, rhs in zip(re_merged.ref_logprobs, merged.ref_logprobs, strict=True):
+            torch.testing.assert_close(lhs, rhs)
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_embodied_batch_merge_split_roundtrip_property() -> None:
+    """Hypothesis roundtrip test for embodied_types split_batch_value, merge_batch_values, and batch_format."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.data.schema.embodied_types import (
+        ActionPayload,
+        batch_format,
+        merge_batch_values,
+        split_batch_value,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        total=st.integers(min_value=1, max_value=8),
+        seed=st.integers(min_value=0, max_value=10_000),
+        data=st.data(),
+    )
+    def _check(total: int, seed: int, data: st.DataObject) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        remaining = total
+        sizes: list[int] = []
+        while remaining > 0:
+            take = data.draw(st.integers(min_value=1, max_value=remaining))
+            sizes.append(take)
+            remaining -= take
+
+        batch = {
+            "obs": {
+                "states": torch.randn((total, 3), generator=gen, dtype=torch.float32),
+                "images": torch.randint(
+                    0, 256, (total, 2, 2, 3), generator=gen, dtype=torch.uint8
+                ),
+                "absent": None,
+            },
+            "meta_arr": np.arange(total * 2, dtype=np.int64).reshape(total, 2),
+            "labels": [f"env-{i}" for i in range(total)],
+            "shared_tag": "eval",
+            "payload": ActionPayload(
+                actions=torch.randn((total, 2, 4), generator=gen, dtype=torch.float32),
+                rollout_infos={
+                    "intervene_flags": torch.randint(
+                        0, 2, (total, 2), generator=gen
+                    ).bool(),
+                },
+            ),
+        }
+        shards = split_batch_value(batch, sizes)
+        assert len(shards) == len(sizes)
+        expected_fmt = batch_format(batch)
+        for shard, sz in zip(shards, sizes, strict=True):
+            assert batch_format(shard) == expected_fmt
+            assert shard["obs"]["states"].shape == (sz, 3)
+            assert len(shard["labels"]) == sz
+            assert shard["shared_tag"] == "eval"
+            assert shard["obs"]["absent"] is None
+
+        merged = merge_batch_values(shards)
+        assert torch.equal(merged["obs"]["states"], batch["obs"]["states"])
+        assert torch.equal(merged["obs"]["images"], batch["obs"]["images"])
+        assert merged["obs"]["absent"] is None
+        assert np.array_equal(merged["meta_arr"], batch["meta_arr"])
+        assert merged["labels"] == batch["labels"]
+        assert merged["shared_tag"] == batch["shared_tag"]
+        assert torch.equal(merged["payload"].actions, batch["payload"].actions)
+        assert torch.equal(
+            merged["payload"].rollout_infos["intervene_flags"],
+            batch["payload"].rollout_infos["intervene_flags"],
+        )
+
+    _check()
+
+
+def test_reinpp_advantages_token_rows_invariants_property() -> None:
+    """Property test: REINFORCE++ TokenRows masking, baseline shift invariance, and dense parity."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.advantages import compute_reinpp_advantages
+
+    @settings(max_examples=30, deadline=None)
+    @given(
+        num_groups=st.integers(min_value=1, max_value=3),
+        group_size=st.integers(min_value=2, max_value=4),
+        seq_len=st.integers(min_value=3, max_value=8),
+        use_baseline=st.booleans(),
+        normalize=st.booleans(),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        num_groups: int,
+        group_size: int,
+        seq_len: int,
+        use_baseline: bool,
+        normalize: bool,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        bsz = num_groups * group_size
+        resp_lens = torch.randint(1, seq_len + 1, (bsz,), generator=gen).tolist()
+        seq_rewards = torch.randn((bsz,), generator=gen, dtype=torch.float32)
+
+        row_masks = []
+        for rl in resp_lens:
+            m = torch.zeros(seq_len, dtype=torch.bool)
+            m[:rl] = True
+            row_masks.append(m)
+
+        row_advs, _ = compute_reinpp_advantages(
+            rewards=seq_rewards,
+            loss_mask=row_masks,
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+            normalize_advantages=normalize,
+        )
+        for adv, m in zip(row_advs, row_masks, strict=True):
+            assert torch.isfinite(adv).all()
+            assert torch.equal(adv[~m], torch.zeros_like(adv[~m]))
+
+        if not normalize:
+            expected_r = seq_rewards.clone()
+            if use_baseline:
+                g = expected_r.view(num_groups, group_size)
+                expected_r = (g - g.mean(dim=1, keepdim=True)).view(-1)
+            for adv, m, r in zip(row_advs, row_masks, expected_r, strict=True):
+                assert torch.allclose(
+                    adv[m], torch.full_like(adv[m], r.item()), atol=1e-5
+                )
+
+        if use_baseline:
+            shifts = torch.randn((num_groups,), generator=gen).repeat_interleave(
+                group_size
+            )
+            shifted_advs, _ = compute_reinpp_advantages(
+                rewards=seq_rewards + shifts,
+                loss_mask=row_masks,
+                group_size=group_size,
+                use_reinpp_baseline=True,
+                normalize_advantages=normalize,
+            )
+            for a, b in zip(row_advs, shifted_advs, strict=True):
+                assert torch.allclose(a, b, atol=1e-4, rtol=1e-4)
+
+        kl_beta = 0.2 if (seed % 2 == 0) else 0.0
+        logprob_tb = (
+            torch.randn((seq_len, bsz), generator=gen, dtype=torch.float32) * 0.2
+        )
+        ref_logprob_tb = (
+            torch.randn((seq_len, bsz), generator=gen, dtype=torch.float32) * 0.2
+        )
+        row_lps = [logprob_tb[:, i] for i in range(bsz)]
+        row_ref_lps = [ref_logprob_tb[:, i] for i in range(bsz)]
+
+        # Variable-length dense [L, B] with leading/trailing padding must match TokenRows.
+        mask_tb = torch.stack(row_masks, dim=1)
+        dense_adv, _ = compute_reinpp_advantages(
+            rewards=seq_rewards.unsqueeze(0),
+            loss_mask=mask_tb,
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+            kl_beta=kl_beta,
+            logprob=logprob_tb if kl_beta > 0 else None,
+            ref_logprob=ref_logprob_tb if kl_beta > 0 else None,
+            kl_penalty_type="low_var_kl",
+        )
+        assert torch.equal(dense_adv[~mask_tb], torch.zeros_like(dense_adv[~mask_tb]))
+        norm_row_advs, _ = compute_reinpp_advantages(
+            rewards=seq_rewards,
+            loss_mask=row_masks,
+            group_size=group_size,
+            use_reinpp_baseline=use_baseline,
+            kl_beta=kl_beta,
+            logprob=row_lps if kl_beta > 0 else None,
+            ref_logprob=row_ref_lps if kl_beta > 0 else None,
+            kl_penalty_type="low_var_kl",
+            normalize_advantages=True,
+        )
+        for i in range(bsz):
+            assert torch.allclose(
+                norm_row_advs[i], dense_adv[:, i], atol=1e-4, rtol=1e-4
+            )
+
+    _check()
+
+
+def test_ppo_critic_loss_bounds_and_mask_invariants_property() -> None:
+    """Property test: PPO critic loss upper-bounds unclipped Huber loss and ignores masked entries."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.losses import compute_ppo_critic_loss
+    from rlinf.algorithms.utils import huber_loss
+
+    @settings(max_examples=30, deadline=None)
+    @given(
+        bsz=st.integers(min_value=2, max_value=8),
+        seq_len=st.integers(min_value=2, max_value=8),
+        value_clip=st.floats(min_value=0.0, max_value=2.0),
+        huber_delta=st.floats(min_value=0.2, max_value=5.0),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        bsz: int, seq_len: int, value_clip: float, huber_delta: float, seed: int
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        resp_lens = torch.randint(1, seq_len + 1, (bsz,), generator=gen).tolist()
+        critic_mask = torch.zeros((bsz, seq_len), dtype=torch.bool)
+        for i, rl in enumerate(resp_lens):
+            critic_mask[i, :rl] = True
+
+        values = torch.randn((bsz, seq_len), generator=gen, requires_grad=True)
+        prev_values = torch.randn((bsz, seq_len), generator=gen)
+        returns = torch.randn((bsz, seq_len), generator=gen)
+        loss, metrics = compute_ppo_critic_loss(
+            values=values,
+            returns=returns,
+            prev_values=prev_values,
+            value_clip=value_clip,
+            huber_delta=huber_delta,
+            loss_mask=critic_mask,
+        )
+        unclipped = huber_loss(returns - values.detach(), huber_delta)
+        assert torch.isfinite(loss)
+        assert loss.item() + 1e-5 >= unclipped[critic_mask].mean().item()
+        assert 0.0 <= metrics["critic/value_clip_ratio"].item() <= 1.0
+
+        if (~critic_mask).any():
+            values_mut = values.detach().clone()
+            values_mut[~critic_mask] = 999.0
+            loss_mut, _ = compute_ppo_critic_loss(
+                values=values_mut,
+                returns=returns,
+                prev_values=prev_values,
+                value_clip=value_clip,
+                huber_delta=huber_delta,
+                loss_mask=critic_mask,
+            )
+            assert torch.allclose(loss.detach(), loss_mut, atol=1e-6)
+
+    _check()
+
+
+def test_smooth_intervene_controller_state_machine() -> None:
+    """Stateful model: SmoothInterveneController isolates stages, honors dones, and forwards hold actions."""
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    class _FakeSmoothEnv:
+        def __init__(self, active_override: bool | None, action_dim: int) -> None:
+            self._active_override = active_override
+            self._action_dim = action_dim
+            self.seen_fallback: np.ndarray | None = None
+
+        def smooth_intervention_active(self) -> bool | None:
+            return self._active_override
+
+        def get_hold_actions(self, fallback: np.ndarray | None) -> np.ndarray:
+            self.seen_fallback = fallback
+            if fallback is not None:
+                return fallback
+            return np.zeros((1, self._action_dim), dtype=np.float32)
+
+    class SmoothInterveneStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stage_num = 3
+            self.chunks = 4
+            self.action_dim = 5
+            self.ctrl = SmoothInterveneController(
+                stage_num=self.stage_num,
+                num_envs_per_stage=1,
+                num_action_chunks=self.chunks,
+                action_dim=self.action_dim,
+                enabled=True,
+            )
+            self.disabled = SmoothInterveneController(
+                stage_num=self.stage_num,
+                num_envs_per_stage=1,
+                num_action_chunks=self.chunks,
+                action_dim=self.action_dim,
+                enabled=False,
+            )
+            self.expected_active = [False] * self.stage_num
+            self.expected_last_step: list[np.ndarray | None] = [None] * self.stage_num
+
+        @rule(
+            stage_id=st.integers(min_value=0, max_value=2),
+            is_flat=st.booleans(),
+            seed=st.integers(min_value=0, max_value=10_000),
+        )
+        def remember_actions(self, stage_id: int, is_flat: bool, seed: int) -> None:
+            gen = torch.Generator().manual_seed(seed)
+            act_3d = torch.randn((1, self.chunks, self.action_dim), generator=gen)
+            act = act_3d.reshape(1, -1) if is_flat else act_3d
+            self.ctrl.remember_actions(stage_id, act)
+            self.disabled.remember_actions(stage_id, act)
+            self.expected_last_step[stage_id] = act_3d[:, -1, :].numpy()
+
+        @rule(
+            stage_id=st.integers(min_value=0, max_value=2),
+            last_intervene=st.booleans(),
+            done=st.booleans(),
+            env_override=st.sampled_from([None, False, True]),
+            flags_none=st.booleans(),
+        )
+        def on_chunk_done(
+            self,
+            stage_id: int,
+            last_intervene: bool,
+            done: bool,
+            env_override: bool | None,
+            flags_none: bool,
+        ) -> None:
+            flags = (
+                None
+                if flags_none
+                else torch.tensor([[not last_intervene, last_intervene]])
+            )
+            dones = torch.tensor([[done]], dtype=torch.bool)
+            env = _FakeSmoothEnv(env_override, self.action_dim)
+            got = self.ctrl.on_chunk_done(stage_id, flags, dones, env=env)
+            got_disabled = self.disabled.on_chunk_done(stage_id, flags, dones, env=env)
+            assert got_disabled is False
+            if done:
+                exp = False
+            elif env_override is not None:
+                exp = bool(env_override)
+            else:
+                exp = False if flags is None else bool(last_intervene)
+            assert got is exp
+            self.expected_active[stage_id] = exp
+
+        @rule(stage_id=st.integers(min_value=0, max_value=2))
+        def build_external_input(self, stage_id: int) -> None:
+            env = _FakeSmoothEnv(None, self.action_dim)
+            obs = {"state": torch.zeros(1, 2)}
+            policy_in = self.ctrl.build_external_policy_input(
+                stage_id, env=env, obs=obs
+            )
+            exp_fb = self.expected_last_step[stage_id]
+            if exp_fb is None:
+                assert env.seen_fallback is None
+                exp_hold = np.zeros((1, self.action_dim), dtype=np.float32)
+            else:
+                assert env.seen_fallback is not None
+                np.testing.assert_allclose(env.seen_fallback, exp_fb, atol=1e-6)
+                exp_hold = exp_fb
+            assert policy_in.external_actions is not None
+            assert policy_in.external_actions.shape == (1, self.chunks, self.action_dim)
+            for t in range(self.chunks):
+                np.testing.assert_allclose(
+                    policy_in.external_actions[:, t, :].numpy(), exp_hold, atol=1e-6
+                )
+
+        @invariant()
+        def stage_state_matches_model(self) -> None:
+            for s in range(self.stage_num):
+                assert self.ctrl.is_active(s) is self.expected_active[s]
+                assert self.disabled.is_active(s) is False
+
+    run_state_machine_as_test(
+        SmoothInterveneStateMachine,
+        settings=settings(max_examples=25, stateful_step_count=15, deadline=None),
+    )
+
+
+# ---------------------------------------------------------------------------
+# PhyAI rollout worker tests (on a single reused CPU Ray PhyAIRolloutWorker)
+# ---------------------------------------------------------------------------
+
+_PHYAI_INSTALLED = importlib.util.find_spec("phyai") is not None
+_requires_phyai = pytest.mark.skipif(
+    not _PHYAI_INSTALLED, reason="PhyAI is not installed"
+)
+_PHYAI_IMAGE_KEYS = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
+
+
+def _phyai_cfg(
+    *,
+    only_eval=False,
+    openpi=None,
+    phyai=None,
+    algorithm=None,
+    collect_transitions=False,
+    rollout_model=None,
+    ckpt_path=None,
+):
+    model = {
+        "model_type": "openpi",
+        "model_path": "/checkpoint",
+        "precision": "bf16",
+        "num_action_chunks": 5,
+        "action_dim": 7,
+        "num_steps": 3,
+        "add_value_head": True,
+        "openpi": {
+            "config_name": "pi05_libero",
+            "action_horizon": 10,
+            "model_action_dim": 32,
+            "max_token_len": 200,
+            "num_images_in_input": 2,
+            "value_after_vlm": True,
+            **(openpi or {}),
+        },
+    }
+    env = {"rollout_epoch": 1, "total_num_envs": 2, "max_steps_per_rollout_epoch": 10}
+    cfg = {
+        "runner": {
+            "only_eval": only_eval,
+            "val_check_interval": -1,
+            "ckpt_path": ckpt_path,
+        },
+        "env": {"group_name": "EnvGroup", "train": env, "eval": dict(env)},
+        "actor": {"group_name": "ActorGroup", "model": model},
+        "rollout": {
+            "group_name": "RolloutGroup",
+            "pipeline_stage_num": 1,
+            "collect_transitions": collect_transitions,
+            "model": {**model, **(rollout_model or {})},
+            "phyai": {"plugin": "pi05", **(phyai or {})},
+        },
+        "weight_syncer": {
+            "type": "bucket",
+            "bucket": {
+                "bucket_size": 1 << 20,
+                "bucket_dtype": None,
+                "bucket_device": "cpu",
+            },
+        },
+    }
+    if algorithm is not None:
+        cfg["algorithm"] = algorithm
+    cfg = OmegaConf.create(cfg)
+    OmegaConf.set_struct(cfg, True)
+    return cfg
+
+
+class _OneGpuPlacement:
+    def __init__(self, cfg=None, cluster=None):
+        del cfg, cluster
+
+    def get_world_size(self, component):
+        del component
+        return 1
+
+
+@functools.lru_cache(maxsize=1)
+def _make_probe_phyai_worker_cls():
+    from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
+
+    class _ProbePhyAIRolloutWorker(PhyAIRolloutWorker, WorkerReinitGuard):
+        def _after_worker_init(self) -> None:
+            self.global_accelerator_ids = [0]
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+
+        def __init__(self, cfg):
+            super().__init__(cfg, placement=_OneGpuPlacement())
+
+        async def run_scenario(self, cfg, fn):
+            orig_platform = self.torch_platform
+            orig_device_type = self.torch_device_type
+            orig_recv = self.recv_from
+            orig_send = self.send_to
+            orig_predict = self.predict
+            orig_broadcast = self.broadcast
+            self.global_accelerator_ids = [0]
+            self.torch_platform = CpuTorchPlatform()
+            self.torch_device_type = "cpu"
+            try:
+                PhyAIRolloutWorker.__init__(self, cfg, placement=_OneGpuPlacement())
+                res = fn(self)
+                if inspect.isawaitable(res):
+                    res = await res
+                return ("ok", res)
+            except BaseException as exc:
+                return ("err", exc)
+            finally:
+                self.torch_platform = orig_platform
+                self.torch_device_type = orig_device_type
+                self.recv_from = orig_recv
+                self.send_to = orig_send
+                self.predict = orig_predict
+                self.broadcast = orig_broadcast
+
+    return _ProbePhyAIRolloutWorker
+
+
+def _run_phyai_scenario(probe_pool, cfg, fn):
+    wg = probe_pool.get(_make_probe_phyai_worker_cls(), _phyai_cfg())
+    status, payload = wg.run_scenario(cfg, fn).wait()[0]
+    if status == "err":
+        raise payload
+    return payload
+
+
+class _FakePhyAIEngine:
+    def __init__(self, args=None):
+        self.args = args
+        self.kernel_env = os.environ.get("PHYAI_KERNEL_CONFIG")
+        self.result = None
+        self.requests = []
+        self.events = []
+
+    def step(self, request):
+        self.requests.append(request)
+        return self.result
+
+    def rollout_step(self, request):
+        self.requests.append(request)
+        return self.result
+
+    def begin_weight_update(self):
+        self.events.append("begin")
+
+    def update_weights(self, state_dict):
+        self.events.append(("update", state_dict))
+
+    def finish_weight_update(self, version=None):
+        self.events.append(("finish", version))
+        return SimpleNamespace(loaded=[])
+
+    def abort_weight_update(self):
+        self.events.append("abort")
+
+
+def _phyai_input_transform(sample):
+    base = np.asarray(sample["observation/image"], dtype=np.uint8)
+    wrist = np.asarray(sample["observation/wrist_image"], dtype=np.uint8)
+    state = np.asarray(sample["observation/state"], dtype=np.float64) / 10
+    prompt_length = min(len(sample["prompt"]), 8)
+    return {
+        "image": {
+            _PHYAI_IMAGE_KEYS[0]: base,
+            _PHYAI_IMAGE_KEYS[1]: wrist,
+            _PHYAI_IMAGE_KEYS[2]: np.zeros_like(base),
+        },
+        "image_mask": {
+            _PHYAI_IMAGE_KEYS[0]: np.bool_(True),
+            _PHYAI_IMAGE_KEYS[1]: np.bool_(True),
+            _PHYAI_IMAGE_KEYS[2]: np.bool_(False),
+        },
+        "state": state,
+        "tokenized_prompt": np.arange(8, dtype=np.int64),
+        "tokenized_prompt_mask": np.arange(8) < prompt_length,
+    }
+
+
+def _phyai_output_transform(sample):
+    return {"actions": sample["actions"][..., :7] + sample["state"][0]}
+
+
+def _phyai_env_obs(batch_size=2):
+    image_size = batch_size * 224 * 224 * 3
+    main_images = torch.arange(image_size, dtype=torch.int64)
+    wrist_images = torch.arange(image_size, dtype=torch.int64).flip(0)
+    return {
+        "main_images": main_images.remainder(251)
+        .to(torch.uint8)
+        .view(batch_size, 224, 224, 3),
+        "wrist_images": wrist_images.remainder(251)
+        .to(torch.uint8)
+        .view(batch_size, 224, 224, 3),
+        "states": torch.arange(batch_size * 8, dtype=torch.float32).view(batch_size, 8),
+        "task_descriptions": ["pick", "place"][:batch_size],
+    }
+
+
+def _phyai_rollout_result(batch_size=2):
+    return SimpleNamespace(
+        actions=torch.arange(batch_size * 10 * 32, dtype=torch.float32).view(
+            batch_size, 10, 32
+        ),
+        chains=torch.arange(batch_size * 4 * 10 * 32, dtype=torch.float32).view(
+            batch_size, 4, 10, 32
+        ),
+        transition_logprobs=torch.arange(
+            batch_size * 3 * 10 * 32, dtype=torch.float32
+        ).view(batch_size, 3, 10, 32),
+        raw_values=torch.tensor([[1.0], [2.0]]),
+    )
+
+
+def _run_phyai_init_scenario(worker, fn):
+    import phyai.engine
+    import phyai.engine_config
+    import phyai.models.pi05.main_pi05
+
+    from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+    engines = []
+    transform_calls = []
+
+    def make_engine(args):
+        engines.append(_FakePhyAIEngine(args))
+        return engines[-1]
+
+    def build_transforms(model_path, config_name, data_kwargs=None):
+        transform_calls.append((model_path, config_name, data_kwargs))
+        return [_phyai_input_transform], [_phyai_output_transform]
+
+    with (
+        mock.patch.object(phyai.engine_config, "RuntimeConfig", SimpleNamespace),
+        mock.patch.object(phyai.engine_config, "DeviceConfig", SimpleNamespace),
+        mock.patch.object(phyai.engine_config, "EngineConfig", SimpleNamespace),
+        mock.patch.object(phyai.models.pi05.main_pi05, "PI05Args", SimpleNamespace),
+        mock.patch.object(phyai.engine, "EngineArgs", SimpleNamespace),
+        mock.patch.object(phyai.engine, "Engine", make_engine),
+        mock.patch.object(
+            phyai_rollout_worker, "build_openpi_transforms", build_transforms
+        ),
+        mock.patch.object(Worker, "torch_device_type", "cpu"),
+    ):
+        worker.init_worker()
+        return fn(worker, engines[0], transform_calls)
+
+
+def _phyai_bucket_header(total_buckets, policy_step, version):
+    return {
+        "total_buckets": torch.tensor(total_buckets),
+        "syncer_policy_step": torch.tensor(policy_step),
+        "syncer_version": torch.tensor(version),
+    }
+
+
+def _attach_phyai_broadcast_buckets(worker, buckets):
+    class _Pending:
+        def __init__(self, value):
+            self.value = value
+
+        async def async_wait(self):
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+
+    pending = iter(buckets)
+    worker.broadcast = lambda *args, **kwargs: _Pending(next(pending))
+
+
+def test_phyai_worker_rejects_an_unknown_engine_plugin(probe_pool):
+    with pytest.raises(NotImplementedError, match="pi05"):
+        _run_phyai_scenario(
+            probe_pool, _phyai_cfg(phyai={"plugin": "unknown"}), lambda _w: None
+        )
+
+
+def test_phyai_eval_worker_accepts_a_config_without_algorithm(probe_pool):
+    def _check(worker):
+        assert worker.only_eval
+        assert not worker.enable_prefix
+        assert worker.weight_syncer is None
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(only_eval=True), _check)
+
+
+@pytest.mark.parametrize(
+    ("collect_transitions", "loss_type", "expected"),
+    [
+        (False, "actor_critic", False),
+        (True, "actor_critic", True),
+        (True, "prefix_off_policy", False),
+    ],
+)
+def test_phyai_worker_sends_raw_transition_obs_only_when_the_actor_reads_them(
+    probe_pool, collect_transitions, loss_type, expected
+):
+    cfg = _phyai_cfg(
+        collect_transitions=collect_transitions,
+        algorithm={"loss_type": loss_type},
+    )
+    actual = _run_phyai_scenario(
+        probe_pool, cfg, lambda w: w.collect_raw_transition_obs
+    )
+    assert actual is expected
+
+
+def test_phyai_evaluate_routes_each_pipeline_stage_through_the_env_channel(probe_pool):
+    cfg = _phyai_cfg(only_eval=True)
+    cfg.rollout.pipeline_stage_num = 2
+    cfg.env.eval.total_num_envs = 4
+    cfg.env.eval.max_steps_per_rollout_epoch = 5
+
+    async def _scenario(worker):
+        class _AsyncResult:
+            def __init__(self, value):
+                self.value = value
+
+            async def async_wait(self):
+                return self.value
+
+        recv_calls = []
+        send_calls = []
+        predict_calls = []
+
+        def recv_from(**kwargs):
+            recv_calls.append(kwargs)
+            stage_id = kwargs["route_key"]
+            chunks = [
+                {
+                    "obs": {
+                        "states": torch.tensor([[stage_id * 2 + offset]]),
+                        "task_descriptions": [f"stage-{stage_id}-{offset}"],
+                    },
+                    "final_obs": {"states": torch.tensor([[99]])},
+                    "rlt_switch_flags": torch.ones(1, dtype=torch.bool),
+                    "intervene_flags": torch.ones(1, dtype=torch.bool),
+                }
+                for offset in range(2)
+            ]
+            assert all(kwargs["infer_batch_size_fn"](chunk) == 1 for chunk in chunks)
+            merged = kwargs["merge_fn"](chunks)
+            assert set(merged) == {"obs"}
+            return _AsyncResult(merged)
+
+        def predict(obs, mode):
+            predict_calls.append((obs, mode))
+            return torch.zeros(2, 1, 1), {}
+
+        worker.recv_from = recv_from
+        worker.send_to = lambda **kwargs: send_calls.append(kwargs)
+        worker.predict = predict
+        await worker.evaluate("input", "output")
+
+        assert [call["route_key"] for call in recv_calls] == [0, 1]
+        assert all(call["group_name"] == "EnvGroup" for call in recv_calls)
+        assert all(call["channel"] == "input" for call in recv_calls)
+        assert all(call["tag"] == "eval_rollout_results" for call in recv_calls)
+        assert all(call["batch_size"] == 2 for call in recv_calls)
+        assert len(predict_calls) == 2
+        for stage_id, (obs, mode) in enumerate(predict_calls):
+            assert mode == "eval"
+            assert torch.equal(
+                obs["states"], torch.tensor([[stage_id * 2], [stage_id * 2 + 1]])
+            )
+            assert obs["task_descriptions"] == [
+                f"stage-{stage_id}-0",
+                f"stage-{stage_id}-1",
+            ]
+        assert [call["route_key"] for call in send_calls] == [0, 1]
+        assert all(call["group_name"] == "EnvGroup" for call in send_calls)
+        assert all(call["channel"] == "output" for call in send_calls)
+        assert all(call["tag"] == "eval_rollout_results" for call in send_calls)
+        assert all(call["batch_size"] == 2 for call in send_calls)
+        assert all(call["data"].device.type == "cpu" for call in send_calls)
+        assert all(call["data"].is_contiguous() for call in send_calls)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@pytest.mark.parametrize("has_accelerator", [False, True])
+def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
+    probe_pool, has_accelerator
+):
+    async def _scenario(worker, with_accel=has_accelerator):
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        engine = _FakePhyAIEngine()
+        worker._engine = engine
+        worker._weight_target = phyai_rollout_worker._PhyAIWeightTarget(engine)
+        empty_cache = Mock()
+        worker.torch_platform = (
+            SimpleNamespace(empty_cache=empty_cache) if with_accel else None
+        )
+        qkv = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+        gating = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+        value_bias = torch.ones(4)
+        _attach_phyai_broadcast_buckets(
+            worker,
+            [
+                {
+                    **_phyai_bucket_header(total_buckets=2, policy_step=3, version=7),
+                    "model.img.encoder.layers.0.attn.in_proj_weight": qkv,
+                },
+                {
+                    "model.llm.layers.0.mlps.1.w_gating": gating,
+                    "value_head.mlp.0.bias": value_bias,
+                },
+            ],
+        )
+        await worker.sync_model_from_actor()
+
+        assert engine.events[0] == "begin"
+        assert [event[0] for event in engine.events[1:3]] == ["update", "update"]
+        assert engine.events[3] == ("finish", 7)
+        assert worker.version == 7
+        assert worker.policy_step == 3
+        weights = {**engine.events[1][1], **engine.events[2][1]}
+        vision_prefix = (
+            "paligemma_with_expert.paligemma.model.vision_tower.vision_model."
+            "encoder.layers.0.self_attn"
+        )
+        assert torch.equal(weights[f"{vision_prefix}.q_proj.weight"], qkv[:2])
+        assert torch.equal(weights[f"{vision_prefix}.k_proj.weight"], qkv[2:4])
+        assert torch.equal(weights[f"{vision_prefix}.v_proj.weight"], qkv[4:])
+        expert_prefix = "paligemma_with_expert.gemma_expert.model.layers.0.mlp"
+        assert torch.equal(weights[f"{expert_prefix}.gate_proj.weight"], gating[0].T)
+        assert torch.equal(weights[f"{expert_prefix}.up_proj.weight"], gating[1].T)
+        assert weights["value_head.mlp.0.bias"] is value_bias
+        if with_accel:
+            empty_cache.assert_called_once_with()
+        else:
+            empty_cache.assert_not_called()
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)
+
+
+def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(probe_pool):
+    async def _scenario(worker):
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        engine = _FakePhyAIEngine()
+        worker._engine = engine
+        worker._weight_target = phyai_rollout_worker._PhyAIWeightTarget(engine)
+        _attach_phyai_broadcast_buckets(
+            worker,
+            [
+                {
+                    **_phyai_bucket_header(total_buckets=2, policy_step=3, version=7),
+                    "value_head.mlp.0.bias": torch.ones(4),
+                },
+                ConnectionError("actor rank 0 went away"),
+            ],
+        )
+        with pytest.raises(ConnectionError, match="went away"):
+            await worker.sync_model_from_actor()
+        assert [
+            event if isinstance(event, str) else event[0] for event in engine.events
+        ] == ["begin", "update", "abort"]
+        assert worker.version == 0
+        assert worker.policy_step == 0
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)
+
+
+@_requires_phyai
+@pytest.mark.parametrize("only_eval", [False, True])
+@pytest.mark.parametrize(
+    "kernel_config",
+    [
+        None,
+        "~/phyai-kernel.yaml",
+        {
+            "schema": "phyai.kernel/v1",
+            "profile": "static",
+            "defaults": {"fallback": "error"},
+            "overrides": [],
+        },
+    ],
+)
+def test_phyai_init_builds_the_engine_from_the_model_config(
+    probe_pool, tmp_path, only_eval, kernel_config
+):
+    trained_weight = torch.ones(4, 4)
+    ckpt_path = tmp_path / "trained.pt"
+    torch.save({"model.state_proj.weight": trained_weight}, ckpt_path)
+    cfg = _phyai_cfg(
+        only_eval=only_eval,
+        ckpt_path=str(ckpt_path),
+        phyai={"params_dtype": "bf16", "kernel_config": kernel_config},
+        rollout_model={"model_path": "/rollout-checkpoint", "num_action_chunks": 10},
+    )
+
+    def _scenario(worker, cur_only_eval=only_eval, cur_kcfg=kernel_config):
+        with mock.patch.dict(
+            os.environ, {"PHYAI_KERNEL_CONFIG": "/environment/kernel.yaml"}
+        ):
+
+            def _verify(w, engine, transform_calls):
+                assert engine.kernel_env == (
+                    None if isinstance(cur_kcfg, dict) else "/environment/kernel.yaml"
+                )
+                assert os.environ["PHYAI_KERNEL_CONFIG"] == "/environment/kernel.yaml"
+                engine_args = engine.args
+                if isinstance(cur_kcfg, dict):
+                    assert engine_args.config.kernel.policy_config == cur_kcfg
+                    assert engine_args.config.kernel.config_path is None
+                else:
+                    expected_path = (
+                        str(Path(cur_kcfg).expanduser()) if cur_kcfg else None
+                    )
+                    assert engine_args.config.kernel.config_path == expected_path
+                    assert engine_args.config.kernel.policy_config is None
+                plugin_args = engine_args.plugin_args
+                plugin_cfg = plugin_args.config
+                assert engine_args.config.device.params_dtype is torch.bfloat16
+                assert plugin_args.checkpoint_dir == "/rollout-checkpoint"
+                assert plugin_cfg.chunk_size == 10
+                assert plugin_cfg.max_action_dim == 32
+                assert plugin_cfg.num_inference_steps == 3
+                assert plugin_cfg.critic_action_chunk is None
+                assert plugin_cfg.add_value_head
+                assert plugin_cfg.value_after_vlm
+                assert w.model_cfg.num_action_chunks == (10 if cur_only_eval else 5)
+                assert transform_calls == [("/rollout-checkpoint", "pi05_libero", None)]
+                assert engine.events[0] == "begin"
+                assert engine.events[1][0] == "update"
+                assert torch.equal(
+                    engine.events[1][1]["state_proj.weight"], trained_weight
+                )
+                assert engine.events[2] == ("finish", None)
+
+            _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@_requires_phyai
+def test_phyai_eval_sends_the_preprocessed_observation_to_the_engine(probe_pool):
+    def _scenario(worker):
+        def _verify(w, engine, _calls):
+            env_obs = _phyai_env_obs()
+            engine.result = _phyai_rollout_result().actions
+            actions, result = w.predict(env_obs, mode="eval")
+            (request,) = engine.requests
+            assert torch.equal(request.input_ids, torch.arange(8).expand(2, -1))
+            assert torch.equal(request.lang_lens, torch.tensor([4, 5]))
+            assert request.pixel_values.shape[1] == 2
+            assert request.pixel_values.dtype is torch.float32
+            assert request.pixel_values.is_contiguous()
+            for index, images in enumerate(
+                (env_obs["main_images"], env_obs["wrist_images"])
+            ):
+                normalized = images.to(torch.float32) / 255 * 2 - 1
+                assert torch.equal(
+                    request.pixel_values[:, index], normalized.permute(0, 3, 1, 2)
+                )
+            normalized_state = env_obs["states"] / 10
+            assert torch.equal(
+                actions, engine.result[:, :5, :7] + normalized_state[:, :1, None]
+            )
+            assert result["prev_logprobs"] is None
+            assert result["prev_values"] is None
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(only_eval=True), _scenario)
+
+
+@_requires_phyai
+def test_phyai_train_predict_returns_the_actor_replay_contract(probe_pool):
+    cfg = _phyai_cfg(
+        openpi={"noise_method": "flow_sde", "noise_level": 0.5, "ignore_last": True}
+    )
+
+    def _scenario(worker):
+        import math
+
+        from rlinf.workers.rollout.phyai import phyai_rollout_worker
+
+        def _verify(w, engine, _calls):
+            batch_size = 2
+            env_obs = _phyai_env_obs(batch_size)
+            rollout_result = _phyai_rollout_result(batch_size)
+            engine.result = rollout_result
+
+            def select_denoise_step(low, high):
+                assert (low, high) == (0, 1)
+                return 1
+
+            with mock.patch.object(
+                phyai_rollout_worker.random, "randint", select_denoise_step
+            ):
+                actions, result = w.predict(env_obs, mode="train")
+
+            normalized_state = env_obs["states"] / 10
+            model_actions = rollout_result.actions
+            expected_actions = model_actions[:, :5, :7] + normalized_state[:, :1, None]
+            (request,) = engine.requests
+            assert request.pixel_values.dtype is torch.float32
+            assert request.noise is None
+            assert request.step_noise is None
+            torch.testing.assert_close(
+                request.sigmas,
+                torch.tensor([[0.0, math.sqrt(0.5), 0.0]]).expand(2, -1),
+            )
+            assert actions.shape == (batch_size, 5, 7)
+            assert torch.equal(actions, expected_actions)
+            assert torch.equal(
+                result["prev_logprobs"],
+                rollout_result.transition_logprobs[:, 1, :5, :7],
+            )
+            assert torch.equal(result["prev_values"], torch.tensor([[1.0], [2.0]]))
+            forward_inputs = result["forward_inputs"]
+            assert torch.equal(forward_inputs["chains"], rollout_result.chains)
+            assert forward_inputs["denoise_inds"].eq(1).all()
+            assert torch.equal(
+                forward_inputs["obs_state"],
+                torch.nn.functional.pad(normalized_state, (0, 24)),
+            )
+            assert torch.equal(
+                forward_inputs["tokenized_prompt"], torch.arange(8).expand(2, -1)
+            )
+            assert torch.equal(
+                forward_inputs["tokenized_prompt_mask"],
+                torch.arange(8)[None] < torch.tensor([[4], [5]]),
+            )
+            assert torch.equal(
+                forward_inputs["action"], actions.reshape(batch_size, -1)
+            )
+            assert torch.equal(
+                forward_inputs["model_action"], model_actions.reshape(batch_size, -1)
+            )
+            for key, image in zip(
+                _PHYAI_IMAGE_KEYS,
+                (
+                    env_obs["main_images"],
+                    env_obs["wrist_images"],
+                    torch.zeros_like(env_obs["main_images"]),
+                ),
+                strict=True,
+            ):
+                assert torch.equal(
+                    forward_inputs[f"obs_image__{key}"],
+                    image.to(torch.float32) / 255 * 2 - 1,
+                )
+                assert torch.equal(
+                    forward_inputs[f"obs_image_mask__{key}"],
+                    torch.full((batch_size,), key != _PHYAI_IMAGE_KEYS[2]),
+                )
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, cfg, _scenario)
+
+
+@_requires_phyai
+def test_phyai_train_predict_defaults_to_deterministic_denoising(probe_pool):
+    def _scenario(worker):
+        def _verify(w, engine, _calls):
+            engine.result = _phyai_rollout_result()
+            w.predict(_phyai_env_obs(), mode="train")
+            (request,) = engine.requests
+            assert request.sigmas.eq(0).all()
+
+        _run_phyai_init_scenario(worker, _verify)
+
+    _run_phyai_scenario(probe_pool, _phyai_cfg(), _scenario)
+
+
+# ---------------------------------------------------------------------------
+# Moved pure-CPU EnvWorker / RolloutWorker / AsyncMultiStepRolloutWorker tests
+# (kept in test_data.py so accelerator-shared test_models / test_fsdp /
+# test_weight_syncer stay Ray-free on Ascend / MUSA / ROCm / CUDA runners)
+# ---------------------------------------------------------------------------
+
+
+def test_hf_rollout_prepare_for_inference_guards_non_base_policy(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"ckpt_path": None},
+            "rollout": {
+                "model": {"model_type": "openpi", "precision": "fp32"},
+                "rlt_feature_model": None,
+            },
+        }
+    )
+
+    def _scenario(worker):
+        from rlinf.models.embodiment.base_policy import BasePolicy
+        from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+        class _NonBasePolicyModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = torch.nn.Linear(2, 2)
+
+        class _BasePolicyStub(torch.nn.Module, BasePolicy):
+            def __init__(self):
+                super().__init__()
+                self.prepared_device = None
+
+            def prepare_for_inference(self, device):
+                self.prepared_device = device
+
+            def default_forward(self, *args, **kwargs):
+                return None
+
+            def predict_action_batch(self, *args, **kwargs):
+                return None, {}
+
+        worker.device = 0
+        worker.setup_sample_params = lambda: None
+        for model, expect_prepared in (
+            (_NonBasePolicyModel(), False),
+            (_BasePolicyStub(), True),
+        ):
+            with (
+                patch.object(hf_mod, "get_model", lambda _cfg, m=model: m),
+                patch.object(
+                    hf_mod.PrefixRolloutRuntime,
+                    "build",
+                    staticmethod(lambda _cfg, _m, device=None: None),
+                ),
+            ):
+                worker.init_worker()
+            if expect_prepared:
+                assert model.prepared_device == torch.device("cpu:0")
+            else:
+                assert not hasattr(model, "prepare_for_inference")
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
+
+
+def _build_steam_prefix_runtime():
+    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
+    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
+    from rlinf.models.embodiment.mlp_policy.prefix_mlp_policy import PrefixPolicy
+
+    class _SteamIP:
+        def __init__(self, image_keys):
+            self.image_keys = image_keys
+
+        def __call__(self, images, image_masks, return_tensors, train):
+            del return_tensors, train
+            return {
+                "pixel_values": {
+                    k: v.permute(0, 3, 1, 2).float() for k, v in images.items()
+                },
+                "image_masks": image_masks,
+            }
+
+    class _SteamCritic(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(
+                max_token_len=4,
+                num_bins=2,
+                fusion_hidden_dim=2,
+                num_frames_per_pair=2,
+                ensemble_size=1,
+            )
+            self.processor = SimpleNamespace(
+                image_processor=_SteamIP(["image"]),
+                process_text=lambda prompts, max_length, return_tensors: {
+                    "input_ids": torch.zeros(
+                        len(prompts), max_length, dtype=torch.long
+                    ),
+                    "attention_mask": torch.ones(len(prompts), max_length),
+                },
+            )
+
+        def predict(self, observation):
+            pair = observation["images"]["image"]
+            score = (pair[:, 1] - pair[:, 0]).mean(dim=(1, 2, 3))
+            return SimpleNamespace(
+                predicted_values=score,
+                hidden_states=score[:, None].repeat(1, 6) + 1.0,
+            )
+
+    class _FeatureModel:
+        z_dim = 8
+
+        def extract_prefix_obs(self, env_obs):
+            batch = env_obs["states"].shape[0]
+            return {
+                "z_rl": torch.ones(batch, self.z_dim),
+                "proprio": env_obs["states"].to(dtype=torch.float32),
+                "ref_chunk": torch.zeros(batch, 4, 7),
+            }
+
+    gate_cfg = OmegaConf.create(
+        {
+            "chunk_size": 1,
+            "lookback_chunks": 1,
+            "actor_switch": {"enable": False, "collect_phase_features": True},
+            "expert_takeover": {
+                "enable": True,
+                "warmup_chunks": 1,
+                "patience_chunks": 1,
+                "enter_threshold": 0.0,
+            },
+        }
+    )
+    policy = PrefixPolicy(
+        prefix_dim=8,
+        proprio_dim=3,
+        action_dim=7,
+        num_action_chunks=4,
+        ref_num_action_chunks=4,
+        actor_head_cfg={"name": "fixed_std_mlp", "hidden_dims": [8]},
+        critic_head_cfg={"name": "multi_q_mlp", "hidden_dims": [8]},
+    )
+    return PrefixRolloutRuntime(
+        OmegaConf.create(
+            {
+                "runner": {},
+                "algorithm": {},
+                "env": {"train": {"env_type": "maniskill_rlt"}},
+            }
+        ),
+        policy,
+        _FeatureModel(),
+        gate=SteamRoutingGate(_SteamCritic(), gate_cfg),
+    )
+
+
+def test_prefix_rollout_preserves_steam_sources_and_epoch_resets(probe_pool):
+    def _scenario(rollout):
+        rollout.prefix_runtime = _build_steam_prefix_runtime()
+
+        def step(ranks, pixels, *, stage_id=0):
+            shards = [
+                {
+                    "obs": {
+                        "main_images": torch.full(
+                            (1, 2, 2, 3), pixel, dtype=torch.uint8
+                        ),
+                        "states": torch.zeros(1, 3),
+                        "task_descriptions": ["insert"],
+                    }
+                }
+                for pixel in pixels
+            ]
+            for index, shard in enumerate(shards):
+                shape = (1,) if index == 0 else (1, 4)
+                shard["dones"] = torch.zeros(shape, dtype=torch.bool)
+            payload = rollout._predict_eval_shards(
+                shards, (), peer_ranks=ranks, stage_id=stage_id
+            )
+            assert isinstance(payload, ActionPayload)
+            assert payload.actions.shape == (len(ranks), 4, 7)
+            return payload.rollout_infos
+
+        assert not step([7, 9], [10, 100])["rlt_gate_score_ready"].any()
+        infos = step([9, 7], [105, 11])
+        assert infos["rlt_gate_score_ready"].all()
+        torch.testing.assert_close(
+            infos["rlt_gate_score_min"][:, 0], torch.tensor([5.0, 1.0])
+        )
+        torch.testing.assert_close(
+            step([7], [14])["rlt_gate_score_min"][:, 0], torch.tensor([3.0])
+        )
+        assert not step([7, 9], [14, 105], stage_id=1)["rlt_gate_score_ready"].any()
+
+        rollout.train_layout = EnvLayout(
+            OmegaConf.create({"auto_reset": False}), 10, "env.train"
+        )
+        for epoch, chunk, pixel, ready in [
+            (0, 0, 10, False),
+            (0, 1, 12, True),
+            (1, 0, 50, False),
+        ]:
+            request = PolicyInput(
+                obs={
+                    "main_images": torch.full((1, 2, 2, 3), pixel, dtype=torch.uint8),
+                    "states": torch.zeros(1, 3),
+                    "task_descriptions": ["insert"],
+                },
+                sources=[TrajectorySource(TrajectoryKey(0, epoch, 7, 0, chunk), 1)],
+            )
+            _, result = rollout._predict_rollout_actions(request)
+            assert bool(result["rollout_infos"]["rlt_gate_score_ready"].any()) is ready
+
+    _run_rollout_scenario(probe_pool, OmegaConf.create({}), _scenario)
+
+
+@pytest.mark.parametrize("match_actor_precision", [True, False])
+def test_multi_step_rollout_worker_init_worker_match_actor_precision(
+    probe_pool, match_actor_precision
+):
+    actor_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi", "is_lora": False},
+            "fsdp_config": {
+                "use_orig_params": True,
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "fp32",
+                    "cast_forward_inputs": False,
+                    "cast_root_forward_inputs": False,
+                },
+                "wrappers": {"head": {"module_names": ["head"]}},
+                "mixed_precision_policies": {
+                    "fp32": {
+                        "param_dtype": "fp32",
+                        "reduce_dtype": "fp32",
+                        "buffer_dtype": "fp32",
+                    }
+                },
+                "mixed_precision_rules": {"head": "fp32"},
+            },
+        }
+    )
+    cfg = OmegaConf.create(
+        {
+            "rollout": {
+                "match_actor_precision": match_actor_precision,
+                "model": {"model_type": "openpi"},
+                "enable_torch_compile": False,
+            },
+            "actor": actor_cfg,
+            "runner": {},
+        }
+    )
+
+    def _scenario(worker, match_prec=match_actor_precision):
+        import rlinf.hybrid_engines.fsdp.mixed_precision as mp_mod
+        from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+        class _TinyMPModel(torch.nn.Module):
+            _no_split_modules = ["Linear"]
+
+            def __init__(self):
+                super().__init__()
+                self.backbone = torch.nn.Linear(4, 4)
+                self.head = torch.nn.Linear(4, 2)
+
+            def forward(self, x):
+                return self.head(self.backbone(x))
+
+        apply_calls = 0
+        orig_apply = mp_mod.apply_mixed_precision
+
+        def spy_apply(model, a_cfg):
+            nonlocal apply_calls
+            apply_calls += 1
+            return orig_apply(model, a_cfg)
+
+        worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+        worker.setup_sample_params = lambda: None
+        with (
+            patch.object(mp_mod, "apply_mixed_precision", spy_apply),
+            patch.object(hf_mod, "get_model", lambda _cfg: _TinyMPModel()),
+            patch.object(
+                hf_mod.PrefixRolloutRuntime,
+                "build",
+                staticmethod(lambda *a, **kw: None),
+            ),
+        ):
+            worker.init_worker()
+        assert apply_calls == (1 if match_prec else 0)
+        expected_backbone = torch.bfloat16 if match_prec else torch.float32
+        assert worker.hf_model.backbone.weight.dtype == expected_backbone
+        assert worker.hf_model.head.weight.dtype == torch.float32
+        with torch.no_grad():
+            out = worker.hf_model(torch.randn(2, 4, dtype=expected_backbone))
+        assert out.dtype == torch.float32
+
+    _run_rollout_scenario(probe_pool, cfg, _scenario)
+
+
+def test_rollout_request_sync_state_machine_coalescing_and_retry(probe_pool):
+    cfg = OmegaConf.create({"actor": {"sync_weight_no_wait": True}})
+
+    async def _scenario(worker):
+        # 1. Request completes only after weights are applied.
+        apply_gate = asyncio.Event()
+        apply_started = asyncio.Event()
+
+        async def _recv_once():
+            apply_started.set()
+            await apply_gate.wait()
+            worker.version += 1
+            return worker.version
+
+        worker._recv_and_apply_actor_sync = _recv_once
+        req_task = asyncio.create_task(worker.request_actor_sync_model())
+        await asyncio.wait_for(apply_started.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        assert not req_task.done()
+        assert worker._weight_sync_apply_total == 0
+        assert worker.version == 0
+        apply_gate.set()
+        assert await asyncio.wait_for(req_task, timeout=5.0) == 1
+        assert worker._weight_sync_apply_total == 1
+        assert worker._weight_sync_work is None
+
+        # 2. Failed receive clears work and allows subsequent retry.
+        attempts = 0
+
+        async def _recv_flaky():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("receive failed")
+            worker.version = 2
+            return worker.version
+
+        worker._recv_and_apply_actor_sync = _recv_flaky
+        with pytest.raises(RuntimeError, match="receive failed"):
+            await worker.request_actor_sync_model()
+        assert worker._weight_sync_work is None
+        assert await worker.request_actor_sync_model() == 2
+        assert attempts == 2
+
+    _run_async_rollout_scenario(probe_pool, cfg, _scenario)
+
+    async def _scenario_coalesce(worker):
+        gates = [asyncio.Event(), asyncio.Event()]
+        started = [asyncio.Event(), asyncio.Event()]
+
+        async def _recv_ordered():
+            idx = worker.version
+            started[idx].set()
+            await gates[idx].wait()
+            worker.version += 1
+            return worker.version
+
+        worker._recv_and_apply_actor_sync = _recv_ordered
+        first_req = asyncio.create_task(worker.request_actor_sync_model())
+        await asyncio.wait_for(started[0].wait(), timeout=5.0)
+        second_req = asyncio.create_task(worker.request_actor_sync_model())
+        await asyncio.sleep(0)
+        assert worker._weight_sync_coalesced_total == 1
+        assert not first_req.done() and not second_req.done()
+        gates[0].set()
+        assert await asyncio.wait_for(first_req, timeout=5.0) == 1
+        await asyncio.wait_for(started[1].wait(), timeout=5.0)
+        assert not second_req.done() and worker.version == 1
+        gates[1].set()
+        assert await asyncio.wait_for(second_req, timeout=5.0) == 2
+        assert worker._weight_sync_apply_total == 2
+        assert worker._weight_sync_work is None
+
+    _run_async_rollout_scenario(probe_pool, cfg, _scenario_coalesce)
+
+
+def test_async_rollout_worker_decouples_publication_version_from_policy_step(
+    probe_pool,
+):
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "group_name": "ActorGroup",
+                "model": {"num_action_chunks": 1},
+            },
+            "algorithm": {"staleness_threshold": 1},
+            "rollout": {"group_name": "RolloutGroup", "collect_prev_infos": True},
+            "env": {"train": {"total_num_envs": 4}},
+        }
+    )
+
+    async def _scenario(worker):
+        steps_seen: list[int] = []
+        worker.global_step = 100
+        worker.finished_episodes = None
+        worker.train_trajectories_per_step = 4
+        worker.hf_model = SimpleNamespace(
+            set_global_step=lambda step: steps_seen.append(step)
+        )
+        syncs = iter([(1, 100), (2, 103)])
+
+        class _FakeSyncer:
+            last_policy_step: int | None = None
+
+            def receiver_initialized(self) -> bool:
+                return True
+
+            async def apply(self, model, recv) -> int:
+                del model, recv
+                version, policy_step = next(syncs)
+                self.last_policy_step = policy_step
+                return version
+
+        worker.weight_syncer = _FakeSyncer()
+        assert await worker.sync_model_from_actor() == 1
+        assert worker.version == 1 and worker.policy_step == 100
+        assert worker.finished_episodes == 400 and steps_seen == [100]
+
+        policy_result = {
+            "prev_logprobs": torch.zeros(1, 1),
+            "prev_values": torch.zeros(1, 1),
+            "forward_inputs": {},
+        }
+        worker.finished_episodes = 404
+        await asyncio.wait_for(worker.wait_if_stale(), timeout=1.0)
+        assert (
+            float(
+                worker._build_policy_output(
+                    torch.zeros(1, 1), policy_result
+                ).versions.item()
+            )
+            == 100.0
+        )
+        assert await worker.sync_model_from_actor() == 2
+        assert worker.version == 2 and worker.policy_step == 103
+        assert steps_seen == [100, 103]
+        worker.finished_episodes = 416
+        await asyncio.wait_for(worker.wait_if_stale(), timeout=1.0)
+        assert (
+            float(
+                worker._build_policy_output(
+                    torch.zeros(1, 1), policy_result
+                ).versions.item()
+            )
+            == 103.0
+        )
+
+    _run_async_rollout_scenario(probe_pool, cfg, _scenario)
+
+
+def test_env_worker_overlap_bootstrap_prefetch_and_metrics(probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "train": {
+                    "total_num_envs": 2,
+                    "max_steps_per_rollout_epoch": 8,
+                    "env_type": "dummy",
+                    "auto_reset": True,
+                    "video_cfg": {"save_video": False},
+                    "max_episode_steps": 10,
+                },
+                "eval": {
+                    "total_num_envs": 2,
+                    "max_steps_per_rollout_epoch": 8,
+                    "env_type": "dummy",
+                    "video_cfg": {"save_video": False},
+                    "max_episode_steps": 10,
+                },
+            },
+            "actor": {
+                "model": {
+                    "model_type": "dummy",
+                    "num_action_chunks": 4,
+                    "action_dim": 7,
+                }
+            },
+            "rollout": {
+                "group_name": "RolloutGroup",
+                "pipeline_stage_num": 1,
+                "collect_transitions": False,
+            },
+            "runner": {"val_check_interval": -1},
+            "algorithm": {"rollout_epoch": 1},
+        }
+    )
+
+    async def _scenario_prefetch(worker):
+        mock_env = Mock(
+            wait_delay=AsyncMock(),
+            insert_delay_metrics=Mock(return_value=torch.empty(0)),
+        )
+        worker.env_list = [mock_env]
+        worker.last_obs_list = [{"main_images": torch.zeros(2, 3, 224, 224)}]
+        worker.last_intervened_info_list = [(None, None)]
+        worker.send_to = Mock()
+        mock_policy_output = Mock(
+            actions=torch.zeros(2, 28),
+            bootstrap_values=None,
+            forward_inputs={"action": torch.zeros(2, 28)},
+            versions=torch.zeros(2, 1),
+            intervene_flags=None,
+        )
+        worker.recv_from = Mock(
+            return_value=Mock(async_wait=AsyncMock(return_value=mock_policy_output))
+        )
+        worker.env_interact_step = Mock(
+            return_value=(
+                EnvOutput(
+                    obs={"main_images": torch.zeros(2, 3, 224, 224)},
+                    transition=EnvTransition(
+                        dones=torch.zeros(2, 4, dtype=torch.bool),
+                        truncations=torch.zeros(2, 4, dtype=torch.bool),
+                        terminations=torch.zeros(2, 4, dtype=torch.bool),
+                    ),
+                ),
+                {"episode_len": torch.tensor([1, 2])},
+                {},
+            )
+        )
+        worker.send_env_batch = Mock()
+        worker.store_last_obs_and_intervened_info = Mock()
+        worker.finish_rollout = Mock()
+        worker.compute_bootstrap_rewards = Mock(return_value=torch.zeros(2, 4))
+        worker.record_env_metrics = Mock()
+        dummy_bootstrap = [
+            EnvOutput(
+                obs={"m": torch.zeros(1)},
+                transition=EnvTransition(dones=torch.zeros(1, 4)),
+            )
+        ]
+        worker._bootstrap_and_send_train = Mock(return_value=dummy_bootstrap)
+        worker.prefetch_train_bootstrap(Mock())
+        assert worker._prefetched_train_bootstrap == dummy_bootstrap
+        with pytest.raises(
+            RuntimeError, match="A prefetched train bootstrap already exists"
+        ):
+            worker.prefetch_train_bootstrap(Mock())
+
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        worker.send_rollout_trajectories = Mock(return_value=fut)
+        await worker.interact(Mock(), Mock(), None)
+        assert worker._prefetched_train_bootstrap is None
+        worker._bootstrap_and_send_train.assert_called_once()
+        assert worker.record_env_metrics.call_count == 2
+
+        # record_env_metrics appends tensors as-is.
+        env_metrics: dict = {}
+        EnvWorker.record_env_metrics(
+            worker, env_metrics, {"episode_len": torch.tensor([5, 6])}
+        )
+        EnvWorker.record_env_metrics(
+            worker, env_metrics, {"episode_len": torch.tensor([7, 8])}
+        )
+        assert len(env_metrics["episode_len"]) == 2
+        assert torch.equal(env_metrics["episode_len"][0], torch.tensor([5, 6]))
+        assert torch.equal(env_metrics["episode_len"][1], torch.tensor([7, 8]))
+
+        # Non-auto-reset records metrics only on final chunk.
+        worker.cfg.env.train.auto_reset = False
+        worker.train_assignment.cfg.auto_reset = False
+        worker.record_env_metrics = Mock()
+        worker.send_rollout_trajectories = Mock(
+            return_value=Mock(wait=Mock(return_value=None))
+        )
+        await worker.interact(Mock(), Mock(), None)
+        assert worker.record_env_metrics.call_count == 1
+
+    _run_env_scenario(probe_pool, cfg, _scenario_prefetch)
+
+
+@pytest.mark.parametrize("param_dtype", ["bf16", None])
+def test_openwam_sft_model_provider_preserves_config_references(
+    probe_pool, param_dtype
+):
+    """The shared SFT worker keeps root references and accepts null mixed precision."""
+    import hydra
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    cfg.cluster.num_nodes = 1
+    cfg.cluster.component_placement = OmegaConf.create(
+        {"actor": {"node_group": "node", "placement": "0"}}
+    )
+    cfg.actor.global_batch_size = 1
+    cfg.actor.micro_batch_size = 1
+    cfg.actor.model.model_path = "${runner.logger.log_path}/model"
+    if param_dtype is None:
+        cfg.actor.fsdp_config.mixed_precision = None
+    else:
+        cfg.actor.fsdp_config.mixed_precision.param_dtype = param_dtype
+    expected_model_path = cfg.runner.logger.log_path + "/model"
+
+    def _scenario(worker):
+        import rlinf.models as models
+
+        def build_model(model_cfg, torch_dtype):
+            assert model_cfg.model_path == expected_model_path
+            assert model_cfg.runtime_dtype == param_dtype
+            assert torch_dtype == torch.float32
+            return torch.nn.Linear(1, 1)
+
+        with mock.patch.dict(models._MODEL_REGISTRY, {"openwam": build_model}):
+            assert isinstance(worker.model_provider_func(), torch.nn.Linear)
+
+    _run_vla_sft_scenario(probe_pool, cfg, _scenario)
+
+
+def test_openwam_sft_resume_forwards_the_epoch_via_shared_vla_worker(
+    probe_pool, tmp_path
+):
+    """FSDPVlaSftWorker restores OpenWAM mixture epochs through forward_set_epoch."""
+    pytest.importorskip("torchdata")
+    ckpt_src = tmp_path / "src_ckpt"
+    ckpt_src.mkdir()
+    (ckpt_src / "config.yaml").write_text(
+        "dataloader:\n"
+        "  type: mixture\n"
+        "  datasets:\n"
+        "    libero: {enabled: true, dataset_dir: /train-host/libero}\n"
+    )
+    ckpt = tmp_path / "global_step_1" / "actor"
+    ckpt.mkdir(parents=True)
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openwam", "model_path": str(ckpt_src)},
+                "global_batch_size": 2,
+                "micro_batch_size": 2,
+                "seed": 3,
+            },
+            "data": {"num_workers": 0},
+        }
+    )
+    ckpt_dir = str(ckpt)
+
+    def _scenario(worker):
+        from rlinf.data.datasets.common.epoch import forward_set_epoch
+        from rlinf.utils.utils import get_rng_state
+
+        class _FakeMixture(torch.utils.data.Dataset):
+            def __init__(self):
+                self.epochs = []
+
+            def __len__(self):
+                return 6
+
+            def __getitem__(self, index):
+                return {"index": index, "epoch": self.epochs[-1] if self.epochs else 0}
+
+            def set_epoch(self, epoch):
+                self.epochs.append(int(epoch))
+
+        built = []
+
+        def fake_build_dataset(dl_cfg, split):
+            built.append(_FakeMixture())
+            return built[-1]
+
+        registry = ModuleType("openwam.dataloader.registry")
+        registry.build_dataset = fake_build_dataset
+        fake_mods = {
+            "openwam": ModuleType("openwam"),
+            "openwam.dataloader": ModuleType("openwam.dataloader"),
+            "openwam.dataloader.registry": registry,
+        }
+        with mock.patch.dict(sys.modules, fake_mods):
+            worker._probe_build_dataloader = None
+            source, _ = worker.build_dataloader("/root")
+            forward_set_epoch(source, 2)
+            iterator = iter(source)
+            next(iterator)
+
+            state = source.state_dict()
+            state["_rlinf_data_epoch"] = 2
+            torch.save([state], Path(ckpt_dir) / "data.pt")
+            torch.save([get_rng_state()], Path(ckpt_dir) / "rng.pt")
+
+            worker.data_loader, _ = worker.build_dataloader("/root")
+            worker.data_iter = None
+            worker._data_epoch = 0
+            worker._load_data_checkpoint(ckpt_dir)
+            assert worker._data_epoch == 2
+            assert built[-1].epochs[-1] == 2
+            remaining = [sample for batch in worker.data_iter for sample in batch]
+            assert len(remaining) == 4
+            assert {sample["epoch"] for sample in remaining} == {2}
+
+    _run_vla_sft_scenario(probe_pool, cfg, _scenario)

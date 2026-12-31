@@ -22,6 +22,11 @@ import pytest
 import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_env_worker_cls,
+)
 
 from rlinf.envs import ActionContext, EnvRegistry
 from rlinf.envs.sim.geniesim import geniesim_env
@@ -30,6 +35,16 @@ from rlinf.envs.sim.geniesim.resolvers import (
     resolve_geniesim_address,
     resolve_geniesim_randomization,
 )
+from rlinf.scheduler import Cluster
+
+
+@pytest.fixture(scope="module")
+def _geniesim_probe_pool():
+    pool = SingleActorProbePool(Cluster(num_nodes=1))
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 @pytest.mark.parametrize(
@@ -442,30 +457,45 @@ def test_ignore_terminations_still_truncates(simulator, batched):
     env.close()
 
 
-def _worker_for_env(env, cfg):
-    from rlinf.envs.layout import EnvAssignment
-    from rlinf.workers.env.env_worker import EnvWorker
-
-    worker = object.__new__(EnvWorker)
-    worker._accelerator_type = EnvWorker.accelerator_type
-    worker._timer_metrics = {}
+def _run_geniesim_env_worker_step(probe_pool, env, cfg, mode: str, expected_exc):
     cfg.env_type = "geniesim"
     cfg.ignore_terminations = False
-    worker.cfg = OmegaConf.create({"env": {"train": cfg, "eval": cfg}})
-    worker.train_assignment = EnvAssignment(None, worker.cfg.env.train, 0, 1)
-    worker.eval_assignment = EnvAssignment(None, worker.cfg.env.eval, 0, 1)
-    worker.model_cfg = OmegaConf.create(
+    worker_cfg = OmegaConf.create(
         {
-            "model_type": "openpi",
-            "num_action_chunks": 2,
-            "action_dim": 16,
+            "runner": {"val_check_interval": 1},
+            "env": {"train": cfg, "eval": cfg},
+            "actor": {
+                "model": {
+                    "model_type": "openpi",
+                    "num_action_chunks": 2,
+                    "action_dim": 16,
+                }
+            },
         }
     )
-    worker.env_list = worker.eval_env_list = [env]
-    worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
-    worker.enable_online_lerobot = False
-    worker.use_external_reward_model = False
-    return worker
+
+    def _scenario(worker, cur_env=env, cur_mode=mode, exc_cls=expected_exc):
+        worker.env_list = worker.eval_env_list = [cur_env]
+        worker.eval_prev_done = [torch.zeros(2, dtype=torch.bool)]
+        step = (
+            worker.env_interact_step
+            if cur_mode == "train"
+            else worker.env_evaluate_step
+        )
+        with pytest.raises(exc_cls):
+            step(torch.zeros(2, 2, 16), 0)
+        return (
+            len(cur_env._venv.reset_calls)
+            if hasattr(cur_env._venv, "reset_calls")
+            else None
+        )
+
+    return probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        worker_cfg,
+        _scenario,
+    )
 
 
 @pytest.mark.parametrize("auto_reset", [False, True])
@@ -473,22 +503,20 @@ def _worker_for_env(env, cfg):
 @pytest.mark.parametrize("recovery", [False, True])
 @pytest.mark.parametrize("mode", ["train", "eval"])
 def test_worker_propagates_geniesim_divergence(
-    simulator, monkeypatch, auto_reset, batched, recovery, mode
+    simulator, _geniesim_probe_pool, auto_reset, batched, recovery, mode
 ):
-    monkeypatch.setattr(
-        geniesim_env, "_nonfinite_state_error_types", lambda: (_SimStateNonFinite,)
-    )
     _, vec_envs = simulator
     cfg = _config(recovery=recovery, auto_reset=auto_reset, chunk_end_only=batched)
     env = GenieSimEnv(cfg, num_envs=2)
     env.reset()
-    worker = _worker_for_env(env, cfg)
-    vec_envs[0].fail_next_step = True
-    step = worker.env_interact_step if mode == "train" else worker.env_evaluate_step
-    with pytest.raises(_SimStateNonFinite, match="non-finite joint state"):
-        step(torch.zeros(2, 2, 16), 0)
-    assert len(vec_envs[0].reset_calls) == 1
-    env.close()
+    try:
+        vec_envs[0].fail_next_step = True
+        reset_count = _run_geniesim_env_worker_step(
+            _geniesim_probe_pool, env, cfg, mode, _SimStateNonFinite
+        )
+        assert reset_count == 1
+    finally:
+        env.close()
 
 
 @pytest.fixture
@@ -660,15 +688,18 @@ def test_real_client_respects_episode_limit(transport):
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("mode", ["train", "eval"])
-def test_real_client_propagates_nonfinite_state(transport, batched, mode):
+def test_real_client_propagates_nonfinite_state(
+    transport, _geniesim_probe_pool, batched, mode
+):
     from rlinf_geniesim.envs.vec_env import SimStateNonFiniteError
 
     cfg = _config(recovery=True, chunk_end_only=batched, auto_reset=True)
     env = GenieSimEnv(cfg, num_envs=2)
     env.reset()
-    transport.corrupt_next = True
-    worker = _worker_for_env(env, cfg)
-    step = worker.env_interact_step if mode == "train" else worker.env_evaluate_step
-    with pytest.raises(SimStateNonFiniteError):
-        step(torch.zeros(2, 2, 16), 0)
-    env.close()
+    try:
+        transport.corrupt_next = True
+        _run_geniesim_env_worker_step(
+            _geniesim_probe_pool, env, cfg, mode, SimStateNonFiniteError
+        )
+    finally:
+        env.close()

@@ -379,6 +379,8 @@ jobs:
             embodied_maniskill_libero: &embodied_maniskill_libero
               - 'rlinf/envs/sim/maniskill/**'
               - 'rlinf/envs/sim/libero/**'
+              - 'rlinf/envs/robot_use/**'
+              - 'tests/unit_tests/test_robot_use_envs.py'
               - 'rlinf/envs/sim/geniesim/**'
               - 'rlinf/envs/sim/habitat/**'
               - 'rlinf/envs/sim/diffusion/**'
@@ -837,7 +839,6 @@ jobs:
               - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/unit_tests/test_scaling.py'
               - 'tests/unit_tests/test_scheduler_spec.py'
-              - 'tests/unit_tests/test_supermimic.py'
               - 'tests/unit_tests/test_transport.py'
               - 'tests/unit_tests/test_utils.py'
               - 'tests/unit_tests/test_weight_syncer.py'

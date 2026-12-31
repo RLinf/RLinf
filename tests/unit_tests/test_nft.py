@@ -496,10 +496,19 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     if rollout_match is not None:
         cfg_dict["rollout"] = {"match_actor_precision": rollout_match}
 
+    from testing_workers import build_local_embodied_fsdp_actor
+
     source_model = TinyNFTModel()
-    worker = EmbodiedNFTFSDPPolicy.__new__(EmbodiedNFTFSDPPolicy)
-    worker.cfg = OmegaConf.create(cfg_dict)
-    worker.device = torch.device("cpu")
+    init_cfg_dict = dict(cfg_dict)
+    raw_strategy = fsdp_cfg.get("strategy")
+    if isinstance(raw_strategy, str) and raw_strategy != raw_strategy.strip():
+        init_cfg_dict = OmegaConf.to_container(
+            OmegaConf.create(cfg_dict), resolve=False
+        )
+        init_cfg_dict["actor"]["fsdp_config"]["strategy"] = raw_strategy.strip()
+    worker = build_local_embodied_fsdp_actor(EmbodiedNFTFSDPPolicy, init_cfg_dict)
+    if isinstance(raw_strategy, str) and raw_strategy != raw_strategy.strip():
+        worker.cfg.actor.fsdp_config.strategy = raw_strategy
     worker.is_weight_offloaded = True
     worker._cached_ref_model = None
     worker._get_current_nft_tau = lambda: 0.5

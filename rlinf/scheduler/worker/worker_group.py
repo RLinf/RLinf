@@ -2596,8 +2596,10 @@ class WorkerGroupFuncResult:
         self._done_event = threading.Event()
         self._state_lock = threading.RLock()
         self._pending_replay_refs: dict[int, ray.remote_function.RemoteFunction] = {}
-        self._ranks_waiting_for_replay: set[int] = set(target_ranks) - set(
-            self._remote_results_by_rank
+        self._ranks_waiting_for_replay: set[int] = (
+            set(target_ranks) - set(self._remote_results_by_rank)
+            if self._recovery_enabled()
+            else set()
         )
         self._failed_ranks: set[int] = set()
         # Ranks whose result this call has already collected.

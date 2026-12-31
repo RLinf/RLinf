@@ -316,7 +316,6 @@ class WorkerManager(Manager):
     def __init__(self, *, start_liveness_thread: bool = True):
         """Initialize the WorkerManager."""
         super().__init__()
-        WorkerManager.manager = self
         self._logger = get_logger()
         self._root_workers: list[WorkerNode] = []
         # Map from concerned worker to watcher workers
@@ -338,6 +337,7 @@ class WorkerManager(Manager):
         self._liveness_stop_event = threading.Event()
         self._liveness_thread: threading.Thread | None = None
         if start_liveness_thread:
+            WorkerManager.manager = self
             self._liveness_thread = threading.Thread(
                 target=self._run_liveness_check_loop,
                 name="worker-manager-liveness-check",

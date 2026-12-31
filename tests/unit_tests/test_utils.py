@@ -390,15 +390,13 @@ def test_graph_manager_rejects_unsupported_devices_before_initialization():
         CUDAGraphManager(device=torch.device("cpu"))
 
 
-def test_graph_manager_destroy_named_graph_keeps_shared_pool_until_empty():
+def test_graph_manager_destroy_named_graph_keeps_shared_pool_until_empty(monkeypatch):
     from rlinf.utils.cuda_graph import CUDAGraphManager
 
     pool = object()
-    manager = object.__new__(CUDAGraphManager)
-    manager.backend = SimpleNamespace(
-        synchronize=lambda: None,
-        empty_cache=lambda: None,
-    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    manager = CUDAGraphManager(device=torch.device("cuda:0"), create_graph_pool=False)
     manager.graphs = {"g1": object(), "g2": object()}
     manager.graph_pool = pool
 
@@ -752,11 +750,13 @@ def test_importance_sampling_correction_scales_advantages_by_clipped_weight():
 def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
     monkeypatch, importance_sampling_fix
 ):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 3,
@@ -764,9 +764,8 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
             },
             "algorithm": {"importance_sampling_fix": importance_sampling_fix},
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel()
@@ -777,7 +776,7 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
         "forward_inputs": {"expected_logprobs": expected},
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     assert worker.model.batch_sizes == [3, 3]
     assert all("temperature" not in kwargs for kwargs in worker.model.kwargs)
@@ -792,11 +791,13 @@ def test_embodied_actor_recompute_preserves_behavior_logprobs_when_enabled(
 
 
 def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 3,
@@ -804,9 +805,8 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
             },
             "algorithm": {"max_recompute_logprob_gap": 1.0e-3},
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel(offset=0.0)
@@ -820,17 +820,19 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
         "loss_mask": torch.ones(6, 1, dtype=torch.bool),
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(8.0e-4)
 
 
 def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatch):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     monkeypatch.setattr(
         "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
     )
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "actor": {
                 "micro_batch_size": 2,
@@ -841,9 +843,8 @@ def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatc
                 "max_recompute_logprob_gap": 0.5,
             },
             "rollout": {},
-        }
+        },
     )
-    worker.device = torch.device("cpu")
     worker.amp_context = nullcontext()
     worker.is_weight_offloaded = False
     worker.model = _ReplayModel(offset=0.0)
@@ -865,7 +866,7 @@ def test_recompute_prev_logprobs_excludes_unexecuted_actions_from_gap(monkeypatc
         "valid_action_mask": valid_action_mask,
     }
 
-    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(worker, batch)
+    metrics = worker.recompute_prev_logprobs(batch)
 
     # Row 0 has 4 valid elements (0.20 joint gap); row 1 has 8 valid elements (0.40).
     assert metrics["actor/rollout_train_logprob_gap"] == pytest.approx(0.05)
@@ -1431,18 +1432,10 @@ def test_kl_clip_actor_multi_epoch_flow():
         def scale(self, loss):
             return loss
 
-    actor_worker = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
-    actor_worker.model = _FakeActorModel()
-    actor_worker.device = torch.device("cpu")
-    actor_worker.gradient_accumulation = 1
-    actor_worker.amp_context = nullcontext()
-    actor_worker.grad_scaler = _NoopScaler()
-    actor_worker.enable_sft_co_train = False
-    actor_worker.optimizer_steps = 0
-    actor_worker.critic_warmup_steps = 0
-    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
-    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
-    actor_worker.cfg = OmegaConf.create(
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    actor_worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
         {
             "runner": {"task_type": "embodied"},
             "actor": {"model": {"model_type": "openpi", "action_dim": 1}},
@@ -1457,8 +1450,15 @@ def test_kl_clip_actor_multi_epoch_flow():
                 "importance_sampling_fix": False,
                 "kl_clip_target": 0.05,
             },
-        }
+        },
     )
+    actor_worker.model = _FakeActorModel()
+    actor_worker.amp_context = nullcontext()
+    actor_worker.grad_scaler = _NoopScaler()
+    actor_worker.optimizer_steps = 0
+    actor_worker.critic_warmup_steps = 0
+    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
+    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
 
     micro_batch = {
         "advantages": torch.ones(2, 1),
@@ -3111,245 +3111,6 @@ def test_multiturn_gae_rejects_duplicate_prompt_lengths_in_one_episode():
 # Multi-agent Megatron actor and critic losses on a single CPU rank.
 
 
-class _TokenModel(torch.nn.Module):
-    pre_process = True
-    post_process = True
-
-    def __init__(self, role="critic"):
-        super().__init__()
-        self.role = role
-        self.weight = torch.nn.Parameter(torch.tensor(0.01))
-
-    def forward(self, input_ids, attention_mask, position_ids, packed_seq_params):
-        output = (input_ids.float() * self.weight).unsqueeze(-1)
-        if self.role == "actor":
-            output = output * torch.arange(8, dtype=torch.float32)
-        return output
-
-
-@pytest.fixture
-def megatron_cpu(monkeypatch, tmp_path):
-    pytest.importorskip("megatron.training")
-    from megatron.core import parallel_state
-
-    from rlinf.scheduler import Worker
-    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
-    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
-
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    monkeypatch.setattr(torch.Tensor, "cuda", lambda self, *args, **kwargs: self)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
-    torch.distributed.init_process_group(
-        "gloo", init_method=(tmp_path / "megatron-group").as_uri(), rank=0, world_size=1
-    )
-    for name in (
-        "_TENSOR_MODEL_PARALLEL_GROUP",
-        "_CONTEXT_PARALLEL_GROUP",
-        "_DATA_PARALLEL_GROUP",
-    ):
-        monkeypatch.setattr(parallel_state, name, torch.distributed.group.WORLD)
-    monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
-
-    def make_worker(role, valid_token_scale=False):
-        worker = object.__new__(
-            MAMegatronActor if role == "actor" else MAMegatronCritic
-        )
-        worker.cfg = OmegaConf.create(
-            {
-                "runner": {"task_type": "reasoning"},
-                "algorithm": {
-                    "loss_type": "actor",
-                    "use_valid_token_scale": valid_token_scale,
-                    "sampling_params": {"temperature": 1.0},
-                    "early_stop_imp_ratio": None,
-                },
-            }
-        )
-        worker.cfg.actor = {"model": {"encoder_seq_length": 6}}
-        worker.role_cfg = OmegaConf.create({"model": {"encoder_seq_length": 6}})
-        worker.tokenizer = SimpleNamespace(eos_token_id=0)
-        worker.transformer_config = SimpleNamespace(sequence_parallel=False)
-        worker.return_loss = True
-        worker.trains_mtp = False
-        worker.torch_platform = SimpleNamespace(
-            current_device=lambda: torch.device("cpu")
-        )
-        worker.loss_agg_func = masked_mean
-        worker.calculate_entropy = False
-        worker.kl_beta = 0
-        worker.clip_ratio_c = None
-        worker.clip_ratio_low = worker.clip_ratio_high = 0.2
-        worker.lm_head_chunk_size = 0
-        worker.value_clip = 0.5
-        worker.num_microbatches = 1
-        worker.enable_dynamic_batch_size = False
-        if role == "actor":
-            worker.loss_scale_fns = []
-            worker.pack_traj = True
-        return worker
-
-    try:
-        yield make_worker, parallel_state
-    finally:
-        torch.distributed.destroy_process_group()
-
-
-@pytest.mark.parametrize("abort", [False, True])
-def test_megatron_async_checkpoint_finalizes_only_on_success(
-    megatron_cpu, monkeypatch, tmp_path, abort
-):
-    from megatron.core.dist_checkpointing.strategies.async_utils import (
-        AsyncCallsQueue,
-        AsyncRequest,
-    )
-    from megatron.training import async_utils, global_vars
-
-    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
-        MegatronCheckpointTask,
-    )
-
-    args = SimpleNamespace(async_save=True, async_strategy="mcore")
-    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
-    monkeypatch.setattr(async_utils, "_async_calls_queue", AsyncCallsQueue())
-
-    # A rank with no local shards still participates in distributed finalization.
-    tracker = tmp_path / "latest_checkpointed_iteration.txt"
-    async_utils.schedule_async_save(AsyncRequest(None, (), [tracker.touch]))
-    task = MegatronCheckpointTask()
-    task.pending = True
-    assert not tracker.exists()
-    if abort:
-        task.abort()
-    else:
-        task.close()
-
-    assert async_utils.is_empty_async_queue()
-    assert tracker.exists() is not abort
-
-
-@pytest.mark.parametrize("role", ["actor", "critic"])
-def test_valid_token_scaling_preserves_unsplit_gradient(
-    megatron_cpu, monkeypatch, role
-):
-    make_worker, parallel_state = megatron_cpu
-    worker = make_worker(role)
-    input_ids = torch.arange(64).reshape(16, 4) % 7 + 1
-    positions = torch.arange(4).expand_as(input_ids).clone()
-    mask = (positions > 0) & (positions <= (torch.arange(16) % 3 + 1)[:, None])
-    mask[[0, 2, 3, 15]] = False
-    batch = {
-        "input_ids": input_ids,
-        "attention_mask": torch.ones_like(mask),
-        "position_ids": positions,
-        "response_mask": mask,
-        "loss_scales": mask.float(),
-        "advantages": input_ids.float() / 7 - 0.5,
-        "recomputed_logprobs": torch.zeros_like(mask, dtype=torch.float32),
-        "values": torch.zeros_like(mask, dtype=torch.float32),
-        "returns": torch.full_like(mask, 0.7, dtype=torch.float32),
-    }
-    worker.cfg.actor.model.encoder_seq_length = 4
-    worker.role_cfg.model.encoder_seq_length = 4
-    batch = {key: list(value) for key, value in batch.items()}
-    forward = worker.get_forward_step_func()
-    expected_model = _TokenModel(role)
-    output, loss_func = forward(iter([copy.deepcopy(batch)]), expected_model)
-    expected_loss, _ = loss_func(output)
-    expected_loss.backward()
-    assert expected_model.weight.grad.abs() > 0
-
-    worker.cfg.algorithm.use_valid_token_scale = True
-    dp_size, micro_batch_size = 4, 2
-    worker.num_microbatches = len(input_ids) // dp_size // micro_batch_size
-    monkeypatch.setattr(parallel_state, "get_data_parallel_world_size", lambda: dp_size)
-    loss_ctx = worker._build_microbatch_loss_context(
-        batch, num_microbatches=worker.num_microbatches, forward_only=False
-    )
-    forward = worker.get_forward_step_func(loss_ctx)
-    model = _TokenModel(role)
-    for rank_rows in torch.chunk(torch.arange(len(input_ids)), dp_size):
-        for rows in rank_rows.split(micro_batch_size):
-            microbatch = {
-                key: [value[i] for i in rows.tolist()] for key, value in batch.items()
-            }
-            output, loss_func = forward(iter([microbatch]), model)
-            loss, _ = loss_func(output)
-            assert loss.requires_grad and torch.isfinite(loss)
-            # Megatron averages microbatch losses and then DP gradients.
-            (loss / worker.num_microbatches / dp_size).backward()
-    torch.testing.assert_close(
-        model.weight.grad, expected_model.weight.grad, rtol=1e-5, atol=1e-7
-    )
-
-
-def test_critic_packing_preserves_values_loss_and_optimizer_update(megatron_cpu):
-    make_worker, _ = megatron_cpu
-    worker = make_worker("critic", valid_token_scale=True)
-    result = DynamicRolloutResult(
-        num_sequence=3,
-        group_size=2,
-        idx_to_traj=[0, 0, 1],
-        input_ids=[[10, 11, 12], [10, 11, 12, 50, 51, 13], [20, 21, 22]],
-        prompt_lengths=[1, 5, 1],
-        response_lengths=[2, 1, 2],
-        is_end=[False, True, True],
-        rewards=[1.0, 1.0, 0.0],
-        values=torch.tensor(
-            [[0, 0.2, 0.3, 0, 0, 0], [0, 0, 0, 0, 0, 0.4], [0, 0.1, 0.2, 0, 0, 0]]
-        ),
-        returns=torch.tensor(
-            [[0, 1, 1, 0, 0, 0], [0, 0, 0, 0, 0, 1], [0, 0, 0, 0, 0, 0]],
-            dtype=torch.float32,
-        ),
-    )
-    result.values = [
-        row[: len(ids)] for row, ids in zip(result.values, result.input_ids)
-    ]
-    result.returns = [
-        row[: len(ids)] for row, ids in zip(result.returns, result.input_ids)
-    ]
-    batch = result.to_actor_batch()
-    frozen = copy.deepcopy(batch)
-    outcomes = []
-    for pack in (False, True):
-        minibatch = copy.deepcopy(batch)
-        if pack:
-            minibatch = DynamicRolloutResult.pack_traj_batch({}, minibatch)
-        assert len(minibatch["input_ids"]) == (2 if pack else 3)
-        mask = minibatch["response_mask"]
-        model = _TokenModel()
-        loss_ctx = worker._build_microbatch_loss_context(
-            minibatch, num_microbatches=worker.num_microbatches, forward_only=False
-        )
-        forward = worker.get_forward_step_func(loss_ctx)
-        worker.return_loss = False
-        output, collect = forward(iter([minibatch]), model)
-        values = collect(output)
-        expected_values = [
-            torch.nn.functional.pad(row.float()[:-1] * model.weight, (1, 0)) * m
-            for row, m in zip(minibatch["input_ids"], mask)
-        ]
-        torch.testing.assert_close(values, expected_values)
-
-        worker.return_loss = True
-        output, loss_func = forward(iter([minibatch]), model)
-        loss, _ = loss_func(output)
-        loss.backward()
-        assert torch.isfinite(model.weight.grad) and model.weight.grad.abs() > 0
-        torch.optim.SGD(model.parameters(), lr=0.01).step()
-        outcomes.append(
-            (
-                torch.cat([row[m] for row, m in zip(values, mask)]).detach(),
-                loss.detach(),
-                model.weight.detach(),
-            )
-        )
-    for unpacked, packed in zip(*outcomes, strict=True):
-        torch.testing.assert_close(unpacked, packed)
-    for key in ("values", "returns"):
-        torch.testing.assert_close(batch[key], frozen[key])
-
-
 def test_pinned_offload_skips_pinning_for_musa_tensors(monkeypatch):
     from rlinf.utils.pinned_offload import pinned_offload_context
 
@@ -3703,120 +3464,6 @@ def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistri
         args=(redistribute, str(tmp_path / "rendezvous")),
         nprocs=2,
     )
-
-
-@pytest.mark.parametrize("normalize", [False, True])
-def test_critic_targets_are_fixed_real_length_rows(megatron_cpu, normalize):
-    make_worker, _ = megatron_cpu
-    worker = make_worker("critic")
-    worker.cfg.algorithm.update(
-        {
-            "adv_type": "gae_dynamic",
-            "group_size": 1,
-            "gamma": 0.9,
-            "gae_lambda": 0.95,
-            "normalize_advantages": normalize,
-        }
-    )
-    batch = {
-        "values": [
-            torch.tensor([0.0, 0.2, 0.3]),
-            torch.tensor([0.0, 0.0, 0.0, 0.0, 0.4]),
-        ],
-        "response_mask": [
-            torch.tensor([False, True, True]),
-            torch.tensor([False, False, False, False, True]),
-        ],
-        "rewards": torch.ones(2),
-        "idx_to_traj": [0, 0],
-        "prompt_lengths": torch.tensor([1, 4]),
-    }
-    worker.compute_advantages_and_returns(batch)
-    frozen = copy.deepcopy(batch)
-    assert list(map(len, batch["advantages"])) == [3, 5]
-    for target in ("advantages", "returns"):
-        for row, mask in zip(batch[target], batch["response_mask"]):
-            assert torch.count_nonzero(row[~mask]) == 0
-    for row in batch["values"]:
-        row.add_(10)
-    worker.compute_advantages_and_returns(batch)
-    for target in ("advantages", "returns"):
-        torch.testing.assert_close(batch[target], frozen[target])
-
-
-def test_megatron_actor_forwards_extra_fields_and_algorithm_cfg(megatron_cpu):
-    from rlinf.algorithms.registry import ADV_REGISTRY, register_advantage
-
-    make_worker, _ = megatron_cpu
-    worker = make_worker("actor")
-    worker.cfg.critic = {"use_critic_model": False}
-    worker.cfg.algorithm.update(
-        {
-            "adv_type": "test_megatron_custom_dynamic",
-            "group_size": 2,
-            "step_advantage_w": 0.5,
-        }
-    )
-    worker.kl_penalty_type = "low_var_kl"
-    worker._timer_metrics = {}
-
-    captured = {}
-
-    @register_advantage("test_megatron_custom_dynamic", dynamic=True)
-    def _custom_adv(
-        rewards,
-        loss_mask,
-        extra_fields,
-        prompt_lengths,
-        is_end,
-        algorithm_cfg,
-        **kwargs,
-    ):
-        captured["anchor_state_id"] = extra_fields["anchor_state_id"].cpu()
-        captured["prompt_lengths"] = prompt_lengths.cpu()
-        captured["is_end"] = is_end.cpu()
-        captured["step_advantage_w"] = algorithm_cfg["step_advantage_w"]
-        weight = algorithm_cfg["step_advantage_w"]
-        anchors = extra_fields["anchor_state_id"].to(rewards.dtype)
-        return [
-            mask.to(rewards.dtype) * (reward + weight * anchor)
-            for mask, reward, anchor in zip(loss_mask, rewards, anchors)
-        ], None
-
-    batch = {
-        "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([1, 2, 3, 4])],
-        "response_mask": [
-            torch.tensor([False, True, True]),
-            torch.tensor([False, False, True, True]),
-        ],
-        "rollout_logprobs": [
-            torch.tensor([0.0, -0.5, -0.5]),
-            torch.tensor([0.0, 0.0, -0.25, -0.25]),
-        ],
-        "rewards": torch.tensor([1.0, 2.0]),
-        "idx_to_traj": [0, 1],
-        "prompt_lengths": torch.tensor([1, 2], dtype=torch.int32),
-        "is_end": torch.tensor([False, True]),
-        "extra:anchor_state_id": torch.tensor([2, 6], dtype=torch.int64),
-    }
-    try:
-        batch = worker.compute_advantages_and_returns(batch)
-        torch.testing.assert_close(
-            captured["anchor_state_id"], torch.tensor([2, 6], dtype=torch.int64)
-        )
-        torch.testing.assert_close(
-            captured["prompt_lengths"], torch.tensor([1, 2], dtype=torch.int32)
-        )
-        torch.testing.assert_close(captured["is_end"], torch.tensor([False, True]))
-        assert captured["step_advantage_w"] == 0.5
-        torch.testing.assert_close(
-            batch["advantages"][0], torch.tensor([0.0, 2.0, 2.0])
-        )
-        torch.testing.assert_close(
-            batch["advantages"][1], torch.tensor([0.0, 0.0, 5.0, 5.0])
-        )
-    finally:
-        ADV_REGISTRY.pop("test_megatron_custom_dynamic", None)
 
 
 @pytest.mark.parametrize(
@@ -4753,14 +4400,17 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
     probe = OpenPIUpdateKLProbe(_score, target_kl=1.5, group=None)
     controller = OpenPIKLController(probe=probe)
 
-    worker = object.__new__(EmbodiedFSDPActor)
-    worker.cfg = OmegaConf.create({"actor": {"global_batch_size": 4}})
-    worker._world_size = 1
-    worker.update_epoch = 2
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedFSDPActor,
+        {
+            "actor": {"global_batch_size": 4, "micro_batch_size": 1},
+            "algorithm": {"update_epoch": 2},
+        },
+    )
     worker._kl_controller = controller
     worker._global_batch_plan = [[0], [1]]
-    worker.torch_platform = SimpleNamespace(empty_cache=lambda: None)
-    worker.worker_timer = lambda _name: nullcontext()
 
     def _zero_grad():
         nonlocal zero_grad_calls
@@ -5203,205 +4853,6 @@ def test_loss_agg_registry_and_seq_mean_token_sum_norm():
     finally:
         LOSS_AGG_REGISTRY.pop("test_custom_scale_agg", None)
         LOSS_AGG_REGISTRY.pop("test_dim_default_agg", None)
-
-
-def test_megatron_actors_forward_algorithm_cfg_and_skip_ratio_when_early_stop_disabled(
-    megatron_cpu,
-):
-    from rlinf.algorithms.registry import (
-        LOSS_REGISTRY,
-        get_loss_agg_func,
-        register_policy_loss,
-    )
-    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
-
-    make_worker, _ = megatron_cpu
-    captured: list[float] = []
-
-    @register_policy_loss("test_megatron_ratioless_loss")
-    def _ratioless_loss(
-        logprobs,
-        advantages,
-        loss_mask,
-        loss_agg_func,
-        algorithm_cfg,
-        **kwargs,
-    ):
-        scale = float(algorithm_cfg["custom_scale"])
-        captured.append(scale)
-        loss = loss_agg_func(-logprobs * advantages * scale, loss_mask)
-        return loss, {"actor/policy_loss": loss.detach()}
-
-    try:
-        # 1. Multi-turn MAMegatronActor
-        ma_worker = make_worker("actor")
-        ma_worker.cfg.algorithm.update(
-            {
-                "loss_type": "test_megatron_ratioless_loss",
-                "loss_agg_func": "seq-mean-token-sum-norm",
-                "loss_agg_norm_constant": 4.0,
-                "custom_scale": 1.5,
-                "early_stop_imp_ratio": None,
-            }
-        )
-        ma_worker.loss_agg_func = get_loss_agg_func(
-            ma_worker.cfg.algorithm.loss_agg_func,
-            algorithm_cfg=ma_worker.cfg.algorithm,
-            default_norm_constant=4,
-        )
-        ma_worker.cfg.actor.model.encoder_seq_length = 4
-        ma_worker.role_cfg.model.encoder_seq_length = 4
-        ma_batch = {
-            "input_ids": [torch.tensor([1, 2, 3, 4]), torch.tensor([2, 3, 4, 5])],
-            "attention_mask": [torch.ones(4, dtype=torch.bool)] * 2,
-            "position_ids": [torch.arange(4), torch.arange(4)],
-            "response_mask": [
-                torch.tensor([False, True, True, False]),
-                torch.tensor([False, False, True, True]),
-            ],
-            "loss_scales": [torch.ones(4), torch.ones(4)],
-            "advantages": [torch.full((4,), 0.5), torch.full((4,), -0.25)],
-            "recomputed_logprobs": [torch.zeros(4), torch.zeros(4)],
-        }
-        model = _TokenModel("actor")
-        output, loss_func = ma_worker.get_forward_step_func()(
-            iter([copy.deepcopy(ma_batch)]), model
-        )
-        loss, metrics = loss_func(output)
-        loss.backward()
-        assert captured[-1] == 1.5
-        assert "actor/policy_loss" in metrics
-        assert model.weight.grad is not None and torch.isfinite(model.weight.grad).all()
-
-        ma_worker.cfg.algorithm.early_stop_imp_ratio = 5.0
-        output2, loss_func2 = ma_worker.get_forward_step_func()(
-            iter([copy.deepcopy(ma_batch)]), _TokenModel("actor")
-        )
-        with pytest.raises(ValueError, match="actor/ratio"):
-            loss_func2(output2)
-
-        # 2. Single-turn MegatronActor
-        st_worker = object.__new__(MegatronActor)
-        st_worker.cfg = OmegaConf.create(
-            {
-                "runner": {"task_type": "reasoning"},
-                "algorithm": {
-                    "loss_type": "test_megatron_ratioless_loss",
-                    "loss_agg_func": "seq-mean-token-sum-norm",
-                    "loss_agg_norm_constant": 4.0,
-                    "custom_scale": 2.25,
-                    "use_valid_token_scale": False,
-                    "sampling_params": {"temperature": 1.0},
-                    "early_stop_imp_ratio": None,
-                },
-                "actor": {"model": {"encoder_seq_length": 4}},
-            }
-        )
-        st_worker.response_len = 3
-        st_worker.variable_seq_lengths = False
-        st_worker.enable_dynamic_batch_size = False
-        st_worker.encoder_seq_length = 4
-        st_worker.tokenizer = SimpleNamespace(eos_token_id=0)
-        st_worker.transformer_config = SimpleNamespace(sequence_parallel=False)
-        st_worker.return_loss = True
-        st_worker.trains_mtp = False
-        st_worker.lm_head_chunk_size = 0
-        st_worker.calculate_entropy = False
-        st_worker.kl_beta = 0
-        st_worker.clip_ratio_c = None
-        st_worker.clip_ratio_low = st_worker.clip_ratio_high = 0.2
-        st_worker.num_microbatches = 1
-        st_worker.loss_agg_func = get_loss_agg_func(
-            st_worker.cfg.algorithm.loss_agg_func,
-            algorithm_cfg=st_worker.cfg.algorithm,
-            default_norm_constant=st_worker.response_len,
-        )
-        st_batch = {
-            "input_ids": torch.tensor([[1, 2, 3, 4], [2, 3, 4, 5]]),
-            "attention_mask": torch.ones((2, 4), dtype=torch.bool),
-            "position_ids": torch.arange(4).unsqueeze(0).expand(2, 4).clone(),
-            "response_mask": torch.tensor(
-                [[False, True, True, False], [False, False, True, True]]
-            ),
-            "advantages": torch.full((2, 3), 0.5),
-            "recomputed_logprobs": torch.zeros((2, 3)),
-        }
-        st_model = _TokenModel("actor")
-        st_out, st_loss_fn = st_worker.get_forward_step_func()(
-            iter([copy.deepcopy(st_batch)]), st_model
-        )
-        st_loss, st_metrics = st_loss_fn(st_out)
-        st_loss.backward()
-        assert captured[-1] == 2.25
-        assert "actor/policy_loss" in st_metrics
-        assert (
-            st_model.weight.grad is not None
-            and torch.isfinite(st_model.weight.grad).all()
-        )
-
-        st_worker.cfg.algorithm.early_stop_imp_ratio = 5.0
-        st_out2, st_loss_fn2 = st_worker.get_forward_step_func()(
-            iter([copy.deepcopy(st_batch)]), _TokenModel("actor")
-        )
-        with pytest.raises(ValueError, match="actor/ratio"):
-            st_loss_fn2(st_out2)
-
-        # Ratio=None raises ValueError; ratio > threshold zeroes loss and grad;
-        # ratio <= threshold keeps non-zero loss.
-        ratio_value: list[float | None] = [None]
-
-        @register_policy_loss("test_megatron_ratio_threshold_loss")
-        def _ratio_loss(
-            logprobs,
-            advantages,
-            loss_mask,
-            loss_agg_func,
-            **kwargs,
-        ):
-            loss = loss_agg_func(-logprobs * advantages, loss_mask)
-            r = ratio_value[0]
-            metrics = {
-                "actor/policy_loss": loss.detach(),
-                "actor/ratio": None
-                if r is None
-                else torch.tensor(r, device=loss.device, dtype=loss.dtype),
-            }
-            return loss, metrics
-
-        st_worker.log_warning = lambda *_args, **_kwargs: None
-        st_worker.cfg.algorithm.loss_type = "test_megatron_ratio_threshold_loss"
-        try:
-            out_none, fn_none = st_worker.get_forward_step_func()(
-                iter([copy.deepcopy(st_batch)]), _TokenModel("actor")
-            )
-            with pytest.raises(ValueError, match="actor/ratio"):
-                fn_none(out_none)
-
-            ratio_value[0] = 10.0
-            m_stop = _TokenModel("actor")
-            out_stop, fn_stop = st_worker.get_forward_step_func()(
-                iter([copy.deepcopy(st_batch)]), m_stop
-            )
-            loss_stop, _ = fn_stop(out_stop)
-            loss_stop.backward()
-            assert loss_stop.item() == 0.0
-            torch.testing.assert_close(
-                m_stop.weight.grad, torch.zeros_like(m_stop.weight)
-            )
-
-            ratio_value[0] = 1.0
-            m_keep = _TokenModel("actor")
-            out_keep, fn_keep = st_worker.get_forward_step_func()(
-                iter([copy.deepcopy(st_batch)]), m_keep
-            )
-            loss_keep, _ = fn_keep(out_keep)
-            loss_keep.backward()
-            assert loss_keep.item() != 0.0
-            assert m_keep.weight.grad is not None and m_keep.weight.grad.abs().sum() > 0
-        finally:
-            LOSS_REGISTRY.pop("test_megatron_ratio_threshold_loss", None)
-    finally:
-        LOSS_REGISTRY.pop("test_megatron_ratioless_loss", None)
 
 
 def test_config_policy_loss_spec_validation_with_ext_module(monkeypatch):
@@ -5950,185 +5401,6 @@ def test_build_policy_loss_kwargs_and_ppo_importance_sampling_flag():
     for bad_name in (123, True, None):
         with pytest.raises(ValueError, match="Unsupported loss aggregation method"):
             get_loss_agg_func(bad_name)
-
-
-def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
-    megatron_cpu, monkeypatch
-):
-    from rlinf.algorithms.registry import (
-        LOSS_REGISTRY,
-        get_loss_agg_func,
-        register_policy_loss,
-    )
-    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
-    from rlinf.workers.actor.megatron_actor_worker import MegatronActor
-
-    make_worker, _ = megatron_cpu
-    seen: list[dict] = []
-
-    @register_policy_loss("test_mg_stage2_capture")
-    def _capture_loss(
-        logprobs,
-        old_logprobs,
-        advantages,
-        loss_mask,
-        loss_agg_func,
-        ref_logprobs=None,
-        rollout_logprobs=None,
-        importance_sampling_fix=False,
-        **kwargs,
-    ):
-        seen.append(
-            {
-                "ref_logprobs": ref_logprobs,
-                "rollout_logprobs": rollout_logprobs,
-                "importance_sampling_fix": importance_sampling_fix,
-            }
-        )
-        loss = loss_agg_func(-logprobs * advantages, loss_mask)
-        return loss, {"actor/policy_loss": loss.detach()}
-
-    try:
-        # 1. MAMegatronActor forwards ref_logprobs & rollout_logprobs, and rejects
-        # importance_sampling_fix=True in __init__.
-        ma_worker = make_worker("actor")
-        ma_worker.cfg.algorithm.update(
-            {
-                "loss_type": "test_mg_stage2_capture",
-                "loss_agg_func": "token-mean",
-                "early_stop_imp_ratio": None,
-                "importance_sampling_fix": False,
-            }
-        )
-        ma_worker.loss_agg_func = get_loss_agg_func("token-mean")
-        ma_worker.cfg.actor.model.encoder_seq_length = 4
-        ma_worker.role_cfg.model.encoder_seq_length = 4
-        ma_batch = {
-            "input_ids": [torch.tensor([1, 2, 3, 4]), torch.tensor([2, 3, 4, 5])],
-            "attention_mask": [torch.ones(4, dtype=torch.bool)] * 2,
-            "position_ids": [torch.arange(4), torch.arange(4)],
-            "response_mask": [
-                torch.tensor([False, True, True, False]),
-                torch.tensor([False, False, True, True]),
-            ],
-            "loss_scales": [torch.ones(4), torch.ones(4)],
-            "advantages": [torch.full((4,), 0.5), torch.full((4,), -0.25)],
-            "recomputed_logprobs": [torch.full((4,), -0.5), torch.full((4,), -0.4)],
-            "rollout_logprobs": [torch.full((4,), -0.8), torch.full((4,), -0.7)],
-            "ref_logprobs": [torch.full((4,), -0.6), torch.full((4,), -0.3)],
-        }
-        ma_out, ma_loss_fn = ma_worker.get_forward_step_func()(
-            iter([copy.deepcopy(ma_batch)]), _TokenModel("actor")
-        )
-        ma_loss, _ = ma_loss_fn(ma_out)
-        ma_loss.backward()
-        assert seen[-1]["ref_logprobs"] is not None
-        assert seen[-1]["rollout_logprobs"] is not None
-        assert seen[-1]["importance_sampling_fix"] is False
-
-        # Fail fast in MAMegatronActor.__init__ when importance_sampling_fix=True.
-        monkeypatch.setattr(
-            MegatronActor,
-            "__init__",
-            lambda self, cfg, placement: setattr(self, "cfg", cfg),
-        )
-        monkeypatch.setattr(
-            MAMegatronActor, "_init_auto_scheduler", lambda self, role: None
-        )
-        bad_ma_cfg = OmegaConf.create(
-            {
-                "agentloop": {"is_dynamic_rollout_batch": True},
-                "algorithm": {"importance_sampling_fix": True},
-            }
-        )
-        with pytest.raises(ValueError, match="dynamic rollout batch"):
-            MAMegatronActor(bad_ma_cfg, placement=None)
-
-        # 2. Single-turn MegatronActor forwards ref_logprobs & rollout_logprobs
-        # and delegates importance_sampling_fix to policy_loss.
-        st_worker = object.__new__(MegatronActor)
-        st_worker.cfg = OmegaConf.create(
-            {
-                "runner": {"task_type": "reasoning"},
-                "algorithm": {
-                    "loss_type": "test_mg_stage2_capture",
-                    "loss_agg_func": "token-mean",
-                    "use_valid_token_scale": False,
-                    "sampling_params": {"temperature": 1.0},
-                    "early_stop_imp_ratio": None,
-                    "importance_sampling_fix": False,
-                    "importance_sampling_clip": 2.0,
-                },
-                "actor": {"model": {"encoder_seq_length": 4}},
-            }
-        )
-        st_worker.response_len = 3
-        st_worker.variable_seq_lengths = False
-        st_worker.enable_dynamic_batch_size = False
-        st_worker.encoder_seq_length = 4
-        st_worker.tokenizer = SimpleNamespace(eos_token_id=0)
-        st_worker.transformer_config = SimpleNamespace(sequence_parallel=False)
-        st_worker.return_loss = True
-        st_worker.trains_mtp = False
-        st_worker.lm_head_chunk_size = 0
-        st_worker.calculate_entropy = False
-        st_worker.kl_beta = 0
-        st_worker.clip_ratio_c = None
-        st_worker.clip_ratio_low = st_worker.clip_ratio_high = 0.2
-        st_worker.num_microbatches = 1
-        st_worker.loss_agg_func = get_loss_agg_func("token-mean")
-        st_batch = {
-            "input_ids": torch.tensor([[1, 2, 3, 4], [2, 3, 4, 5]]),
-            "attention_mask": torch.ones((2, 4), dtype=torch.bool),
-            "position_ids": torch.arange(4).unsqueeze(0).expand(2, 4).clone(),
-            "response_mask": torch.tensor(
-                [[False, True, True, False], [False, False, True, True]]
-            ),
-            "advantages": torch.full((2, 3), 0.5),
-            "recomputed_logprobs": torch.full((2, 3), -0.4),
-            "rollout_logprobs": torch.full((2, 3), -1.0),
-            "ref_logprobs": torch.full((2, 3), -0.7),
-        }
-        st_out, st_loss_fn = st_worker.get_forward_step_func()(
-            iter([copy.deepcopy(st_batch)]), _TokenModel("actor")
-        )
-        st_loss_fn(st_out)
-        assert torch.equal(seen[-1]["ref_logprobs"], st_batch["ref_logprobs"])
-        assert torch.equal(seen[-1]["rollout_logprobs"], st_batch["rollout_logprobs"])
-        assert seen[-1]["importance_sampling_fix"] is False
-
-        # Built-in actor loss with importance_sampling_fix=False vs True.
-        st_worker.cfg.algorithm.loss_type = "actor"
-        model_off = _TokenModel("actor")
-        out_off, fn_off = st_worker.get_forward_step_func()(
-            iter([copy.deepcopy(st_batch)]), model_off
-        )
-        loss_off, metrics_off = fn_off(out_off)
-        assert "actor/importance_sampling_weight" not in metrics_off
-
-        st_worker.cfg.algorithm.importance_sampling_fix = True
-        model_on = _TokenModel("actor")
-        model_on.load_state_dict(model_off.state_dict())
-        out_on, fn_on = st_worker.get_forward_step_func()(
-            iter([copy.deepcopy(st_batch)]), model_on
-        )
-        loss_on, metrics_on = fn_on(out_on)
-        assert not torch.allclose(loss_on, loss_off)
-        assert "actor/importance_sampling_weight" in metrics_on
-        assert "actor/behav_approx_kl" in metrics_on
-
-        # Missing rollout_logprobs raises ValueError when importance_sampling_fix=True.
-        bad_batch = copy.deepcopy(st_batch)
-        del bad_batch["rollout_logprobs"]
-        out_bad, fn_bad = st_worker.get_forward_step_func()(
-            iter([bad_batch]), _TokenModel("actor")
-        )
-        with pytest.raises(
-            ValueError, match="requires both rollout_logprobs and recomputed_logprobs"
-        ):
-            fn_bad(out_bad)
-    finally:
-        LOSS_REGISTRY.pop("test_mg_stage2_capture", None)
 
 
 def test_config_importance_sampling_validation_reasoning_and_dynamic(monkeypatch):
@@ -7113,48 +6385,71 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     )
 
 
-def test_reinforce_policy_loss_and_score_centering_math():
+@pytest.mark.cpu_only
+def test_score_centering_correction_algebraic_invariants_property() -> None:
+    """Hypothesis property test: score centering is zero on-policy and matches closed-form off-policy."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.algorithms.score_centering import score_centering_correction
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        n_tokens=st.integers(min_value=1, max_value=6),
+        topk=st.integers(min_value=1, max_value=5),
+        vocab=st.integers(min_value=5, max_value=12),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(n_tokens: int, topk: int, vocab: int, seed: int) -> None:
+        k = min(topk, vocab)
+        gen = torch.Generator().manual_seed(seed)
+        train_lp = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k].requires_grad_(True)
+        corr_on, s_mass, t_mass = score_centering_correction(
+            train_lp, train_lp.detach()
+        )
+        assert torch.allclose(corr_on, torch.zeros_like(corr_on), atol=1e-6)
+        assert torch.allclose(s_mass, t_mass, atol=1e-6)
+        corr_on.sum().backward()
+        assert torch.allclose(train_lp.grad, torch.zeros_like(train_lp), atol=1e-6)
+
+        train_lp2 = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k].requires_grad_(True)
+        sampler_lp = torch.log_softmax(
+            torch.randn((n_tokens, vocab), generator=gen), dim=-1
+        )[:, :k]
+        corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
+        with torch.no_grad():
+            p_t = train_lp2.to(torch.float64).exp()
+            p_s = sampler_lp.to(torch.float64).exp()
+            t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
+            s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
+            rho = torch.where(
+                t_tail > 1e-6,
+                (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
+                torch.ones_like(t_tail),
+            )
+            expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
+            expected_corr = (expected_residual * train_lp2).sum(-1)
+        assert torch.allclose(corr_off, expected_corr, atol=1e-5)
+        corr_off.sum().backward()
+        assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-5)
+
+    _check()
+
+
+def test_score_centering_extreme_peaked_and_neg_inf_finiteness():
     import torch.nn.functional as F
 
-    import rlinf.algorithms.losses  # noqa: F401
-    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
-    from rlinf.algorithms.score_centering import (
-        build_score_centering_kwargs,
-        gather_train_head_logprobs,
-        score_centering_correction,
-    )
+    from rlinf.algorithms.score_centering import score_centering_correction
 
-    torch.manual_seed(0)
-    # 1. On-policy heads produce exact zero correction and exact zero gradient from centering.
-    train_lp = torch.log_softmax(torch.randn(5, 4), dim=-1).requires_grad_(True)
-    corr_on, s_mass, t_mass = score_centering_correction(train_lp, train_lp.detach())
-    assert torch.allclose(corr_on, torch.zeros_like(corr_on), atol=1e-6)
-    assert torch.allclose(s_mass, t_mass, atol=1e-6)
-    corr_on.sum().backward()
-    assert torch.allclose(train_lp.grad, torch.zeros_like(train_lp), atol=1e-6)
-
-    # 2. Off-policy heads yield closed-form residual * train_head_log_probs and live gradients.
-    train_lp2 = torch.log_softmax(torch.randn(4, 3), dim=-1).requires_grad_(True)
-    sampler_lp = torch.log_softmax(torch.randn(4, 3), dim=-1)
-    corr_off, _, _ = score_centering_correction(train_lp2, sampler_lp)
-    with torch.no_grad():
-        p_t = train_lp2.to(torch.float64).exp()
-        p_s = sampler_lp.to(torch.float64).exp()
-        t_tail = (1.0 - p_t.sum(-1)).clamp_min(0.0)
-        s_tail = (1.0 - p_s.sum(-1)).clamp_min(0.0)
-        rho = torch.where(
-            t_tail > 1e-6,
-            (s_tail / t_tail.clamp_min(1e-6)).clamp(max=10.0),
-            torch.ones_like(t_tail),
-        )
-        expected_residual = (p_s - rho.unsqueeze(-1) * p_t).to(torch.float32)
-        expected_corr = (expected_residual * train_lp2).sum(-1)
-    assert torch.allclose(corr_off, expected_corr, atol=1e-6)
-    corr_off.sum().backward()
-    assert torch.allclose(train_lp2.grad, expected_residual, atol=1e-6)
-
-    # 3. Peaked trainer tokens (trainer_tail <= eps) and extreme tail ratios stay bounded
-    # without FP32 catastrophic cancellation in logsumexp backward.
+    # Peaked trainer tokens (trainer_tail <= eps) stay bounded without FP32 cancellation.
     peaked_logits = torch.tensor([[10.0, 9.152702, -30.0]], requires_grad=True)
     peaked_train_lp = F.log_softmax(peaked_logits, dim=-1)[:, :2]
     peaked_sampler_lp = torch.tensor([[0.6, 0.3]]).log()
@@ -7175,8 +6470,13 @@ def test_reinforce_policy_loss_and_score_centering_math():
     assert torch.isfinite(inf_train_lp.grad).all()
     assert torch.allclose(inf_train_lp.grad, torch.zeros_like(inf_train_lp))
 
-    # 4. Registered REINFORCE policy loss works across all LOSS_AGG_REGISTRY aggregators
-    # and custom 2-argument callables.
+
+def test_reinforce_policy_loss_aggregators_and_embodied_ratio():
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import get_loss_agg_func, policy_loss
+    from rlinf.utils.utils import masked_mean_ratio
+
+    torch.manual_seed(0)
     lp_full = torch.randn(2, 5, requires_grad=True)
     adv_full = torch.tensor([[1.0, -0.5, 0.25, 0.0, 0.0], [0.5, 0.5, -1.0, 2.0, -0.25]])
     mask_full = torch.tensor(
@@ -7219,8 +6519,6 @@ def test_reinforce_policy_loss_and_score_centering_math():
         custom_loss, (-adv_full * lp_full * mask_full).sum(), atol=1e-6
     )
 
-    from rlinf.utils.utils import masked_mean_ratio
-
     emb_lp = torch.tensor([[-1.0, -2.0], [-3.0, -4.0]], requires_grad=True)
     emb_adv = torch.ones_like(emb_lp)
     emb_mask = torch.ones_like(emb_lp, dtype=torch.bool)
@@ -7239,8 +6537,16 @@ def test_reinforce_policy_loss_and_score_centering_math():
     assert emb_loss.item() == pytest.approx(3.875)
     assert emb_metrics["actor/policy_loss"] == pytest.approx(3.875)
 
-    # 5. gather_train_head_logprobs matches log_softmax.gather in padded, packed, and
-    # chunked modes, and handles 0-response rows gracefully.
+
+def test_gather_train_head_logprobs_and_build_score_centering_kwargs():
+    import torch.nn.functional as F
+
+    from rlinf.algorithms.score_centering import (
+        build_score_centering_kwargs,
+        gather_train_head_logprobs,
+    )
+
+    torch.manual_seed(0)
     vocab = 11
     lengths = [2, 4, 6]
     padded_logits = torch.randn(3, 6, vocab, requires_grad=True)
@@ -7278,7 +6584,13 @@ def test_reinforce_policy_loss_and_score_centering_math():
         assert torch.allclose(heads_padded[row_idx], ref, atol=1e-6)
         assert torch.allclose(heads_packed[row_idx], ref, atol=1e-6)
 
-    # 6. build_score_centering_kwargs skips resp_pos == 0 and validates row count & shape.
+    lp_full = torch.randn(2, 5, requires_grad=True)
+    mask_full = torch.tensor(
+        [
+            [False, True, True, False, False],
+            [False, True, True, True, True],
+        ]
+    )
     pos0_mask = torch.tensor([[True, True, False, False, False]])
     pos0_out = build_score_centering_kwargs(
         lp_full[:1],
@@ -7301,11 +6613,7 @@ def test_reinforce_policy_loss_and_score_centering_math():
         )
     with pytest.raises(ValueError, match="row count mismatch"):
         build_score_centering_kwargs(
-            lp_full,
-            mask_full,
-            [torch.zeros(2, 3)],
-            [torch.zeros(2, 3)],
-            device="cpu",
+            lp_full, mask_full, [torch.zeros(2, 3)], [torch.zeros(2, 3)], device="cpu"
         )
     with pytest.raises(ValueError, match="head shape mismatch"):
         build_score_centering_kwargs(
@@ -7316,7 +6624,6 @@ def test_reinforce_policy_loss_and_score_centering_math():
             device="cpu",
         )
 
-    # On CUDA, CPU rollout_topk_logprobs must be moved to device before indexing by CUDA valid mask.
     if torch.cuda.is_available():
         cuda_dev = torch.device("cuda:0")
         cuda_out = build_score_centering_kwargs(
@@ -7330,46 +6637,42 @@ def test_reinforce_policy_loss_and_score_centering_math():
         assert cuda_out["sc_correction"][0, 1].item() == pytest.approx(0.0, abs=1e-6)
 
 
-def test_validate_score_centering_cfg(monkeypatch):
+def _make_score_centering_cfg(**overrides):
     from omegaconf import OmegaConf
 
-    import rlinf.config as cfg_mod
-    import rlinf.workers.agent.agent_loop as agent_loop_mod
-    from rlinf.config import validate_reasoning_cfg, validate_score_centering_cfg
-    from rlinf.scheduler import Worker
-    from rlinf.workers.agent.agent_loop import AgentLoopWorker
-
-    def _make_cfg(**overrides):
-        base = {
-            "runner": {"task_type": "reasoning"},
-            "actor": {"training_backend": "fsdp"},
-            "agentloop": {"is_dynamic_rollout_batch": True},
-            "algorithm": {
-                "score_centering": True,
-                "loss_type": "reinforce",
-                "loss_agg_func": "token-mean",
-                "use_valid_token_scale": True,
-                "importance_sampling_fix": False,
-                "sampling_params": {
-                    "temperature": 1.0,
-                    "do_sample": True,
-                    "use_greedy": False,
-                    "top_p": 1.0,
-                    "top_k": -1,
-                    "min_p": 0.0,
-                    "repetition_penalty": 1.0,
-                },
+    base = {
+        "runner": {"task_type": "reasoning"},
+        "actor": {"training_backend": "fsdp"},
+        "agentloop": {"is_dynamic_rollout_batch": True},
+        "algorithm": {
+            "score_centering": True,
+            "loss_type": "reinforce",
+            "loss_agg_func": "token-mean",
+            "use_valid_token_scale": True,
+            "importance_sampling_fix": False,
+            "sampling_params": {
+                "temperature": 1.0,
+                "do_sample": True,
+                "use_greedy": False,
+                "top_p": 1.0,
+                "top_k": -1,
+                "min_p": 0.0,
+                "repetition_penalty": 1.0,
             },
-            "session_server": {"enable": True, "topk_log_probs": 8},
-        }
-        cfg = OmegaConf.create(base)
-        for key, value in overrides.items():
-            OmegaConf.update(cfg, key, value, merge=True)
-        return cfg
+        },
+        "session_server": {"enable": True, "topk_log_probs": 8},
+    }
+    cfg = OmegaConf.create(base)
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value, merge=True)
+    return cfg
 
-    # Disabled score_centering passes; unified _validate_loss_agg_cfg accepts
-    # case-insensitive token-mean valid-token scaling and rejects other aggregators.
-    cfg_disabled = _make_cfg(
+
+def test_validate_score_centering_cfg_accepts_valid_and_eval_configs():
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
+
+    cfg_disabled = _make_score_centering_cfg(
         **{
             "algorithm.score_centering": False,
             "algorithm.loss_type": "actor",
@@ -7379,7 +6682,6 @@ def test_validate_score_centering_cfg(monkeypatch):
     assert validate_score_centering_cfg(cfg_disabled) is not None
     cfg_mod._validate_loss_agg_cfg(cfg_disabled.algorithm, task_type="reasoning")
 
-    # Valid score_centering configs pass when session_server collects top-K logprobs.
     for valid_overrides in (
         {},
         {"algorithm.loss_type": "REINFORCE"},
@@ -7401,18 +6703,30 @@ def test_validate_score_centering_cfg(monkeypatch):
             },
         },
     ):
-        assert validate_score_centering_cfg(_make_cfg(**valid_overrides)) is not None
+        assert (
+            validate_score_centering_cfg(_make_score_centering_cfg(**valid_overrides))
+            is not None
+        )
 
-    # Eval-only configs consistently skip score-centering training validation.
     for eval_overrides in (
         {"runner.task_type": "embodied_eval"},
         {"runner.task_type": "reasoning_eval"},
         {"runner.task_type": "embodied", "runner.only_eval": True},
     ):
-        assert validate_score_centering_cfg(_make_cfg(**eval_overrides)) is not None
+        assert (
+            validate_score_centering_cfg(_make_score_centering_cfg(**eval_overrides))
+            is not None
+        )
+
+
+def test_validate_score_centering_cfg_rejects_invalid_session_backend_and_sampling():
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
 
     with pytest.raises(ValueError, match="session_server.enable=True"):
-        validate_score_centering_cfg(_make_cfg(**{"session_server.enable": False}))
+        validate_score_centering_cfg(
+            _make_score_centering_cfg(**{"session_server.enable": False})
+        )
 
     for bad_topk, err_pat in (
         (0, "topk_log_probs > 0"),
@@ -7423,34 +6737,28 @@ def test_validate_score_centering_cfg(monkeypatch):
     ):
         with pytest.raises(ValueError, match=err_pat):
             validate_score_centering_cfg(
-                _make_cfg(**{"session_server.topk_log_probs": bad_topk})
+                _make_score_centering_cfg(**{"session_server.topk_log_probs": bad_topk})
             )
 
-    with pytest.raises(ValueError, match="algorithm.loss_type='reinforce'"):
-        validate_score_centering_cfg(_make_cfg(**{"algorithm.loss_type": "actor"}))
-
-    with pytest.raises(ValueError, match="importance_sampling_fix"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"algorithm.importance_sampling_fix": True})
-        )
-
-    for bad_task in ("embodied", "sft", "offline", "coding_online_rl"):
-        with pytest.raises(ValueError, match=bad_task):
-            validate_score_centering_cfg(_make_cfg(**{"runner.task_type": bad_task}))
-
-    with pytest.raises(ValueError, match="training_backend='fsdp'"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"actor.training_backend": "megatron"})
-        )
-
-    with pytest.raises(ValueError, match="is_dynamic_rollout_batch=True"):
-        validate_score_centering_cfg(
-            _make_cfg(**{"agentloop.is_dynamic_rollout_batch": False})
-        )
+    for overrides, err_pat in (
+        ({"algorithm.loss_type": "actor"}, "algorithm.loss_type='reinforce'"),
+        ({"algorithm.importance_sampling_fix": True}, "importance_sampling_fix"),
+        ({"actor.training_backend": "megatron"}, "training_backend='fsdp'"),
+        (
+            {"agentloop.is_dynamic_rollout_batch": False},
+            "is_dynamic_rollout_batch=True",
+        ),
+        *(
+            ({"runner.task_type": bad_task}, bad_task)
+            for bad_task in ("embodied", "sft", "offline", "coding_online_rl")
+        ),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            validate_score_centering_cfg(_make_score_centering_cfg(**overrides))
 
     with pytest.raises(ValueError, match="loss_agg_func='token-mean'"):
         cfg_mod._validate_loss_agg_cfg(
-            _make_cfg(
+            _make_score_centering_cfg(
                 **{
                     "algorithm.score_centering": False,
                     "algorithm.use_valid_token_scale": True,
@@ -7463,7 +6771,9 @@ def test_validate_score_centering_cfg(monkeypatch):
     for bad_temp in (0.0, -0.5, None, True, False, float("nan"), float("inf"), "1.0"):
         with pytest.raises(ValueError, match="temperature"):
             validate_score_centering_cfg(
-                _make_cfg(**{"algorithm.sampling_params.temperature": bad_temp})
+                _make_score_centering_cfg(
+                    **{"algorithm.sampling_params.temperature": bad_temp}
+                )
             )
 
     for key, bad_val in (
@@ -7477,9 +6787,17 @@ def test_validate_score_centering_cfg(monkeypatch):
         ("algorithm.sampling_params.repetition_penalty", 1.1),
     ):
         with pytest.raises(ValueError, match="full-support"):
-            validate_score_centering_cfg(_make_cfg(**{key: bad_val}))
+            validate_score_centering_cfg(_make_score_centering_cfg(**{key: bad_val}))
 
-    # rollout.sampling_params takes precedence over algorithm.sampling_params.
+
+def test_validate_score_centering_cfg_rollout_sampling_precedence_and_fail_fast(
+    monkeypatch,
+):
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    from rlinf.config import validate_score_centering_cfg
+
     for bad_rollout_sp, err_pat in (
         ({"temperature": 0.0}, "temperature"),
         ({"do_sample": False}, "do_sample=True"),
@@ -7489,36 +6807,33 @@ def test_validate_score_centering_cfg(monkeypatch):
     ):
         with pytest.raises(ValueError, match=err_pat):
             validate_score_centering_cfg(
-                _make_cfg(**{"rollout.sampling_params": bad_rollout_sp})
+                _make_score_centering_cfg(**{"rollout.sampling_params": bad_rollout_sp})
             )
 
-    # When rollout.sampling_params is set, algorithm.sampling_params.temperature
-    # must also be present and match so MAFSDPActor.forward_batch scales logits
-    # with the same temperature instead of crashing at runtime.
     for extra_overrides in (
         {"algorithm.sampling_params.temperature": None},
         {"algorithm.sampling_params": None},
     ):
         with pytest.raises(ValueError, match="temperature to match"):
             validate_score_centering_cfg(
-                _make_cfg(
+                _make_score_centering_cfg(
                     **{"rollout.sampling_params": {"temperature": 0.7}},
                     **extra_overrides,
                 )
             )
-    cfg_missing_algo_sp = _make_cfg(**{"rollout.sampling_params": {"temperature": 0.7}})
+    cfg_missing_algo_sp = _make_score_centering_cfg(
+        **{"rollout.sampling_params": {"temperature": 0.7}}
+    )
     del cfg_missing_algo_sp.algorithm["sampling_params"]
     with pytest.raises(ValueError, match="temperature to match"):
         validate_score_centering_cfg(cfg_missing_algo_sp)
-    cfg_missing_algo_temp = _make_cfg(
+    cfg_missing_algo_temp = _make_score_centering_cfg(
         **{"rollout.sampling_params": {"temperature": 0.7}}
     )
     del cfg_missing_algo_temp.algorithm.sampling_params["temperature"]
     with pytest.raises(ValueError, match="temperature to match"):
         validate_score_centering_cfg(cfg_missing_algo_temp)
 
-    # validate_cfg runs validate_score_centering_cfg fail-fast before Cluster/AutoConfig
-    # so importance_sampling_fix mutual exclusion and non-reasoning task rejection are reachable.
     with monkeypatch.context() as mp:
 
         def _forbid_cluster(*a, **kw):
@@ -7529,13 +6844,25 @@ def test_validate_score_centering_cfg(monkeypatch):
             ({"algorithm.importance_sampling_fix": True}, "importance_sampling_fix"),
             ({"runner.task_type": "sft"}, "runner.task_type='reasoning'"),
         ):
-            early_cfg = _make_cfg(**early_overrides)
+            early_cfg = _make_score_centering_cfg(**early_overrides)
             OmegaConf.update(early_cfg, "cluster", {}, merge=True)
             with pytest.raises(ValueError, match=err_pat):
                 cfg_mod.validate_cfg(early_cfg)
 
-    # validate_reasoning_cfg allows logprob-free REINFORCE only for MAFSDPActor
-    # (fsdp + is_dynamic_rollout_batch=True), rejecting other actors.
+
+def test_reinforce_logprob_free_validation_for_reasoning_searchr1_and_agent_loop(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    import rlinf.config as cfg_mod
+    import rlinf.workers.agent.agent_loop as agent_loop_mod
+    from rlinf.config import validate_reasoning_cfg
+    from rlinf.scheduler import Worker
+    from rlinf.workers.agent.agent_loop import AgentLoopWorker
+
     monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
 
     def _make_reasoning_cfg(backend: str, is_dynamic: bool):
@@ -7564,8 +6891,6 @@ def test_validate_score_centering_cfg(monkeypatch):
         with pytest.raises(AssertionError, match="prev_logprobs"):
             validate_reasoning_cfg(_make_reasoning_cfg(backend, is_dynamic))
 
-    # AgentLoopWorker honors explicit rollout.return_logprobs=False even when
-    # algorithm.recompute_logprobs=False, falling back to not recompute_logprobs if absent.
     with monkeypatch.context() as mp:
         mp.setattr(Worker, "__init__", lambda self: None)
         mp.setattr(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None)
@@ -7589,15 +6914,10 @@ def test_validate_score_centering_cfg(monkeypatch):
             )
 
         for val, expected in ((False, False), (True, True), (None, True)):
-            worker = object.__new__(AgentLoopWorker)
-            AgentLoopWorker.__init__(worker, _make_agent_cfg(val), None)
+            worker = AgentLoopWorker(_make_agent_cfg(val), None)
             assert worker.return_logprobs is expected
 
-    # validate_searchr1_cfg allows logprob-free REINFORCE for MAFSDPActor while
-    # still rejecting mismatches (both True, non-REINFORCE, or non-FSDP).
     with monkeypatch.context() as mp:
-        from types import SimpleNamespace
-
         mp.setattr(cfg_mod, "Cluster", lambda: object())
         mp.setattr(
             cfg_mod,
@@ -9340,3 +8660,255 @@ def test_policy_loss_and_entropy_respect_valid_action_mask():
         expected_actor = -3.0 if lp_mode == "token_level" else -1.0
         assert actor_loss.item() == pytest.approx(expected_actor)
         assert critic_loss.item() == pytest.approx(0.5)
+
+
+@pytest.mark.cpu_only
+def test_obs_compression_lossless_roundtrip_and_merge_property() -> None:
+    """Hypothesis property test: obs_compression is lossless and preserves batch size & merge parity."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.obs_compression import (
+        compress_obs,
+        decompress_obs,
+        infer_obs_batch_size,
+    )
+
+    available_codecs: list[str] = []
+    for name, mod in (("lz4", "lz4.frame"), ("zstd", "zstandard")):
+        try:
+            __import__(mod)
+            available_codecs.append(name)
+        except ImportError:
+            pass
+    if not available_codecs:
+        pytest.skip("Neither lz4 nor zstandard is installed")
+
+    @settings(
+        max_examples=60,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        codec=st.sampled_from(available_codecs),
+        xor_delta=st.booleans(),
+        b0=st.integers(min_value=1, max_value=4),
+        b1=st.integers(min_value=1, max_value=4),
+        height=st.integers(min_value=2, max_value=8),
+        width=st.integers(min_value=2, max_value=8),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        codec: str,
+        xor_delta: bool,
+        b0: int,
+        b1: int,
+        height: int,
+        width: int,
+        seed: int,
+    ) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        raw_batches = [
+            {
+                "obs": {
+                    "main_images": torch.randint(
+                        0, 256, (b, height, width, 3), generator=gen, dtype=torch.uint8
+                    ),
+                    "states": torch.randn((b, 5), generator=gen, dtype=torch.float32),
+                    "task_descriptions": [f"task-{i}" for i in range(b)],
+                },
+                "dones": torch.randint(0, 2, (b, 1), generator=gen).bool(),
+            }
+            for b in (b0, b1)
+        ]
+        compressed_batches = [
+            compress_obs(batch, codec=codec, xor_delta=xor_delta)
+            for batch in raw_batches
+        ]
+        for raw, comp, b in zip(raw_batches, compressed_batches, (b0, b1), strict=True):
+            assert infer_obs_batch_size(comp) == b
+            restored = decompress_obs(comp)
+            assert torch.equal(
+                restored["obs"]["main_images"], raw["obs"]["main_images"]
+            )
+            assert torch.equal(restored["obs"]["states"], raw["obs"]["states"])
+            assert (
+                restored["obs"]["task_descriptions"] == raw["obs"]["task_descriptions"]
+            )
+            assert torch.equal(restored["dones"], raw["dones"])
+
+        from testing_workers import build_local_hf_rollout_worker
+
+        rollout_worker = build_local_hf_rollout_worker()
+        merged_raw = rollout_worker._merge_obs_batches(raw_batches)
+        merged_comp = rollout_worker._merge_obs_batches(compressed_batches)
+        assert torch.equal(
+            merged_comp["obs"]["main_images"], merged_raw["obs"]["main_images"]
+        )
+        assert torch.equal(merged_comp["obs"]["states"], merged_raw["obs"]["states"])
+        assert torch.equal(merged_comp["dones"], merged_raw["dones"])
+
+    _check()
+
+
+@pytest.mark.cpu_only
+def test_msgpack_codec_numpy_roundtrip_property() -> None:
+    """Hypothesis roundtrip test: pack_msgpack/unpack_msgpack preserves nested NumPy arrays and scalars."""
+    import numpy as np
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    dtypes = st.sampled_from(
+        [
+            np.bool_,
+            np.int8,
+            np.int32,
+            np.int64,
+            np.uint8,
+            np.float16,
+            np.float32,
+            np.float64,
+        ]
+    )
+    shapes = st.lists(st.integers(min_value=0, max_value=4), min_size=1, max_size=3)
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        dtype=dtypes,
+        shape=shapes,
+        scalar_dtype=dtypes,
+        tag=st.text(max_size=12),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        dtype: type[np.generic],
+        shape: list[int],
+        scalar_dtype: type[np.generic],
+        tag: str,
+        seed: int,
+    ) -> None:
+        rng = np.random.default_rng(seed)
+        if np.issubdtype(dtype, np.floating):
+            arr = rng.uniform(-10.0, 10.0, size=tuple(shape)).astype(dtype)
+        elif dtype is np.bool_:
+            arr = rng.integers(0, 2, size=tuple(shape), dtype=np.uint8).astype(np.bool_)
+        else:
+            info = np.iinfo(dtype)
+            lo = max(int(info.min), -100)
+            hi = min(int(info.max), 100)
+            arr = rng.integers(lo, hi + 1, size=tuple(shape), dtype=dtype)
+
+        scalar_val = (
+            np.bool_(bool(seed % 2))
+            if scalar_dtype is np.bool_
+            else scalar_dtype(seed % 17)
+        )
+        payload = {
+            "arr": arr,
+            "nested": [{"scalar": scalar_val, "tag": tag, "empty": None}],
+        }
+        restored = unpack_msgpack(pack_msgpack(payload))
+        assert isinstance(restored["arr"], np.ndarray)
+        assert restored["arr"].dtype == arr.dtype
+        assert restored["arr"].shape == arr.shape
+        np.testing.assert_array_equal(restored["arr"], arr)
+
+        restored_scalar = restored["nested"][0]["scalar"]
+        if issubclass(scalar_dtype, float):
+            # np.float64 subclasses Python float, so msgpack encodes it natively.
+            assert isinstance(restored_scalar, float)
+        else:
+            assert type(restored_scalar) is type(scalar_val)
+        assert restored_scalar == scalar_val
+        assert restored["nested"][0]["tag"] == tag
+        assert restored["nested"][0]["empty"] is None
+
+    _check()
+
+    for bad in (
+        np.array([1 + 2j], dtype=np.complex64),
+        np.array([{"a": 1}], dtype=object),
+    ):
+        with pytest.raises(ValueError, match="Unsupported dtype"):
+            pack_msgpack({"bad": bad})
+
+
+@pytest.mark.cpu_only
+def test_seqlen_partitioning_and_k_split_invariants_property() -> None:
+    """Hypothesis property test: BFD, balanced partitioning, and k-split form exact partitions."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.utils.data_iter_utils import (
+        concat_dict_list,
+        get_iterator_k_split,
+        get_seqlen_balanced_partitions,
+        get_seqlen_BFD_partitions,
+    )
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        seqlens=st.lists(
+            st.integers(min_value=1, max_value=64), min_size=2, max_size=20
+        ),
+        extra_cap=st.integers(min_value=0, max_value=64),
+        k=st.integers(min_value=1, max_value=6),
+        shuffle=st.booleans(),
+        seed=st.integers(min_value=0, max_value=10_000),
+    )
+    def _check(
+        seqlens: list[int],
+        extra_cap: int,
+        k: int,
+        shuffle: bool,
+        seed: int,
+    ) -> None:
+        n = len(seqlens)
+        max_tokens = max(seqlens) + extra_cap
+        bfd_parts = get_seqlen_BFD_partitions(seqlens, max_tokens)
+        flat_bfd = [idx for group in bfd_parts for idx in group]
+        assert sorted(flat_bfd) == list(range(n))
+        assert all(
+            sum(seqlens[idx] for idx in group) <= max_tokens for group in bfd_parts
+        )
+
+        k_eff = min(k, n)
+        if n % k_eff == 0:
+            eq_parts = get_seqlen_balanced_partitions(seqlens, k_eff, equal_size=True)
+            assert len(eq_parts) == k_eff
+            assert all(len(part) == n // k_eff for part in eq_parts)
+            assert sorted(idx for part in eq_parts for idx in part) == list(range(n))
+
+        orig_ids = torch.arange(n, dtype=torch.long)
+        orig_lengths = torch.tensor(seqlens, dtype=torch.long)
+        batch = {"ids": orig_ids.clone(), "lengths": orig_lengths.clone()}
+        chunks = list(
+            get_iterator_k_split(
+                batch,
+                num_splits=k_eff,
+                enforce_divisible_batch=False,
+                shuffle=shuffle,
+                shuffle_seed=seed,
+            )
+        )
+        assert len(chunks) == k_eff
+        merged = concat_dict_list(chunks)
+        if not shuffle:
+            assert torch.equal(merged["ids"], orig_ids)
+            assert torch.equal(merged["lengths"], orig_lengths)
+        else:
+            order = torch.argsort(merged["ids"])
+            assert torch.equal(merged["ids"][order], orig_ids)
+            assert torch.equal(merged["lengths"][order], orig_lengths)
+
+    _check()

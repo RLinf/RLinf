@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 import pytest
 from omegaconf import OmegaConf
 
-from rlinf.utils.runner_utils import CheckpointManager, cleanup_old_checkpoints
+from rlinf.utils.runner_utils import cleanup_old_checkpoints
 
 
 def _make_step_dir(ckpt_root: Path, step: int) -> Path:
@@ -103,11 +103,9 @@ def test_cleanup_missing_directory_is_noop(tmp_path: Path):
 
 
 def test_sft_runner_save_checkpoint_preserves_best_model_and_prunes(tmp_path: Path):
-    from rlinf.runners.sft_runner import SFTRunner
+    from testing_workers import build_local_sft_runner
 
-    runner = SFTRunner.__new__(SFTRunner)
-    runner.early_stop = None
-    runner.cfg = OmegaConf.create(
+    cfg = OmegaConf.create(
         {
             "runner": {
                 "logger": {
@@ -115,6 +113,8 @@ def test_sft_runner_save_checkpoint_preserves_best_model_and_prunes(tmp_path: Pa
                     "experiment_name": "sft_exp",
                 },
                 "max_ckpt_to_keep": 2,
+                "max_epochs": 1,
+                "max_steps": 100,
             }
         }
     )
@@ -126,8 +126,10 @@ def test_sft_runner_save_checkpoint_preserves_best_model_and_prunes(tmp_path: Pa
         handle.wait.return_value = None
         return handle
 
-    runner.actor = MagicMock()
-    runner.actor.save_checkpoint.side_effect = _fake_actor_save
+    actor = MagicMock()
+    actor.get_max_steps_per_epoch.return_value.wait.return_value = [100]
+    actor.save_checkpoint.side_effect = _fake_actor_save
+    runner = build_local_sft_runner(cfg, actor=actor)
 
     ckpt_root = tmp_path / "sft_exp" / "checkpoints"
     runner.global_step = 10
@@ -161,19 +163,7 @@ def test_validate_cfg_rejects_invalid_max_ckpt_to_keep(bad_value):
 
 def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: Path):
     pytest.importorskip("pandas")
-    from rlinf.runners.async_agent_runner import AsyncAgentRunner
-
-    runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
-    runner._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=2)
-    runner.cfg = OmegaConf.create(
-        {
-            "runner": {
-                "output_dir": str(tmp_path),
-                "experiment_name": "exp",
-                "max_ckpt_to_keep": 2,
-            }
-        }
-    )
+    from testing_workers import build_local_async_agent_runner
 
     def _fake_actor_save(path: str, step: int, is_temporary: bool = False):
         os.makedirs(path, exist_ok=True)
@@ -188,10 +178,21 @@ def test_async_agent_runner_save_checkpoint_prunes_only_after_success(tmp_path: 
         handle.wait.return_value = None
         return handle
 
-    runner.actor = MagicMock()
-    runner.actor.save_checkpoint.side_effect = _fake_actor_save
-    runner.rollout_buffer = MagicMock()
-    runner.rollout_buffer.save_checkpoint.side_effect = _fake_buffer_save
+    actor = MagicMock()
+    actor.save_checkpoint.side_effect = _fake_actor_save
+    rollout_buffer = MagicMock()
+    rollout_buffer.save_checkpoint.side_effect = _fake_buffer_save
+    runner = build_local_async_agent_runner(
+        {
+            "runner": {
+                "output_dir": str(tmp_path),
+                "experiment_name": "exp",
+                "max_ckpt_to_keep": 2,
+            }
+        },
+        actor=actor,
+        rollout_buffer=rollout_buffer,
+    )
 
     ckpt_root = tmp_path / "exp" / "checkpoints"
     for step in (2, 4, 6):

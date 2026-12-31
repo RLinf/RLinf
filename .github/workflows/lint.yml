@@ -42,3 +42,34 @@ jobs:
       run: |
         python3 -m pip install --quiet docutils
         python3 .agents/skills/docs/check.py --no-build --base "origin/${BASE_REF}"
+
+  code-lint:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        fetch-depth: 0
+    - name: Check for code changes
+      id: code-changed
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1 || git fetch --no-tags origin "${BASE_REF}"
+        if [ -z "$(git diff --name-only "origin/${BASE_REF}...HEAD" -- rlinf/ examples/ tests/ toolkits/ evaluations/ ray_utils/ .github/ '*.py' '*.yaml' pyproject.toml)" ]; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "No code/test files changed; skipping code lint."
+        else
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/setup-python@v5
+      if: steps.code-changed.outputs.changed == 'true'
+      with:
+        python-version: "3.12"
+    - name: Run code guardrails
+      if: steps.code-changed.outputs.changed == 'true'
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        python3 -m pip install --quiet pyyaml
+        python3 .agents/skills/code/check.py --no-pre-commit --base "origin/${BASE_REF}"

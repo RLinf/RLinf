@@ -42,6 +42,8 @@ from testing_workers import (
     FlakeyCollectiveSender,
     MultiFuncPartialFailureWorker,
     SlowWorker,
+    make_idle_func_result,
+    make_local_rendezvous,
 )
 
 from rlinf.scheduler import (
@@ -62,12 +64,25 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.connection import ConnectionWorkQueue
-from rlinf.scheduler.worker.worker import _TrackedRLock
+from rlinf.scheduler.manager.worker_manager import WorkerManager
 from rlinf.scheduler.worker.worker_group import (
     WorkerGroupFunc,
     WorkerGroupFuncExecutionError,
     WorkerGroupFuncResult,
 )
+
+
+def _wait_until(predicate, timeout: float = 2.0, poll_interval: float = 0.005) -> bool:
+    """Wait until ``predicate()`` returns truthy without using ``time.sleep``."""
+    waiter = threading.Event()
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        waiter.wait(min(poll_interval, remaining))
+    return True
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -2655,62 +2670,279 @@ class TestWorkerGroupAutoRecovery:
         """Fan-out reaches every inflight call, so a call that already has an
         un-consumed replay queued for a rank must not re-spend budget, overwrite
         the queued ref, or dispatch a duplicate when reached again."""
-        group = self._make_group()
-        worker = mock.Mock()
-        group._workers = [group.WorkerRank(worker=worker, rank=0)]
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        with mock.patch.object(
-            WorkerGroupFuncResult, "_wait_for_results", lambda self: None
-        ):
-            result = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, -1, -1
-            )
-            # Rank 0 failed and already has an un-consumed replay ref queued.
-            existing_ref = object()
-            result._failed_ranks.add(0)
-            result._pending_replay_refs[0] = existing_ref
-            result._restart_counts[0] = 1
-            result._func_retry_counts[0] = 1
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "idempotent_queue_grp"
+        res = make_idle_func_result(
+            wg,
+            {0: "init-0"},
+            "step",
+            "Worker",
+            [0],
+            max_restarts=-1,
+            max_func_retries=-1,
+        )
+        existing_ref = object()
+        res._failed_ranks.add(0)
+        res._pending_replay_refs[0] = existing_ref
+        res._restart_counts[0] = 1
+        res._func_retry_counts[0] = 1
+        dispatched: list[list[int]] = []
+        res._schedule_on_ranks = lambda ranks: (dispatched.append(list(ranks)) or {})
 
-            # A fan-out cycle triggered by another call reaches this result.
-            result._begin_recovery_attempt([0])
-            result._schedule_replay_on_recovered_ranks([0])
-
-            assert result._pending_replay_refs[0] is existing_ref
-            assert result._restart_counts[0] == 1
-            assert result._func_retry_counts[0] == 1
-            worker.do_work.remote.assert_not_called()
-            assert result._still_needs_recovery(0) is False
+        res._begin_recovery_attempt([0])
+        res._schedule_replay_on_recovered_ranks([0])
+        assert dispatched == []
+        assert res._pending_replay_refs[0] is existing_ref
+        assert res._restart_counts[0] == 1
+        assert res._func_retry_counts[0] == 1
+        assert res._still_needs_recovery(0) is False
 
     def test_mark_terminal_keeps_recoverable_rank_owed(self):
-        """A rank a cycle could not recover but still has budget must stay owed.
+        """A rank a cycle could not recover but still has budget must stay owed."""
+        from rlinf.scheduler.worker.worker_group import WorkerGroup
 
-        Regression: ``_mark_ranks_terminal_if_exhausted`` used to discard the
-        rank from ``_ranks_waiting_for_replay`` before the budget check, dropping
-        it from recovery while the consumer still awaited it (permanent stall).
-        """
-        group = self._make_group()
-        with mock.patch.object(
-            WorkerGroupFuncResult, "_wait_for_results", lambda self: None
-        ):
-            # Unlimited budget: the rank stays owed for a later cycle.
-            recoverable = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, -1, -1
-            )
-            recoverable._ranks_waiting_for_replay = {0}
-            recoverable._mark_ranks_terminal_if_exhausted([0])
-            assert 0 in recoverable._ranks_waiting_for_replay
-            assert 0 not in recoverable._terminal_ranks
+        wg = WorkerGroup(Worker, (), {})
+        wg._worker_group_name = "keep_owed_grp"
+        recoverable = make_idle_func_result(
+            wg, {}, "step", "Worker", [0], max_restarts=-1, max_func_retries=-1
+        )
+        recoverable._mark_ranks_terminal_if_exhausted([0])
+        assert 0 in recoverable._ranks_waiting_for_replay
+        assert 0 not in recoverable._terminal_ranks
 
-            # Exhausted budget: the rank goes terminal and leaves the waiting set.
-            exhausted = WorkerGroupFuncResult(
-                group, {}, "do_work", "EchoWorker", [0], (), {}, 1, 1
+        exhausted = make_idle_func_result(
+            wg, {}, "step", "Worker", [0], max_restarts=1, max_func_retries=1
+        )
+        exhausted._restart_counts[0] = 1
+        exhausted._mark_ranks_terminal_if_exhausted([0])
+        assert 0 not in exhausted._ranks_waiting_for_replay
+        assert 0 in exhausted._terminal_ranks
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("max_restarts", "max_func_retries"),
+    [(0, 0), (0, 1), (1, 0), (1, 1), (2, 1), (1, 3), (-1, -1)],
+)
+def test_call_recovery_state_machine(max_restarts: int, max_func_retries: int) -> None:
+    """Hypothesis stateful model verifying WorkerGroupFuncResult recovery invariants."""
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.worker.worker_group import WorkerGroup
+
+    ranks_all = (0, 1, 2)
+
+    class _CallRecoveryMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wg = WorkerGroup(Worker, (), {})
+            self.wg._worker_group_name = "recovery_state_machine"
+            self.res = make_idle_func_result(
+                self.wg,
+                {0: "init-0", 1: "init-1"},  # rank 2 starts missing/waiting
+                "step",
+                "Worker",
+                list(ranks_all),
+                max_restarts=max_restarts,
+                max_func_retries=max_func_retries,
             )
-            exhausted._ranks_waiting_for_replay = {0}
-            exhausted._restart_counts[0] = 1  # the only restart is spent
-            exhausted._mark_ranks_terminal_if_exhausted([0])
-            assert 0 not in exhausted._ranks_waiting_for_replay
-            assert 0 in exhausted._terminal_ranks
+            self.unresolved: set[int] = {2} if self.res._recovery_enabled() else set()
+            self.executing: set[int] = {0, 1}
+            self.ref_seq: int = 0
+            self.ever_resolved: set[int] = set()
+            self.ever_terminal: set[int] = set()
+            self.ever_cancelled: set[int] = set()
+
+        @rule(rank=st.sampled_from(ranks_all), group_shut_down=st.booleans())
+        def fail_executing_rank(self, rank: int, group_shut_down: bool) -> None:
+            if rank not in self.executing:
+                return
+            self.executing.remove(rank)
+            with self.res._state_lock:
+                if self.res._recovery_enabled():
+                    if (
+                        rank in self.res._pending_replay_refs
+                        or rank in self.res._terminal_ranks
+                    ):
+                        return
+                    if rank in self.res._cancelled_ranks or group_shut_down:
+                        self.res._terminal_ranks.add(rank)
+                        self.ever_terminal.add(rank)
+                    else:
+                        self.res._failed_ranks.add(rank)
+                        self.unresolved.add(rank)
+                else:
+                    self.res._failed_ranks.add(rank)
+                    self.res._terminal_ranks.add(rank)
+                    self.ever_terminal.add(rank)
+
+        @rule(rank=st.sampled_from(ranks_all))
+        def resolve_executing_rank(self, rank: int) -> None:
+            if rank not in self.executing:
+                return
+            self.executing.remove(rank)
+            with self.res._state_lock:
+                self.res._resolved_ranks.add(rank)
+                self.res._failed_ranks.discard(rank)
+            self.ever_resolved.add(rank)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            ),
+            charge_restart=st.booleans(),
+        )
+        def begin_recovery(self, ranks: list[int], charge_restart: bool) -> None:
+            prev_restarts = dict(self.res._restart_counts)
+            prev_refs = dict(self.res._pending_replay_refs)
+            self.res._begin_recovery_attempt(ranks, charge_restart=charge_restart)
+            if not charge_restart:
+                assert self.res._restart_counts == prev_restarts
+            for r in ranks:
+                if self.res._restart_counts[r] > prev_restarts[r]:
+                    assert self.res._restart_counts[r] == prev_restarts[r] + 1
+                    assert r not in prev_refs
+                    assert r not in self.ever_resolved
+                    assert r not in self.ever_terminal
+                    assert r not in self.ever_cancelled
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            ),
+            cancel_mid_schedule=st.booleans(),
+            drop_second=st.booleans(),
+        )
+        def claim_and_commit_replays(
+            self,
+            ranks: list[int],
+            cancel_mid_schedule: bool,
+            drop_second: bool,
+        ) -> None:
+            prev_retries = dict(self.res._func_retry_counts)
+            prev_terminal = set(self.res._terminal_ranks)
+
+            def _sched(claimed: list[int]) -> dict[int, str]:
+                assert len(claimed) == len(set(claimed))
+                for r in claimed:
+                    assert r not in self.res._ranks_waiting_for_replay
+                    assert r not in self.res._pending_replay_refs
+                if cancel_mid_schedule and claimed:
+                    self.res._mark_ranks_terminal_forced([claimed[0]])
+                    self.ever_cancelled.add(claimed[0])
+                replay_refs: dict[int, str] = {}
+                for idx, r in enumerate(claimed):
+                    if drop_second and idx == 1:
+                        continue
+                    self.ref_seq += 1
+                    replay_refs[r] = f"ref-{self.ref_seq}"
+                return replay_refs
+
+            self.res._schedule_on_ranks = _sched
+            self.res._schedule_replay_on_recovered_ranks(ranks)
+            self.ever_terminal.update(self.res._terminal_ranks - prev_terminal)
+            for r in ranks:
+                if self.res._func_retry_counts[r] > prev_retries[r]:
+                    assert self.res._func_retry_counts[r] == prev_retries[r] + 1
+                    assert r not in self.ever_cancelled
+                    assert r not in self.ever_resolved
+                    assert r not in self.ever_terminal
+                    assert r in self.res._pending_replay_refs
+
+        @rule()
+        def consume_decisions(self) -> None:
+            if not self.unresolved:
+                return
+            with self.res._state_lock:
+                refs = {
+                    r: self.res._pending_replay_refs.pop(r)
+                    for r in sorted(self.unresolved)
+                    if r in self.res._pending_replay_refs
+                }
+                term = [
+                    r for r in sorted(self.unresolved) if r in self.res._terminal_ranks
+                ]
+            for r in term:
+                self.unresolved.discard(r)
+                self.ever_terminal.add(r)
+            for r in refs:
+                self.unresolved.discard(r)
+                self.executing.add(r)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            )
+        )
+        def mark_exhausted(self, ranks: list[int]) -> None:
+            prev_terminal = set(self.res._terminal_ranks)
+            self.res._mark_ranks_terminal_if_exhausted(ranks)
+            newly = self.res._terminal_ranks - prev_terminal
+            for r in newly:
+                assert r not in self.executing
+                assert r not in self.ever_resolved
+                assert not self.res._can_attempt_recovery(r)
+            self.ever_terminal.update(newly)
+
+        @rule(
+            ranks=st.lists(
+                st.sampled_from(ranks_all), min_size=1, max_size=3, unique=True
+            )
+        )
+        def force_cancel(self, ranks: list[int]) -> None:
+            prev_terminal = set(self.res._terminal_ranks)
+            self.res._mark_ranks_terminal_forced(ranks)
+            for r in ranks:
+                if r not in self.ever_resolved:
+                    self.ever_cancelled.add(r)
+            self.ever_terminal.update(self.res._terminal_ranks - prev_terminal)
+
+        @invariant()
+        def check_recovery_invariants(self) -> None:
+            s = self.res
+            # 1. Resolved and terminal are strictly disjoint and monotonic.
+            assert not (s._resolved_ranks & s._terminal_ranks)
+            assert self.ever_resolved == s._resolved_ranks
+            assert self.ever_terminal.issubset(s._terminal_ranks)
+
+            # 2. Budget conservation.
+            for r in ranks_all:
+                if max_restarts >= 0:
+                    assert s._restart_counts[r] <= max_restarts
+                if max_func_retries >= 0:
+                    assert s._func_retry_counts[r] <= max_func_retries
+
+            # 3. Resolved ranks never sit in failed/waiting/pending sets.
+            assert not (s._resolved_ranks & s._failed_ranks)
+            assert not (s._resolved_ranks & s._ranks_waiting_for_replay)
+            assert not (s._resolved_ranks & set(s._pending_replay_refs))
+
+            # 4. Terminal ranks never sit in waiting/pending sets.
+            assert not (s._terminal_ranks & s._ranks_waiting_for_replay)
+            assert not (s._terminal_ranks & set(s._pending_replay_refs))
+
+            # 5. Cancelled ranks cannot attempt recovery.
+            for r in s._cancelled_ranks:
+                assert s._can_attempt_recovery(r) is False
+
+    run_state_machine_as_test(
+        _CallRecoveryMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
 
 
 class TestConnectionWorkQueueShutdown:
@@ -2761,7 +2993,7 @@ class TestConnectionWorkQueueShutdown:
         shutdown_thread = threading.Thread(target=do_shutdown, daemon=True)
         shutdown_thread.start()
 
-        time.sleep(0.1)
+        assert _wait_until(lambda: wq.shutting_down, timeout=2.0)
         can_finish.set()
         shutdown_thread.join(timeout=5)
 
@@ -2826,7 +3058,6 @@ class TestConnectionWorkQueueShutdown:
         with pytest.raises(TransportError, match="shutting down"):
             wq.enqueue(work, comm_id=0)
 
-        time.sleep(0.1)
         assert result_holder.get("ran") is not True
         assert wq._work_queue.empty()
 
@@ -2834,18 +3065,22 @@ class TestConnectionWorkQueueShutdown:
         """discard_and_shutdown returns False if work doesn't complete in time."""
         wq = self._make_queue()
         started = threading.Event()
+        release = threading.Event()
 
         def hang_work(*_args, **_kwargs):
             started.set()
-            time.sleep(10)
+            release.wait(timeout=5.0)
 
         work = AsyncFuncWork(hang_work)
         wq.enqueue(work, comm_id=0)
         started.wait(timeout=2)
 
-        shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=0.2)
-        assert shutdown_complete is False
-        assert replay_items == []
+        try:
+            shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=0.2)
+            assert shutdown_complete is False
+            assert replay_items == []
+        finally:
+            release.set()
 
     def test_shutdown_returns_pending_work_for_replay(self):
         """Queued work items are returned in comm_id order for replay."""
@@ -2872,7 +3107,7 @@ class TestConnectionWorkQueueShutdown:
 
         shutdown_thread = threading.Thread(target=do_shutdown, daemon=True)
         shutdown_thread.start()
-        time.sleep(0.05)
+        assert _wait_until(lambda: wq.shutting_down, timeout=2.0)
         can_finish.set()
         shutdown_thread.join(timeout=5)
 
@@ -2883,11 +3118,10 @@ class TestConnectionWorkQueueShutdown:
     def test_shutdown_interrupts_retrying_work_for_replay(self):
         """Retrying in-flight work is returned for replay when shutdown starts."""
         wq = self._make_queue()
-        attempt_count = 0
+        attempted = threading.Event()
 
         def retrying_work():
-            nonlocal attempt_count
-            attempt_count += 1
+            attempted.set()
             raise RuntimeError("retry me")
 
         work = AsyncFuncWork(
@@ -2898,9 +3132,7 @@ class TestConnectionWorkQueueShutdown:
         )
         wq.enqueue(work, comm_id=4)
 
-        timeout = time.time() + 2
-        while attempt_count == 0 and time.time() < timeout:
-            time.sleep(0.01)
+        assert attempted.wait(timeout=2.0)
 
         shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=5.0)
         assert shutdown_complete is True
@@ -3046,19 +3278,17 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_concurrent_death_notification_and_send(self):
         """on_concerned_worker_death and send are serialized via _comm_lock."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
+        from testing_workers import build_local_worker
+
         dead_addr = WorkerAddress("peer", 1)
         conn = mock.Mock()
         conn._worker_addresses = [dead_addr]
         conn._spec = None
         conn.get_child_sub_groups.return_value = []
-        worker._rendezvous = mock.Mock()
-        worker._rendezvous._name_conn_map = {"cg-peer": conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        rendezvous = mock.Mock()
+        rendezvous._name_conn_map = {"cg-peer": conn}
+        rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
+        worker = build_local_worker(group_name="self", rank=0, rendezvous=rendezvous)
         worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
 
@@ -3069,7 +3299,10 @@ class TestConnectionRaceGuardsDuringScaling:
             return_value=conn_manager,
         )
 
+        notify_started = threading.Event()
+
         def notify_death():
+            notify_started.set()
             try:
                 worker.on_concerned_worker_death(dead_addr)
             finally:
@@ -3080,10 +3313,10 @@ class TestConnectionRaceGuardsDuringScaling:
         try:
             t = threading.Thread(target=notify_death, daemon=True)
             t.start()
-            time.sleep(0.05)
-            # Death notification should be blocked
+            assert notify_started.wait(timeout=2.0)
+            # Death notification should remain blocked while _comm_lock is held.
+            assert not death_finished.wait(timeout=0.05)
             conn_manager.unregister_connection.assert_not_called()
-            assert not death_finished.is_set()
         finally:
             worker._comm_lock.release()
 
@@ -3099,12 +3332,9 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_rebuild_retries_after_failure(self):
         """_run_connection_op_with_retry retries until the op succeeds."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="self", rank=0)
         worker.log_warning = mock.Mock()
 
         addrs = [WorkerAddress("self", 0), WorkerAddress("peer", 1)]
@@ -3125,17 +3355,15 @@ class TestConnectionRaceGuardsDuringScaling:
 
     def test_rebuild_waits_for_comm_lock_between_retries(self):
         """Retries wait for the comm lock instead of racing a reset path."""
-        worker = object.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(group_name="self", rank=0)
         worker.log_warning = mock.Mock()
 
         addrs = [WorkerAddress("self", 0), WorkerAddress("peer", 1)]
         first_failure = threading.Event()
         reset_holds_lock = threading.Event()
+        release_reset = threading.Event()
         done = threading.Event()
         call_count = 0
 
@@ -3152,7 +3380,7 @@ class TestConnectionRaceGuardsDuringScaling:
             first_failure.wait(timeout=2)
             with worker._comm_lock:
                 reset_holds_lock.set()
-                time.sleep(0.1)
+                release_reset.wait(timeout=2.0)
 
         reset_thread = threading.Thread(target=simulated_reset, daemon=True)
         reset_thread.start()
@@ -3165,10 +3393,12 @@ class TestConnectionRaceGuardsDuringScaling:
         op_thread = threading.Thread(target=run_op, daemon=True)
         op_thread.start()
 
-        assert first_failure.wait(timeout=2)
-        assert reset_holds_lock.wait(timeout=2)
-        time.sleep(0.05)
-        assert not done.is_set()
+        try:
+            assert first_failure.wait(timeout=2)
+            assert reset_holds_lock.wait(timeout=2)
+            assert not done.wait(timeout=0.05)
+        finally:
+            release_reset.set()
 
         op_thread.join(timeout=2)
         reset_thread.join(timeout=2)
@@ -3323,13 +3553,14 @@ class TestConnectionResetAndReuse:
         def track_work(*_a, **_kw):
             results.append(True)
 
+        works = []
         for wq in conn._send_work_queues:
             work = AsyncFuncWork(track_work)
+            works.append(work)
             wq.enqueue(work, comm_id=0)
 
-        timeout = time.time() + 2
-        while len(results) < len(conn._send_work_queues) and time.time() < timeout:
-            time.sleep(0.01)
+        for work in works:
+            work.wait()
 
         assert len(results) == len(conn._send_work_queues)
 
@@ -3368,19 +3599,19 @@ class TestConnectionResetAndReuse:
 
         first_queue.enqueue(AsyncFuncWork(blocker), comm_id=6)
         assert started.wait(timeout=2.0)
-        pending_work = AsyncFuncWork(lambda: replayed.append(True))
+        replayed_event = threading.Event()
+        pending_work = AsyncFuncWork(
+            lambda: (replayed.append(True), replayed_event.set())
+        )
         first_queue.enqueue(pending_work, comm_id=7)
 
         t = threading.Thread(target=conn.reset_on_failure, daemon=True)
         t.start()
-        time.sleep(0.05)
+        assert _wait_until(lambda: first_queue.shutting_down, timeout=2.0)
         release.set()
         t.join(timeout=5.0)
 
-        timeout = time.time() + 2
-        while not replayed and time.time() < timeout:
-            time.sleep(0.01)
-
+        assert replayed_event.wait(timeout=2.0)
         assert replayed == [True]
 
 
@@ -3390,10 +3621,12 @@ class TestRendezvousCacheInvalidation:
     def test_reset_local_connection_keeps_cache_entry(self):
         """reset_local_connection resets the connection in place and keeps it cached."""
         mock_conn = mock.Mock(spec=Connection)
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rendezvous._name_conn_map = {"cg-test": mock_conn}
-        rendezvous._conn_manager = mock.Mock()
 
         rendezvous.reset_local_connection("cg-test")
 
@@ -3405,10 +3638,12 @@ class TestRendezvousCacheInvalidation:
         conn_a = mock.Mock(spec=Connection)
         conn_b = mock.Mock(spec=Connection)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rendezvous._name_conn_map = {"cg-a": conn_a, "cg-b": conn_b}
-        rendezvous._conn_manager = mock.Mock()
 
         rendezvous.reset_all_local_connections()
 
@@ -3431,6 +3666,7 @@ class TestWorkQueueConcurrency:
         wq = self._make_queue()
         results = []
         lock = threading.Lock()
+        all_done = threading.Event()
         n_threads = 4
         n_items = 10
 
@@ -3441,6 +3677,8 @@ class TestWorkQueueConcurrency:
                 def work_fn(_tid=thread_id, _i=i):
                     with lock:
                         results.append((_tid, _i))
+                        if len(results) == n_threads * n_items:
+                            all_done.set()
 
                 work = AsyncFuncWork(work_fn)
                 wq.enqueue(work, comm_id=comm_id)
@@ -3454,32 +3692,33 @@ class TestWorkQueueConcurrency:
         for t in threads:
             t.join(timeout=5)
 
-        timeout = time.time() + 5
-        while len(results) < n_threads * n_items and time.time() < timeout:
-            time.sleep(0.01)
-
+        assert all_done.wait(timeout=5.0)
         assert len(results) == n_threads * n_items
 
     def test_shutdown_during_enqueue(self):
         """discard_and_shutdown called while items are being enqueued."""
         wq = self._make_queue()
+        first_enqueued = threading.Event()
         enqueue_done = threading.Event()
+        pace = threading.Event()
 
         def enqueue_loop():
             for i in range(20):
                 try:
-                    work = AsyncFuncWork(lambda: time.sleep(0.001))
+                    work = AsyncFuncWork(lambda: pace.wait(0.001))
                     wq.enqueue(work, comm_id=i)
+                    first_enqueued.set()
                 except Exception:
                     break
-                time.sleep(0.005)
+                pace.wait(0.005)
             enqueue_done.set()
 
         t = threading.Thread(target=enqueue_loop, daemon=True)
         t.start()
 
-        time.sleep(0.05)
+        assert first_enqueued.wait(timeout=2.0)
         shutdown_complete, replay_items = wq.discard_and_shutdown(timeout=5.0)
+        pace.set()
         enqueue_done.wait(timeout=5)
         # Should complete without deadlock
         assert shutdown_complete is True
@@ -3754,9 +3993,12 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.side_effect = lambda _addr, **_kw: returns.pop(0)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         info = rendezvous._wait_worker_info(WorkerAddress("peer", 0))
         assert info is live_info
@@ -3773,9 +4015,12 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = live_info
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         info = rendezvous._wait_worker_info(WorkerAddress("peer", 0))
         assert info is live_info
@@ -3842,10 +4087,12 @@ class TestFailureRecoveryConcurrency:
         _spec_reads = iter([stale_spec, stale_spec, fresh_spec])
         conn_manager.get_connection.side_effect = lambda _name, **_kw: next(_spec_reads)
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=self_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         spec = rendezvous._wait_spec("cg-test")
         assert spec is fresh_spec
@@ -3884,10 +4131,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         got = rendezvous._wait_spec("cg-test")
         assert got is spec
@@ -3922,10 +4171,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         got = rendezvous._wait_spec("cg-test")
         assert got is spec
@@ -3957,8 +4208,11 @@ class TestFailureRecoveryConcurrency:
         worker_manager = mock.Mock()
         worker_manager.get_worker_info.return_value = current
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._worker_manager = worker_manager
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=peer_addr,
+            conn_manager=ConnectionManager(),
+            worker_manager=worker_manager,
+        )
 
         assert rendezvous.spec_is_fresh(spec) is True
 
@@ -4004,14 +4258,12 @@ class TestFailureRecoveryConcurrency:
         conn_manager = mock.Mock()
         conn_manager.get_connection.return_value = stale_spec
 
-        rendezvous = object.__new__(ClusterRendezvous)
-        rendezvous._map_lock = threading.RLock()
-        rendezvous._name_conn_map = {}
-        rendezvous._conn_manager = conn_manager
-        rendezvous._worker_manager = worker_manager
-        rendezvous._cur_worker_address = cur_addr
-        rendezvous._worker = None
-        rendezvous._logger = mock.Mock()
+        rendezvous = make_local_rendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=conn_manager,
+            worker_manager=worker_manager,
+            logger=mock.Mock(),
+        )
 
         with mock.patch.object(Connection, "from_rendezvous") as mock_from_rdv:
             rendezvous.create_connection([peer_addr, cur_addr])
@@ -4374,11 +4626,12 @@ class TestRendezvousAbortEscape:
             ),
             master_addr="127.0.0.1",
         )
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = mock.Mock()
-        rdv._worker_manager = mock.Mock()
-        rdv._logger = mock.Mock()
+        rdv = make_local_rendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=mock.Mock(),
+            worker_manager=mock.Mock(),
+            logger=mock.Mock(),
+        )
         reset_called: list[bool] = []
         return rdv, spec, [cur_addr, peer_addr], reset_called
 
@@ -4495,14 +4748,14 @@ class TestRendezvousAbortEscape:
 
         cm.get_connection_barrier_count = _counting_barrier_count  # type: ignore[method-assign]
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = w0
-        rdv._conn_manager = cm
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
-            alive=True, actor_name=""
+        wm = mock.Mock()
+        wm.get_worker_info.return_value = mock.Mock(alive=True, actor_name="")
+        rdv = make_local_rendezvous(
+            cur_worker_address=w0,
+            conn_manager=cm,
+            worker_manager=wm,
+            logger=mock.Mock(),
         )
-        rdv._logger = mock.Mock()
 
         def _join_peer_late() -> None:
             first_poll.wait(timeout=5.0)
@@ -4530,7 +4783,11 @@ class TestRendezvousAbortEscape:
         """Rendezvous connect timeout tracks ``RLINF_TIMEOUT`` instead of a 30s cap."""
         from datetime import timedelta
 
-        rdv = object.__new__(ClusterRendezvous)
+        rdv = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("w", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         monkeypatch.delenv("RLINF_TIMEOUT", raising=False)
         assert rdv.connect_timeout == timedelta(minutes=180)
         assert rdv.connect_timeout == Cluster.get_collective_timeout()
@@ -4567,14 +4824,17 @@ class TestMasterPortLifecycleOnFailedInit:
             ),
             master_addr="127.0.0.1",
         )
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = mock.Mock()
-        rdv._conn_manager.get_connection_epoch.return_value = 0
-        rdv._conn_manager.get_connection_barrier_count.return_value = world_size
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(alive=True)
-        rdv._logger = mock.Mock()
+        conn_mgr = mock.Mock()
+        conn_mgr.get_connection_epoch.return_value = 0
+        conn_mgr.get_connection_barrier_count.return_value = world_size
+        worker_mgr = mock.Mock()
+        worker_mgr.get_worker_info.return_value = mock.Mock(alive=True)
+        rdv = make_local_rendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=conn_mgr,
+            worker_manager=worker_mgr,
+            logger=mock.Mock(),
+        )
 
         conn = Connection(
             spec=spec,
@@ -5181,7 +5441,7 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_cluster_allocate_retains_explicit_env_vars_matching_default(self):
         """Cluster.allocate must keep explicitly passed env_vars even if default_env_vars matches."""
-        from rlinf.scheduler.cluster import Cluster, NodeGroupInfo
+        from rlinf.scheduler.cluster import NodeGroupInfo
 
         node = self._make_node(
             1,
@@ -5203,12 +5463,9 @@ class TestDynamicNodeJoinDiscovery:
             nodes=[node],
             hardware_type="Accelerator",
         )
-        cluster = object.__new__(Cluster)
-        cluster._node_manager = mock.MagicMock()
-        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
-        cluster._runtime_code_sync_strip_roots = ()
-        cluster._ray_code_sync_fragment = None
-        cluster._distributed_log_collector = None
+        from testing_workers import build_local_cluster
+
+        cluster = build_local_cluster([node], [node_group])
 
         captured_options: dict = {}
 
@@ -5247,8 +5504,12 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_repr_safe_before_init_completes(self):
         """Worker.__repr__ must not raise AttributeError when init fails early."""
-        bare_worker = Worker.__new__(Worker)
-        assert repr(bare_worker) == "Worker(rank=?)"
+
+        class _HalfInitWorker(Worker):
+            def __init__(self):
+                pass
+
+        assert repr(_HalfInitWorker()) == "_HalfInitWorker(rank=?)"
 
     def test_allocate_with_python_interpreter_override_uses_live_node_count(self):
         """Cluster.allocate with python_interpreter_path must not fail on removed _num_nodes."""
@@ -5262,12 +5523,9 @@ class TestDynamicNodeJoinDiscovery:
             nodes=[node],
             hardware_type="Accelerator",
         )
-        cluster = object.__new__(Cluster)
-        cluster._node_manager = mock.MagicMock()
-        cluster._node_manager.get_nodes.return_value = ([node], [node_group], None)
-        cluster._runtime_code_sync_strip_roots = ()
-        cluster._ray_code_sync_fragment = None
-        cluster._distributed_log_collector = None
+        from testing_workers import build_local_cluster
+
+        cluster = build_local_cluster([node], [node_group])
 
         captured_options: dict = {}
 
@@ -5483,25 +5741,20 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_update_state_preserves_node_port(self):
         """Worker._setup_worker_info must keep node_port stable across update_state."""
-        worker = Worker.__new__(Worker)
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(
+            group_name="grp",
+            rank=0,
+            world_size=1,
+            unique_id="uid0",
+            generation=1,
+        )
         worker._actor = object()
         worker._is_ray_actor = True
-        worker._worker_name = "grp:0"
-        worker._worker_address = WorkerAddress("grp", 0)
-        worker._rank = 0
-        worker._world_size = 1
-        worker._cluster_node_rank = 0
         worker._accelerator_type = "NO_ACCEL"
-        worker._accelerator_model = ""
-        worker._local_accelerator_rank = -1
-        worker.global_accelerator_ids = []
-        worker._local_hardware_ranks = []
-        worker._unique_id = "uid0"
         worker._auto_recovery = False
-        worker._generation = 1
         worker._node_port = None
-        worker._node_group = mock.MagicMock()
-        worker._node_group.get_hardware_infos.return_value = []
         worker.acquire_free_port = mock.MagicMock(side_effect=[40001, 40002])
 
         with mock.patch("ray.util.get_node_ip_address", return_value="127.0.0.1"):
@@ -5600,12 +5853,7 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_on_concerned_worker_death_returns_removed_groups_dict(self):
         """on_concerned_worker_death must return a summary dict on the reset path."""
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker.log_debug = mock.MagicMock()
+        from testing_workers import build_local_worker
 
         dead_addr = WorkerAddress("peer", 1)
         fake_conn = mock.MagicMock()
@@ -5614,11 +5862,13 @@ class TestDynamicNodeJoinDiscovery:
         fake_conn._spec = mock.MagicMock(
             peers=[mock.MagicMock(address=dead_addr, unique_id="dead-uid")]
         )
-        worker._rendezvous = mock.MagicMock()
-        worker._rendezvous._name_conn_map = {"cg-self-peer": fake_conn}
-        worker._rendezvous.snapshot_local_connections.return_value = [
+        rendezvous = mock.MagicMock()
+        rendezvous._name_conn_map = {"cg-self-peer": fake_conn}
+        rendezvous.snapshot_local_connections.return_value = [
             ("cg-self-peer", fake_conn)
         ]
+        worker = build_local_worker(group_name="self", rank=0, rendezvous=rendezvous)
+        worker.log_debug = mock.MagicMock()
 
         fake_cm = mock.MagicMock()
         with mock.patch(
@@ -5662,10 +5912,12 @@ class TestDynamicNodeJoinDiscovery:
             t1.start()
             assert entered_init.wait(timeout=5.0)
 
-            t2 = threading.Thread(target=run_init)
+            t2_started = threading.Event()
+            t2 = threading.Thread(target=lambda: (t2_started.set(), run_init()))
             t2.start()
-            # Give t2 a moment to contend on the init path while t1 is outside _lock.
-            time.sleep(0.05)
+            assert t2_started.wait(timeout=2.0)
+            # Let t2 contend on _init_lock while t1 is blocked inside init.
+            threading.Event().wait(0.05)
             release_init.set()
             t1.join(timeout=5.0)
             t2.join(timeout=5.0)
@@ -5678,12 +5930,10 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_check_connection_liveness_resets_on_epoch_advance(self):
         """Alive peer with an advanced connection epoch must still trigger local reset."""
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._self_dispatch_lock = threading.Lock()
-        worker._self_dispatched_groups = set()
-        worker._worker_address = WorkerAddress("self", 0)
+        from testing_workers import build_local_worker
+
         peer_addr = WorkerAddress("peer", 0)
+        self_addr = WorkerAddress("self", 0)
 
         fake_conn = mock.MagicMock()
         fake_conn._initialized_epoch = 0
@@ -5693,15 +5943,21 @@ class TestDynamicNodeJoinDiscovery:
         )
         fake_conn._spec = mock.MagicMock(
             peers=[
-                mock.MagicMock(address=worker._worker_address, unique_id="u-self"),
+                mock.MagicMock(address=self_addr, unique_id="u-self"),
                 mock.MagicMock(address=peer_addr, unique_id="u-peer"),
             ]
         )
-        worker._rendezvous = mock.MagicMock()
-        worker._rendezvous.get_local_connection.return_value = fake_conn
-        worker._worker_manager = mock.MagicMock()
-        worker._worker_manager.get_worker_info.return_value = mock.MagicMock(
+        rendezvous = mock.MagicMock()
+        rendezvous.get_local_connection.return_value = fake_conn
+        worker_manager = mock.MagicMock()
+        worker_manager.get_worker_info.return_value = mock.MagicMock(
             alive=True, actor_name="peer:0", unique_id="u-peer"
+        )
+        worker = build_local_worker(
+            group_name="self",
+            rank=0,
+            rendezvous=rendezvous,
+            worker_manager=worker_manager,
         )
 
         with mock.patch.object(Worker, "check_worker_alive", return_value=True):
@@ -5772,8 +6028,10 @@ class TestDynamicNodeJoinDiscovery:
         assert started.wait(timeout=2.0)
 
         wait_exc: list[BaseException] = []
+        waiter_started = threading.Event()
 
         def run_wait():
+            waiter_started.set()
             try:
                 wq.wait_idle()
             except BaseException as exc:
@@ -5781,7 +6039,8 @@ class TestDynamicNodeJoinDiscovery:
 
         waiter = threading.Thread(target=run_wait, daemon=True)
         waiter.start()
-        time.sleep(0.02)
+        assert waiter_started.wait(timeout=2.0)
+        threading.Event().wait(0.02)
         conn.abort_for_dead_peer()
         waiter.join(timeout=2.0)
         release.set()
@@ -5804,8 +6063,11 @@ class TestDynamicNodeJoinDiscovery:
                 *conn._collective_work_queues,
             )
         ]
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._map_lock = threading.RLock()
+        rdv = make_local_rendezvous(
+            cur_worker_address=WorkerAddress("self", 0),
+            conn_manager=ConnectionManager(),
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rdv._name_conn_map = {"cg-close-all": conn}
 
         rdv.close_all_local_connections(peer_dead=True)
@@ -5871,15 +6133,17 @@ class TestDynamicNodeJoinDiscovery:
         )
         assert fresh_spec.epoch == 2 and stale_spec.epoch == 1
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._cur_worker_address = cur_addr
-        rdv._conn_manager = cm
-        rdv._worker_manager = mock.Mock()
-        rdv._worker_manager.get_worker_info.side_effect = lambda addr, **_kw: mock.Mock(
+        worker_mgr = mock.Mock()
+        worker_mgr.get_worker_info.side_effect = lambda addr, **_kw: mock.Mock(
             alive=True,
             unique_id="u-self" if addr == cur_addr else "u-new",
         )
-        rdv._logger = mock.Mock()
+        rdv = make_local_rendezvous(
+            cur_worker_address=cur_addr,
+            conn_manager=cm,
+            worker_manager=worker_mgr,
+            logger=mock.Mock(),
+        )
 
         conn = Connection(
             spec=stale_spec,
@@ -5930,12 +6194,13 @@ class TestDynamicNodeJoinDiscovery:
 
     def test_worker_address_numeric_sort_for_multi_digit_ranks(self):
         """Peer lookup and retry naming must use numeric WorkerAddress ordering."""
+        from testing_workers import build_local_worker
+
         a2 = WorkerAddress("rollout", 2)
         a10 = WorkerAddress("rollout", 10)
         assert sorted([a10, a2]) == [a2, a10]
 
-        worker = Worker.__new__(Worker)
-        worker._worker_address = a10
+        worker = build_local_worker(group_name="rollout", rank=10, world_size=11)
         captured: list[list[WorkerAddress]] = []
         worker._get_or_create_connection = lambda addrs, force_recreate=False: (
             captured.append(list(addrs))
@@ -5943,10 +6208,6 @@ class TestDynamicNodeJoinDiscovery:
         worker._get_peer_connection(a2)
         assert captured == [[a2, a10]]
 
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._worker_manager = None
         dispatched: list[str] = []
         worker._self_dispatch_dead_peer_check = dispatched.append
         worker.log_warning = mock.Mock()
@@ -6112,20 +6373,22 @@ class TestDynamicNodeJoinDiscovery:
         bcast_sub_ac._initialized_epoch = registered_bcast.epoch
         cm.register_connection(spec_ac)
 
-        rdv = object.__new__(ClusterRendezvous)
-        rdv._map_lock = threading.RLock()
+        rdv = make_local_rendezvous(
+            cur_worker_address=a,
+            conn_manager=cm,
+            worker_manager=WorkerManager(start_liveness_thread=False),
+        )
         rdv._name_conn_map = {
             conn_abc.name: conn_abc,
             bcast_sub_ac.name: bcast_sub_ac,
             conn_ac.name: conn_ac,
         }
 
-        worker = Worker.__new__(Worker)
-        worker._comm_lock = _TrackedRLock()
-        worker._death_handler_lock = threading.Lock()
-        worker._pending_death_peers = {}
-        worker._handled_dead_unique_ids = {}
-        worker._rendezvous = rdv
+        from testing_workers import build_local_worker
+
+        worker = build_local_worker(
+            group_name="w", rank=0, world_size=3, rendezvous=rdv
+        )
         worker.log_debug = mock.Mock()
 
         try:
@@ -6849,6 +7112,269 @@ class TestWorkerGroupScaleUpReturnAndOnError:
             assert grp._failover is True
         finally:
             grp.shutdown()
+
+
+@pytest.mark.cpu_only
+def test_connection_manager_and_rendezvous_state_machine() -> None:
+    """Zero-mock Hypothesis stateful model for ConnectionManager + WorkerManager + ClusterRendezvous.
+
+    Verifies epoch monotonicity, dead-incarnation fencing, master-port CAS
+    isolation, barrier cleanup, and rendezvous freshness/abort invariants
+    against real in-process managers.
+    """
+    from hypothesis import HealthCheck, settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+    addrs = (WorkerAddress("w", 0), WorkerAddress("w", 1))
+    pg_name = ClusterRendezvous.default_name(list(addrs))
+
+    def _make_worker_info(addr: WorkerAddress, uid: str, *, alive: bool) -> WorkerInfo:
+        info = WorkerInfo(
+            address=addr,
+            actor_name="",
+            rank=addr.rank,
+            group_world_size=2,
+            cluster_node_rank=0,
+            accelerator_type="NO_ACCEL",
+            accelerator_model="",
+            accelerator_rank=0,
+            node_ip="127.0.0.1",
+            node_port=0,
+            available_accelerators=[],
+            hardware_infos=[],
+            unique_id=uid,
+        )
+        info.alive = alive
+        return info
+
+    class _RendezvousMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cm = ConnectionManager()
+            self.wm = WorkerManager(start_liveness_thread=False)
+            self.rdv = make_local_rendezvous(
+                cur_worker_address=addrs[0],
+                conn_manager=self.cm,
+                worker_manager=self.wm,
+            )
+            self.uid_seq = 0
+            self.live_uids: dict[WorkerAddress, str | None] = dict.fromkeys(addrs)
+            self.alive_state: dict[WorkerAddress, bool] = dict.fromkeys(addrs, False)
+            self.dead_uids: set[str] = set()
+            self.known_uids: dict[WorkerAddress, list[str]] = {a: [] for a in addrs}
+            self.last_epoch = 0
+            self.seen_epochs: list[int] = [0]
+
+        @rule(slot=st.sampled_from([0, 1]))
+        def spawn_worker_incarnation(self, slot: int) -> None:
+            addr = addrs[slot]
+            self.uid_seq += 1
+            uid = f"u-{slot}-{self.uid_seq}"
+            self.wm.register_worker(addr, _make_worker_info(addr, uid, alive=True))
+            self.live_uids[addr] = uid
+            self.alive_state[addr] = True
+            self.known_uids[addr].append(uid)
+
+        @rule(slot=st.sampled_from([0, 1]), notify_cm=st.booleans())
+        def kill_worker_incarnation(self, slot: int, notify_cm: bool) -> None:
+            addr = addrs[slot]
+            uid = self.live_uids[addr]
+            if uid is None:
+                return
+            info = self.wm.get_worker_info(addr)
+            if info is not None:
+                info.alive = False
+            self.alive_state[addr] = False
+            if notify_cm:
+                self.dead_uids.add(uid)
+                self.cm.unregister_connections_for_dead_worker(addr, uid)
+
+        @rule(
+            use_stale_uid0=st.booleans(),
+            use_stale_uid1=st.booleans(),
+        )
+        def register_connection(
+            self, use_stale_uid0: bool, use_stale_uid1: bool
+        ) -> None:
+            uids: list[str] = []
+            for addr, stale in zip(
+                addrs, (use_stale_uid0, use_stale_uid1), strict=True
+            ):
+                if not self.known_uids[addr]:
+                    return
+                uid = (
+                    self.known_uids[addr][0]
+                    if stale
+                    else (self.live_uids[addr] or self.known_uids[addr][-1])
+                )
+                uids.append(uid)
+            spec = ConnectionSpec(
+                name=pg_name,
+                peers=(
+                    PeerSpec(
+                        0,
+                        addrs[0].get_name(),
+                        "127.0.0.1",
+                        unique_id=uids[0],
+                        address=addrs[0],
+                    ),
+                    PeerSpec(
+                        1,
+                        addrs[1].get_name(),
+                        "127.0.0.1",
+                        unique_id=uids[1],
+                        address=addrs[1],
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+            has_dead = any(u in self.dead_uids for u in uids)
+            registered = self.cm.register_connection(spec)
+            if has_dead:
+                assert registered is None
+            else:
+                assert registered is not None
+                assert registered.epoch == self.cm.get_connection_epoch(pg_name)
+                self.seen_epochs.append(registered.epoch)
+
+        @rule(
+            port=st.integers(min_value=30000, max_value=30010),
+            use_stale_epoch=st.booleans(),
+        )
+        def set_master_port(self, port: int, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            spec = self.cm.get_connection(pg_name)
+            target_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            if spec is None or target_epoch != cur_epoch:
+                with pytest.raises(ValueError):
+                    self.cm.set_master_port(pg_name, port, epoch=target_epoch)
+                return
+            self.cm.set_master_port(pg_name, port, epoch=target_epoch)
+            assert self.cm.get_master_port(pg_name, expected_epoch=cur_epoch) == port
+            if cur_epoch > 0:
+                assert (
+                    self.cm.get_master_port(pg_name, expected_epoch=cur_epoch - 1)
+                    is None
+                )
+
+        @rule(use_stale_epoch=st.booleans())
+        def reset_master_port(self, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            port_before = self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+            target_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            self.cm.reset_master_port(pg_name, epoch=target_epoch)
+            port_after = self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+            if target_epoch != cur_epoch:
+                assert port_after == port_before
+            else:
+                assert port_after is None
+
+        @rule(use_stale_epoch=st.booleans())
+        def advance_epoch(self, use_stale_epoch: bool) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            expected = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            res_epoch = self.cm.advance_connection_epoch(
+                pg_name, expected_epoch=expected
+            )
+            if expected != cur_epoch:
+                assert res_epoch == cur_epoch
+            else:
+                assert res_epoch == cur_epoch + 1
+                assert self.cm.get_master_port(pg_name) is None
+                assert self.cm.get_connection_barrier_count(pg_name, cur_epoch) == 0
+                self.seen_epochs.append(res_epoch)
+
+        @rule()
+        def join_barrier(self) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            count = self.cm.join_connection_barrier(
+                pg_name, cur_epoch, addrs[0].get_name()
+            )
+            assert count == self.cm.get_connection_barrier_count(pg_name, cur_epoch)
+
+        @rule(use_stale_epoch=st.booleans())
+        def check_rendezvous_abort(self, use_stale_epoch: bool) -> None:
+            spec = self.cm.get_connection(pg_name)
+            if spec is None:
+                return
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            check_epoch = max(0, cur_epoch - 1) if use_stale_epoch else cur_epoch
+            peer_alive = self.alive_state[addrs[1]]
+            peer_spec_uid = spec.peers[1].unique_id
+            peer_replaced = (
+                peer_spec_uid is not None and peer_spec_uid != self.live_uids[addrs[1]]
+            )
+            reset_calls: list[bool] = []
+            should_abort = (
+                (check_epoch != cur_epoch) or (not peer_alive) or peer_replaced
+            )
+            if should_abort:
+                with pytest.raises(TransportError):
+                    self.rdv.raise_if_rendezvous_should_abort(
+                        spec, check_epoch, list(addrs), lambda: reset_calls.append(True)
+                    )
+                assert reset_calls == [True]
+                if (
+                    check_epoch == cur_epoch
+                    and peer_alive
+                    and peer_replaced
+                    and peer_spec_uid is not None
+                ):
+                    self.dead_uids.add(peer_spec_uid)
+            else:
+                self.rdv.raise_if_rendezvous_should_abort(
+                    spec, check_epoch, list(addrs), lambda: reset_calls.append(True)
+                )
+                assert reset_calls == []
+
+        @invariant()
+        def check_rendezvous_invariants(self) -> None:
+            cur_epoch = self.cm.get_connection_epoch(pg_name)
+            # 1. Epoch is strictly non-decreasing.
+            assert cur_epoch >= self.last_epoch
+            self.last_epoch = cur_epoch
+
+            spec = self.cm.get_connection(pg_name)
+            if spec is not None:
+                # 2. Stored spec never references a dead UID and matches current epoch.
+                assert spec.epoch == cur_epoch
+                assert all(p.unique_id not in self.dead_uids for p in spec.peers)
+                # 3. Freshness matches live WorkerManager state exactly.
+                expected_fresh = all(
+                    self.alive_state[p.address]
+                    and self.live_uids[p.address] == p.unique_id
+                    for p in spec.peers
+                    if p.address is not None
+                )
+                assert self.rdv.spec_is_fresh(spec) is expected_fresh
+                # 4. Published master port is never visible to a mismatched epoch.
+                if spec.master_port is not None:
+                    assert (
+                        self.cm.get_master_port(pg_name, expected_epoch=cur_epoch)
+                        == spec.master_port
+                    )
+                    assert (
+                        self.cm.get_master_port(pg_name, expected_epoch=cur_epoch + 1)
+                        is None
+                    )
+
+    run_state_machine_as_test(
+        _RendezvousMachine,
+        settings=settings(
+            max_examples=80,
+            stateful_step_count=30,
+            deadline=None,
+            suppress_health_check=[HealthCheck.too_slow],
+        ),
+    )
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ import dataclasses
 import errno
 import importlib
 import importlib.util
-import io
 import os
 import pickle
 import re
@@ -44,6 +43,12 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_data_collector_cls,
+    make_probe_env_worker_cls,
+)
 
 import rlinf.scheduler.hardware.accelerators.amd_gpu as amd_gpu
 import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nvidia_gpu
@@ -75,6 +80,7 @@ from rlinf.robotics import (
     SO101Config,
 )
 from rlinf.robotics.discovery import RobotDiscovery
+from rlinf.scheduler import Cluster
 from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.amd_gpu import DRI_PRIME_ENV, AMDGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
@@ -475,13 +481,18 @@ def test_depth_reaches_the_policy_split_like_the_frames_beside_it():
     The runner never sees the per-camera dict, so depth has to follow the same
     main/extra split as the frames, keyed by the same camera.
     """
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     def wrap(raw_observation):
-        env = RealWorldEnv.__new__(RealWorldEnv)
-        env.main_image_key = "wrist_1"
-        env.task_descriptions = ["pick up the cube"]
-        return env._wrap_obs(raw_observation)
+        env = build_local_realworld_env(
+            OmegaConf.create({"main_image_key": "wrist_1"}),
+            env_fns=[lambda: gym.make("CartPole-v1")],
+            task_descriptions=["pick up the cube"],
+        )
+        try:
+            return env._wrap_obs(raw_observation)
+        finally:
+            env.close()
 
     frames = {
         "wrist_1": np.zeros((1, 4, 4, 3), dtype=np.uint8),
@@ -650,41 +661,7 @@ def test_the_vector_env_keeps_stepping_a_terminated_env():
         env.close()
 
 
-def _turtle2_camera_check(camera_ids, ready):
-    """Run _check_cameras against a rig with the given cameras."""
-    env = Turtle2Env.__new__(Turtle2Env)
-    env.config = SimpleNamespace(is_dummy=False)
-    env.hardware = SimpleNamespace(camera_ids=list(camera_ids))
-    env._camera_parts = lambda: [
-        SimpleNamespace(is_ready=lambda state=state: state) for state in ready
-    ]
-    env._check_cameras()
-
-
-def test_turtle2_accepts_a_camera_selected_by_a_nonzero_id():
-    """``camera_ids`` selects hardware; the parts are named by position.
-
-    The shipped default is ``[2]``, one camera, so reading the id as a slot
-    rejected a healthy rig.
-    """
-    _turtle2_camera_check([2], [True])
-    _turtle2_camera_check([1], [True])
-    _turtle2_camera_check([0, 1, 2], [True, True, True])
-
-
-def test_turtle2_refuses_a_camera_that_is_not_delivering():
-    """A stalled camera is still named by the id that selected it."""
-    with pytest.raises(ValueError, match="Camera 3 not available"):
-        _turtle2_camera_check([2], [False])
-    # Built short: the robot has fewer cameras than the config asked for.
-    with pytest.raises(ValueError, match="Camera 3 not available"):
-        _turtle2_camera_check([2], [])
-    with pytest.raises(ValueError, match="Camera 2 not available"):
-        _turtle2_camera_check([0, 1, 2], [True, False, True])
-
-
 def test_franka_builds_cameras_after_applying_hardware_info(monkeypatch):
-    from rlinf.envs.real.franka.base import FrankaEnvConfig
     from rlinf.robotics import FrankaConfig, RobotInfo
     from rlinf.robotics.robots.franka import FrankaRobot
 
@@ -708,69 +685,24 @@ def test_franka_builds_cameras_after_applying_hardware_info(monkeypatch):
         return BuiltRobot()
 
     monkeypatch.setattr(FrankaRobot, "build", build)
-    env = FrankaEnv.__new__(FrankaEnv)
-    env.config = FrankaEnvConfig()
-    env.robot_info = RobotInfo(
-        type="Robot",
-        model="Franka",
-        config=FrankaConfig(
-            node_rank=0,
-            robot_ip="10.0.0.1",
-            camera_serials=["hardware-camera"],
+    env = FrankaEnv(
+        {"is_dummy": True},
+        worker_info=SimpleNamespace(cluster_node_rank=0, rank=3),
+        robot_info=RobotInfo(
+            type="Robot",
+            model="Franka",
+            config=FrankaConfig(
+                node_rank=0,
+                robot_ip="10.0.0.1",
+                camera_serials=["hardware-camera"],
+            ),
         ),
     )
-    env.env_idx = 0
-    env.node_rank = 0
-    env.env_worker_rank = 3
-    env.hardware = env.robot_info.config
 
     env._setup_hardware()
 
     assert [info.serial_number for info in env._camera_infos] == ["hardware-camera"]
     assert list(captured["cameras"]) == ["wrist_1"]
-
-
-def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
-    from rlinf.robotics.parts.cameras import CameraInfo
-
-    class Camera:
-        def __init__(self):
-            self._camera_info = CameraInfo("wrist_1", "camera")
-            self.reads = 0
-            self.reopens = 0
-
-        @property
-        def name(self) -> str:
-            """As BaseCamera exposes it, so the env need not reach inside."""
-            return self._camera_info.name
-
-        def get_frame(self):
-            self.reads += 1
-            if self.reads == 1:
-                raise __import__("queue").Empty
-            return np.zeros((8, 8, 3), dtype=np.uint8)
-
-        def reopen(self):
-            self.reopens += 1
-
-    env = GimArmEnv.__new__(GimArmEnv)
-    camera = Camera()
-    env._cameras = [camera]
-    env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
-    env.camera_player = SimpleNamespace(put_frame=lambda frames: None)
-    env.observation_space = gym.spaces.Dict(
-        {
-            "frames": gym.spaces.Dict(
-                {"wrist_1": gym.spaces.Box(0, 255, shape=(4, 4, 3), dtype=np.uint8)}
-            )
-        }
-    )
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
-
-    frames = env._get_camera_frames()
-
-    assert camera.reopens == 1
-    assert frames["wrist_1"].shape == (4, 4, 3)
 
 
 @pytest.mark.parametrize("attempts", [0, 1.5, True])
@@ -779,66 +711,6 @@ def test_so101_camera_retry_budget_requires_positive_integer(attempts):
 
     with pytest.raises(ValueError, match="camera_reopen_attempts"):
         SO101ReachEnv({"is_dummy": True, "camera_reopen_attempts": attempts})
-
-
-def test_so101_camera_failure_uses_camera_retry_policy():
-    """Let BaseCamera own retries instead of keeping a second stale cache."""
-    from rlinf.envs.real.so101.base import SO101Env
-
-    env = SO101Env.__new__(SO101Env)
-    env.config = SimpleNamespace(camera_max_age=0.5, camera_reopen_attempts=5)
-    env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
-    env.observation_space = gym.spaces.Dict(
-        {
-            "frames": gym.spaces.Dict(
-                {"wrist_1": gym.spaces.Box(0, 255, shape=(4, 4, 3), dtype=np.uint8)}
-            )
-        }
-    )
-
-    class Camera:
-        name = "wrist_1"
-
-        def __init__(self):
-            self.calls = []
-
-        def get_frame(self, **kwargs):
-            self.calls.append(kwargs)
-            raise __import__("queue").Empty
-
-    camera = Camera()
-    env._cameras = [camera]
-
-    with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
-        env._get_camera_frames()
-    assert camera.calls == [{"timeout": 0.5, "attempts": 5, "max_age": 0.5}]
-
-
-def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure():
-    from rlinf.envs.real.so101.base import SO101Env
-
-    class Robot:
-        def __init__(self):
-            self.calls = 0
-
-        def disconnect(self):
-            self.calls += 1
-            if self.calls == 1:
-                raise RuntimeError("disconnect failed")
-
-    env = SO101Env.__new__(SO101Env)
-    env._closed = False
-    env._cameras = []
-    env.robot = Robot()
-
-    with pytest.raises(RuntimeError, match="disconnect failed"):
-        env.close()
-    assert env.robot is not None
-    assert not env._closed
-
-    env.close()
-    assert env.robot is None
-    assert env._closed
 
 
 def test_dual_franka_reads_depth_beside_each_frame():
@@ -866,7 +738,16 @@ def test_dual_franka_reads_depth_beside_each_frame():
             return {"frame": frame, "depth": depth}
 
     def read(with_depth):
-        env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+        env = DualFrankaJointEnv(
+            {"is_dummy": True, "enable_camera_depth": with_depth},
+            robot_info=_robot_info(
+                DualFrankaConfig(
+                    node_rank=0,
+                    base_camera_serials=["dummy"],
+                    camera_type="realsense",
+                )
+            ),
+        )
         camera = _Camera(with_depth)
         env._cameras = {"left_wrist_0_rgb": camera}
         env._last_camera_frame = {}
@@ -905,11 +786,14 @@ def test_dual_franka_declares_depth_only_where_a_camera_captures_it():
     """The depth space follows the cameras, so a rig without one is unchanged."""
 
     def camera_spaces(enable_camera_depth):
-        env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-        env.hardware = DualFrankaConfig(
-            node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+        env = DualFrankaJointEnv(
+            {"is_dummy": True, "enable_camera_depth": enable_camera_depth},
+            robot_info=_robot_info(
+                DualFrankaConfig(
+                    node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+                )
+            ),
         )
-        env.config = SimpleNamespace(enable_camera_depth=enable_camera_depth)
         return env._build_camera_spaces()
 
     assert set(camera_spaces(False)) == {"frames"}
@@ -922,7 +806,14 @@ def test_dual_franka_declares_depth_only_where_a_camera_captures_it():
 
 
 def test_dual_franka_runs_independent_arm_calls_concurrently():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
         ThreadPoolExecutor(max_workers=1),
@@ -944,8 +835,17 @@ def test_dual_franka_runs_independent_arm_calls_concurrently():
 
 
 def test_dual_franka_applies_a_tasks_compliance_to_both_arms():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-    env.config = SimpleNamespace(compliance_param={"translational_stiffness": 800})
+    env = DualFrankaJointEnv(
+        {
+            "is_dummy": True,
+            "compliance_param": {"translational_stiffness": 800},
+        },
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
         ThreadPoolExecutor(max_workers=1),
@@ -970,8 +870,14 @@ def test_dual_franka_applies_a_tasks_compliance_to_both_arms():
 
 
 def test_dual_franka_does_not_wait_for_gripper_motion():
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
-    env.config = SimpleNamespace(binary_gripper_threshold=0.5)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True, "binary_gripper_threshold": 0.5},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
     env._arm_executors = (
         ThreadPoolExecutor(max_workers=1),
@@ -999,12 +905,18 @@ def test_dual_franka_does_not_wait_for_gripper_motion():
 
 
 def test_franka_reward_model_waits_for_the_worker_result():
+    from rlinf.robotics import FrankaConfig
+
     class Work:
         def wait(self):
             return [np.array([0.75], dtype=np.float32)]
 
-    env = FrankaEnv.__new__(FrankaEnv)
-    env.config = SimpleNamespace(reward_image_key=None)
+    env = FrankaEnv(
+        {"is_dummy": True, "reward_image_key": None},
+        robot_info=_robot_info(
+            FrankaConfig(node_rank=0, robot_ip="10.0.0.1", camera_serials=["dummy"])
+        ),
+    )
     env._reward_worker = SimpleNamespace(compute_reward=lambda _batch: Work())
 
     reward = env._compute_reward_model(
@@ -1029,7 +941,14 @@ def test_direct_gello_stream_keeps_both_arm_commands_concurrent():
         def get_observation(self):
             return {"joint_position": np.zeros(7), "grip": np.zeros(1)}
 
-    env = DualFrankaJointEnv.__new__(DualFrankaJointEnv)
+    env = DualFrankaJointEnv(
+        {"is_dummy": True},
+        robot_info=_robot_info(
+            DualFrankaConfig(
+                node_rank=0, base_camera_serials=["dummy"], camera_type="realsense"
+            )
+        ),
+    )
     env._left_ctrl = Controller()
     env._right_ctrl = Controller()
     env._arm_executors = (
@@ -1738,6 +1657,9 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -1806,6 +1728,9 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
             return np.array([7.0])
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -1907,11 +1832,10 @@ def test_so101_hg_dagger_selects_its_episode_wrapper():
 
 def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_dagger):
     """Forward the SO-101 wrapper's next-chunk decision."""
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     wrapper, _, _ = so101_hg_dagger
-    env = object.__new__(RealWorldEnv)
-    env.env = SimpleNamespace(envs=[wrapper])
+    env = build_local_realworld_env(OmegaConf.create({}), env_fns=[lambda: wrapper])
     wrapper.listener.batches = [["a"]]
     wrapper.step(np.zeros(1))
     assert env.smooth_intervention_active() is False
@@ -1923,14 +1847,20 @@ def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_da
 @pytest.mark.parametrize("stop_chunk", [True, False])
 def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     """Only explicit stop requests shorten the chunk and preserve the terminal step."""
-    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
-    env = object.__new__(RealWorldEnv)
-    env.num_envs = 1
-    env.auto_reset = True
-    env.ignore_terminations = False
-    env.use_fixed_reset_state_ids = False
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+
+    env = build_local_realworld_env(
+        OmegaConf.create(
+            {
+                "auto_reset": True,
+                "ignore_terminations": False,
+                "use_fixed_reset_state_ids": False,
+            }
+        ),
+        env_fns=[lambda: gym.make("CartPole-v1")],
+    )
     env._notify_action_chunk_begin = lambda: None
     results = iter(
         (
@@ -1986,15 +1916,21 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
 
 
 def test_real_world_env_multi_env_early_stop_aligns_valid_action_mask_and_dones():
-    from rlinf.envs.real.env import RealWorldEnv
+    from testing_workers import build_local_realworld_env
 
     # Env 0 terminates on step 0 (with overlapping truncation) without end_action_chunk;
     # Env 1 triggers end_action_chunk on step 2 via a per-env array flag.
-    multi_env = object.__new__(RealWorldEnv)
-    multi_env.num_envs = 2
-    multi_env.auto_reset = True
-    multi_env.ignore_terminations = False
-    multi_env.use_fixed_reset_state_ids = False
+    multi_env = build_local_realworld_env(
+        OmegaConf.create(
+            {
+                "auto_reset": True,
+                "ignore_terminations": False,
+                "use_fixed_reset_state_ids": False,
+            }
+        ),
+        num_envs=2,
+        env_fns=[lambda: gym.make("CartPole-v1"), lambda: gym.make("CartPole-v1")],
+    )
     multi_env._notify_action_chunk_begin = lambda: None
     multi_results = iter(
         [
@@ -2090,6 +2026,9 @@ def so101_hg_dagger(monkeypatch):
             return np.full_like(fallback_action, -1.0)
 
     class Env(gym.Env):
+        observation_space = gym.spaces.Dict({})
+        action_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
         def __init__(self):
             self.actions = []
 
@@ -5032,7 +4971,6 @@ def test_dual_franka_preserves_shared_and_per_arm_compliance(
 def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robot):
     from omegaconf import OmegaConf
 
-    from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import RobotInfo, SO101Config
     from rlinf.scheduler.hardware import HardwareInfo
 
@@ -5045,21 +4983,27 @@ def test_worker_passes_robot_descriptors_and_allows_dummy_cpu_placement(has_robo
         if has_robot
         else HardwareInfo(type="CPU", model="CPU")
     )
-    wrapper = RealWorldEnv.__new__(RealWorldEnv)
-    wrapper.worker_info = SimpleNamespace(
-        hardware_infos=[allocated], cluster_node_rank=0, rank=0
+    from testing_workers import build_local_realworld_env
+
+    wrapper = build_local_realworld_env(
+        OmegaConf.create(
+            {
+                "init_params": {"id": "SO101ReachEnv-v1"},
+                "teleop": "none",
+                "override_cfg": {"is_dummy": True, "enable_camera_player": False},
+            }
+        ),
+        worker_info=SimpleNamespace(
+            hardware_infos=[allocated], cluster_node_rank=0, rank=0
+        ),
     )
-    wrapper.override_cfg = {"is_dummy": True, "enable_camera_player": False}
-    wrapper.cfg = OmegaConf.create(
-        {"init_params": {"id": "SO101ReachEnv-v1"}, "teleop": "none"}
-    )
-    env = wrapper._create_env(0)
+    env = wrapper.env.envs[0]
     try:
         observation, _ = env.reset()
         assert bool(observation.get("frames")) is has_robot
         assert env.unwrapped.robot_info is (allocated if has_robot else None)
     finally:
-        env.close()
+        wrapper.close()
 
 
 @pytest.fixture
@@ -5846,100 +5790,6 @@ def test_cdna_gpus_get_no_egl_device(kfd_topology):
     assert AMDGPUManager.get_egl_device_id(0) is None
 
 
-class _FakeCudaTensor:
-    def torch(self):
-        return torch.tensor([1.0])
-
-
-class _FakePx:
-    def __init__(self):
-        self.cuda_articulation_link_data = _FakeCudaTensor()
-        self.cuda_articulation_qacc = _FakeCudaTensor()
-        self.cuda_articulation_qf = _FakeCudaTensor()
-        self.cuda_articulation_qpos = _FakeCudaTensor()
-        self.cuda_articulation_qvel = _FakeCudaTensor()
-        self.cuda_articulation_target_qpos = _FakeCudaTensor()
-        self.cuda_articulation_target_qvel = _FakeCudaTensor()
-        self.cuda_rigid_body_data = _FakeCudaTensor()
-        self.cuda_rigid_dynamic_data = _FakeCudaTensor()
-
-    def gpu_update_articulation_kinematics(self):
-        return None
-
-
-class _FakeScene:
-    def __init__(self):
-        self.px = _FakePx()
-        self.timestep = None
-
-    def get_timestep(self):
-        return 0.02
-
-    def set_timestep(self, timestep):
-        self.timestep = timestep
-
-    def _gpu_apply_all(self):
-        return None
-
-    def _gpu_fetch_all(self):
-        return None
-
-
-class _FakeBatchedRng:
-    rngs = ["rng"]
-
-
-class _FakeController:
-    def __init__(self):
-        self.loaded_state = None
-
-    def get_state(self):
-        return {"controller": torch.tensor([1.0])}
-
-    def set_state(self, state):
-        self.loaded_state = state
-
-
-class _FakeAgent:
-    def __init__(self):
-        self.controller = _FakeController()
-
-
-class _FakeEnv:
-    def __init__(self):
-        self.unwrapped = self
-        self.device = "cpu"
-        self.gpu_sim_enabled = True
-        self.scene = _FakeScene()
-        self._main_rng = "main_rng"
-        self._batched_main_rng = _FakeBatchedRng()
-        self._main_seed = 123
-        self._episode_rng = "episode_rng"
-        self._batched_episode_rng = _FakeBatchedRng()
-        self._episode_seed = 456
-        self.action_space = "action_space"
-        self.single_action_space = "single_action_space"
-        self._orig_single_action_space = "orig_single_action_space"
-        self._elapsed_steps = torch.tensor([3])
-        self._init_raw_obs = {"obs": torch.tensor([1.0])}
-        self.agent = _FakeAgent()
-        self.task_reset_states = {}
-        self.task_metric_states = {}
-        self.reset_seed = None
-        self.reset_options = None
-        self.loaded_state = None
-
-    def get_state(self):
-        return {"sim": torch.tensor([2.0])}
-
-    def reset(self, seed=None, options=None):
-        self.reset_seed = seed
-        self.reset_options = options
-
-    def set_state(self, state):
-        self.loaded_state = state
-
-
 @pytest.fixture
 def maniskill_env_class(monkeypatch):
     # Load the wrapper without importing the SDK-backed task registry.
@@ -5965,205 +5815,6 @@ def maniskill_env_class(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.ManiskillEnv
-
-
-@pytest.fixture
-def maniskill_reset_env(maniskill_env_class):
-    class Simulator:
-        device = "cpu"
-        num_envs = 2
-        obs_mode = "state"
-
-        def __init__(self):
-            self.unwrapped = self
-
-        def reset(self, *, seed, options):
-            self.seed = seed
-            self.options = options
-            return torch.zeros(self.num_envs, 1), {}
-
-    env = object.__new__(maniskill_env_class)
-    env.env = Simulator()
-    env.cfg = OmegaConf.create(
-        {"wrap_obs_mode": "simple", "_reconfigure_on_full_reset": True}
-    )
-    env.seed = 10
-    env.use_fixed_reset_state_ids = True
-    env.reset_state_ids = torch.tensor([4, 7])
-    env.prev_step_reward = torch.ones(2)
-    env.record_metrics = True
-    env._init_metrics()
-    env.success_once[:] = True
-    return env
-
-
-def test_maniskill_fixed_eval_reset_preserves_explicit_options(maniskill_reset_env):
-    env = maniskill_reset_env
-    env.reset()
-    assert env.env.seed == 10
-    assert env.env.options["reconfigure"] is True
-    assert torch.equal(env.env.options["episode_id"], env.reset_state_ids)
-    assert not env.success_once.any()
-
-    explicit = {"episode_id": [8, 9], "reconfigure": False, "custom": "value"}
-    env.reset(seed=[31, 32], options=explicit)
-    assert env.env.seed == [31, 32]
-    assert env.env.options == explicit
-    assert env.env.options is not explicit
-
-    no_override = {"custom": "value"}
-    env.reset(seed=0, options=no_override)
-    assert env.env.seed == 0
-    assert env.env.options["reconfigure"] is True
-    assert torch.equal(env.env.options["episode_id"], env.reset_state_ids)
-    assert no_override == {"custom": "value"}
-
-
-def test_maniskill_partial_auto_reset_uses_selected_fixed_ids(maniskill_reset_env):
-    env = maniskill_reset_env
-    dones = torch.tensor([False, True])
-    _, infos = env._handle_auto_reset(dones, {}, {"success": dones})
-
-    assert env.env.seed is None
-    assert set(env.env.options) == {"env_idx", "episode_id"}
-    assert env.env.options["env_idx"].tolist() == [1]
-    assert env.env.options["episode_id"].tolist() == [7]
-    assert env.success_once.tolist() == [True, False]
-    assert torch.equal(infos["_final_info"], dones)
-
-    options = {"env_idx": torch.tensor([0]), "custom": "value"}
-    env.reset(seed=0, options=options)
-    assert env.env.seed == 0
-    assert env.env.options == options
-
-
-@pytest.mark.parametrize("fixed_ids", [False, True])
-def test_maniskill_training_reset_keeps_reconfigure_default(
-    maniskill_reset_env, fixed_ids
-):
-    env = maniskill_reset_env
-    del env.cfg._reconfigure_on_full_reset
-    env.use_fixed_reset_state_ids = fixed_ids
-    env.reset()
-    assert "reconfigure" not in env.env.options
-    assert ("episode_id" in env.env.options) is fixed_ids
-
-
-def _load_maniskill_env_module(monkeypatch):
-    package = "rlinf.envs.sim.maniskill"
-    package_dir = Path(__file__).resolve().parents[2] / "rlinf/envs/sim/maniskill"
-    fake_package = types.ModuleType(package)
-    fake_package.__path__ = [str(package_dir)]
-    monkeypatch.setitem(sys.modules, package, fake_package)
-    sdk_modules = {
-        "mani_skill.envs.sapien_env": SimpleNamespace(BaseEnv=object),
-        "mani_skill.utils": SimpleNamespace(common=None, gym_utils=None),
-        "mani_skill.utils.common": SimpleNamespace(torch_clone_dict=dict),
-        "mani_skill.utils.structs.types": SimpleNamespace(Array=torch.Tensor),
-        "mani_skill.utils.visualization.misc": SimpleNamespace(
-            put_info_on_image=None, tile_images=None
-        ),
-    }
-    for name, module in sdk_modules.items():
-        monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.delitem(sys.modules, f"{package}.maniskill_env", raising=False)
-
-    spec = importlib.util.spec_from_file_location(
-        f"{package}.maniskill_env", package_dir / "maniskill_env.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def _make_maniskill_state_env(module):
-    env = object.__new__(module.ManiskillEnv)
-    env.env = _FakeEnv()
-    env.seed = 10
-    env.prev_step_reward = torch.tensor([0.5])
-    env.reset_state_ids = torch.tensor([1])
-    env._generator = torch.Generator()
-    env._generator.manual_seed(0)
-    env._is_start = True
-    env.record_metrics = False
-    return env
-
-
-def test_maniskill_state_returns_none_before_reset_and_excludes_video_counter(
-    monkeypatch,
-):
-    module = _load_maniskill_env_module(monkeypatch)
-    env = _make_maniskill_state_env(module)
-    orig_reset_tensor = torch.tensor([1.0, 2.0])
-    env.env.task_reset_states = {"obj_pose": orig_reset_tensor}
-
-    state_buffer = env.get_state()
-    assert state_buffer is not None
-    state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
-    assert "video_cnt" not in state
-    # get_state() must not mutate self.env.task_reset_states in place.
-    assert env.env.task_reset_states["obj_pose"] is orig_reset_tensor
-
-    env.env._init_raw_obs = None
-    assert env.get_state() is None
-
-    # CPU PhysX backend (gpu_sim_enabled=False, no cuda_* buffers on scene.px)
-    # returns None cleanly instead of raising AttributeError.
-    env.env._init_raw_obs = {"obs": torch.tensor([1.0])}
-    env.env.gpu_sim_enabled = False
-    env.env.scene.px = object()
-    assert env.get_state() is None
-
-
-def test_maniskill_load_state_accepts_state_without_video_counter(
-    monkeypatch,
-):
-    module = _load_maniskill_env_module(monkeypatch)
-    monkeypatch.setattr(
-        module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
-    )
-    env = _make_maniskill_state_env(module)
-
-    source_state = torch.load(
-        io.BytesIO(env.get_state()),
-        map_location="cpu",
-        weights_only=False,
-    )
-    assert "video_cnt" not in source_state
-
-    env.load_state(_serialize_state(source_state))
-
-    assert env.env.reset_seed == env.seed
-    assert env.env.reset_options == {"reconfigure": False}
-    torch.testing.assert_close(env.env.loaded_state["sim"], torch.tensor([2.0]))
-    assert env.env.scene.timestep == 0.02
-    assert not hasattr(env, "video_cnt")
-
-
-def test_maniskill_load_state_ignores_legacy_video_counter(monkeypatch):
-    module = _load_maniskill_env_module(monkeypatch)
-    monkeypatch.setattr(
-        module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
-    )
-    env = _make_maniskill_state_env(module)
-
-    source_state = torch.load(
-        io.BytesIO(env.get_state()),
-        map_location="cpu",
-        weights_only=False,
-    )
-    source_state["video_cnt"] = 7
-
-    env.load_state(_serialize_state(source_state))
-
-    assert not hasattr(env, "video_cnt")
-
-
-def _serialize_state(state):
-    buffer = io.BytesIO()
-    torch.save(state, buffer)
-    return buffer.getvalue()
 
 
 def test_net_emulation_config_parses_legacy_crossdc_pairs():
@@ -6455,14 +6106,13 @@ def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
     return bool(predicate())
 
 
-def test_r2_reach_env_dummy_and_faked_sdk():
-    """R2ReachEnv supports dummy mode, single/dual arms, hands, mobile base, and faked RFrame SDK."""
+def test_r2_reach_env_dummy_faked_sdk_and_auto_dexterous_hands():
+    """R2ReachEnv supports dummy mode, faked RFrame SDK, and auto-detected 20-DoF dexterous hands."""
     from robot_mocks import mocked_sdks
 
     from rlinf.envs.real.r2 import R2ReachEnv
     from rlinf.robotics import R2Config
 
-    # 1. Dummy mode (no hardware or SDK connection)
     dummy_env = R2ReachEnv(
         override_cfg={
             "is_dummy": True,
@@ -6483,12 +6133,10 @@ def test_r2_reach_env_dummy_and_faked_sdk():
     finally:
         dummy_env.close()
 
-    # 2. Faked RFrame SDK (in-process connection when worker_info is None)
     with mocked_sdks() as made:
         controller = made["rframe"].controller
         cfg = R2Config()
-        assert cfg.node_rank is None
-        assert cfg.enable_base is True
+        assert cfg.node_rank is None and cfg.enable_base is True
         assert cfg.cameras == ["head", "wrist_left", "wrist_right"]
         env = R2ReachEnv(
             override_cfg={
@@ -6513,15 +6161,14 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             assert obs["state"]["base_pose"].shape == (3,)
             assert set(obs["frames"]) == {"head", "wrist_left", "wrist_right"}
 
-            target_action = np.zeros(env.action_space.shape, dtype=np.float32)
-            obs, reward, terminated, truncated, _ = env.step(target_action)
+            obs, reward, _terminated, truncated, _ = env.step(
+                np.zeros(env.action_space.shape, dtype=np.float32)
+            )
             assert env.observation_space.contains(obs)
-            assert np.isfinite(reward)
-            assert not truncated
+            assert np.isfinite(reward) and not truncated
         finally:
             env.close()
 
-        # 3. Auto-detecting 20-DoF + 6-DoF dexterous hands when R2Config leaves them unset
         controller.configure(body_dof=20, end_effector_type="hand")
         try:
             auto_cfg = R2Config(node_rank=0, enable_base=False, cameras=[])
@@ -6538,7 +6185,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             try:
                 assert hand_env.hardware.body_dof == 20
                 assert hand_env.hardware.end_effector_type == "hand"
-                # 2 * (7 arm + 6 hand) = 26
                 assert hand_env.action_space.shape == (26,)
                 obs, _ = hand_env.reset(seed=7)
                 assert hand_env.observation_space.contains(obs)
@@ -6548,12 +6194,16 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         finally:
             controller.configure()
 
-        # 4. Fault recovery during step() truncates episode when truncate_on_fault_recovery=True
-        fault_cfg = R2Config(
-            node_rank=0,
-            cameras=[],
-            enable_fault_recovery=True,
-        )
+
+def test_r2_reach_env_fault_recovery_truncation_toggle():
+    """Recoverable faults truncate when truncate_on_fault_recovery=True and report info otherwise."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+
+    with mocked_sdks() as made:
+        controller = made["rframe"].controller
         fault_env = R2ReachEnv(
             override_cfg={
                 "is_dummy": False,
@@ -6563,7 +6213,9 @@ def test_r2_reach_env_dummy_and_faked_sdk():
                 "truncate_on_fault_recovery": True,
             },
             worker_info=None,
-            robot_info=_robot_info(fault_cfg),
+            robot_info=_robot_info(
+                R2Config(node_rank=0, cameras=[], enable_fault_recovery=True)
+            ),
             env_idx=0,
         )
         try:
@@ -6574,45 +6226,42 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             action = np.full(fault_env.action_space.shape, 0.15, dtype=np.float32)
             obs, _reward, terminated, truncated, info = fault_env.step(action)
             assert fault_env.observation_space.contains(obs)
-            assert not terminated
-            assert truncated is True
+            assert not terminated and truncated is True
             assert info.get("fault_truncated") is True
             assert info["robot_fault"]["level"] == "recoverable_fault"
             assert "M.ARM-E-501" in info["robot_fault"]["error_message"]
             assert fault_env.robot.diagnose().healthy is True
 
-            # Subsequent step after recovery runs normally without truncation
-            obs2, _, _, truncated2, info2 = fault_env.step(action)
-            assert truncated2 is False
-            assert "robot_fault" not in info2
+            _obs2, _, _, truncated2, info2 = fault_env.step(action)
+            assert truncated2 is False and "robot_fault" not in info2
 
-            # When truncate_on_fault_recovery=False, recovery still reports info["robot_fault"] without truncating
             fault_env.config.truncate_on_fault_recovery = False
             conn._recovery_timestamps.clear()
             controller.report_health(
                 "C.MC-E-804", message="GENERAL_ERROR(MOTION,COLLISION_DETECTED,robot)"
             )
             _, _, _, truncated3, info3 = fault_env.step(action)
-            assert truncated3 is False
-            assert "fault_truncated" not in info3
+            assert truncated3 is False and "fault_truncated" not in info3
             assert info3["robot_fault"]["error_code"] == 304
         finally:
             fault_env.close()
 
-        # 5. Dual-arm PICO VR teleoperation via build_stack on R2ReachEnv
-        from robot_mocks.teleop import pico_packet
 
-        from rlinf.envs.real.wrappers import build_stack
-        from rlinf.robotics.parts.arms.r2 import (
-            R2_LEFT_READY_QPOS,
-            R2_RIGHT_READY_QPOS,
-        )
-        from rlinf.robotics.parts.transports import pico as pico_transport
+def test_r2_reach_env_dual_arm_pico_teleop_stack():
+    """Dual-arm PICO VR teleoperation via build_stack drives right arm while keeping left anchored."""
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
 
-        teleop_addr = "tcp://x:1"
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.envs.real.wrappers import build_stack
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS
+    from rlinf.robotics.parts.transports import pico as pico_transport
+
+    with mocked_sdks():
         teleop_cfg = {
             "no_gripper": False,
-            "pico": {"zmq_addr": teleop_addr},
+            "pico": {"zmq_addr": "tcp://x:1"},
             "teleop": [
                 {"pico": {"drives": "left"}},
                 {"pico": {"drives": "right"}},
@@ -6636,19 +6285,14 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         try:
             obs, _ = wrapped_r2.reset(seed=5)
             zmq = pico_transport.zmq
+            devices = [entry.device for entry in wrapped_r2.device.group.entries]
 
             def _pub_until(packet: dict, check):
-                devices = [entry.device for entry in wrapped_r2.device.group.entries]
                 zmq.frame = packet
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    readings = [d.get_observation() for d in devices]
-                    if check(readings):
-                        return
-                    time.sleep(0.002)
-                raise AssertionError(f"Timed out waiting for PICO packet: {readings}")
+                assert _wait_until(
+                    lambda: check([d.get_observation() for d in devices]), timeout=2.0
+                )
 
-            # Release grip first to clear startup latch
             _pub_until(
                 pico_packet(),
                 lambda rs: all(r["calibrated"] and not r["held"] for r in rs),
@@ -6656,16 +6300,13 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             policy_zero = np.zeros(wrapped_r2.action_space.shape, dtype=np.float32)
             wrapped_r2.step(policy_zero)
 
-            # Squeeze both grips to anchor current ready pose
             _pub_until(
                 pico_packet(left={"grip": 1.0}, right={"grip": 1.0}),
                 lambda rs: all(r["held"] for r in rs),
             )
             obs, _, _, _, info = wrapped_r2.step(policy_zero)
-            assert "intervene_action" in info
-            assert "intervene_flag" in info
+            assert "intervene_action" in info and "intervene_flag" in info
 
-            # Move right controller 4 cm forward (-Z in PICO -> +X in robot base) and close right gripper (A)
             tcp_before = obs["state"]["tcp_pose"].copy()
             _pub_until(
                 pico_packet(
@@ -6676,7 +6317,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
                 lambda rs: rs[1]["position_delta"][0] > 0.03 and rs[1]["grip_close"],
             )
             wrapped_r2.step(policy_zero)
-            # The stream carries the right TCP forward while the left stays anchored.
             assert _wait_until(
                 lambda: (
                     raw_r2._get_observation()["state"]["tcp_pose"][6]
@@ -6689,9 +6329,21 @@ def test_r2_reach_env_dummy_and_faked_sdk():
         finally:
             wrapped_r2.close()
 
-        # 6. _run_pico_teleop in test_r2_env drives right arm independently when left controller is untracked
-        from toolkits.realworld_check.test_r2_env import _run_pico_teleop
 
+def test_r2_reach_env_run_pico_teleop_solo_right_when_left_untracked():
+    """_run_pico_teleop drives right arm and base independently when left controller is untracked."""
+    import threading
+
+    from robot_mocks import mocked_sdks
+    from robot_mocks.teleop import pico_packet
+
+    from rlinf.envs.real.r2 import R2ReachEnv
+    from rlinf.robotics import R2Config
+    from rlinf.robotics.parts.arms.r2 import R2_LEFT_READY_QPOS, R2_RIGHT_READY_QPOS
+    from rlinf.robotics.parts.transports import pico as pico_transport
+    from toolkits.realworld_check.test_r2_env import _run_pico_teleop
+
+    with mocked_sdks():
         solo_env = R2ReachEnv(
             override_cfg={
                 "is_dummy": False,
@@ -6710,7 +6362,6 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             solo_obs0, _ = solo_env.reset(seed=6)
             tcp0 = solo_obs0["state"]["tcp_pose"].copy()
             zmq = pico_transport.zmq
-            # Left controller untracked ([0,0,0,0] quat), right controller squeezed and moved forward
             frames = [
                 pico_packet(
                     left={"orientation": [0.0, 0.0, 0.0, 0.0], "grip": 0.0},
@@ -6748,17 +6399,18 @@ def test_r2_reach_env_dummy_and_faked_sdk():
             ]
             step_counter = {"i": 0}
             orig_step = solo_env.step
+            pace = threading.Event()
 
-            def _SteppingWithPackets(action):
+            def _stepping_with_packets(action):
                 idx = min(step_counter["i"], len(frames) - 1)
                 zmq.frame = frames[idx]
-                time.sleep(0.015)
+                pace.wait(0.015)
                 step_counter["i"] += 1
                 return orig_step(action)
 
             zmq.frame = frames[0]
-            solo_env.step = _SteppingWithPackets
-            final_obs = _run_pico_teleop(solo_env, zmq_addr=teleop_addr, max_steps=6)
+            solo_env.step = _stepping_with_packets
+            final_obs = _run_pico_teleop(solo_env, zmq_addr="tcp://x:1", max_steps=6)
             assert _wait_until(
                 lambda: (
                     solo_env._get_observation()["state"]["tcp_pose"][6]
@@ -6998,69 +6650,6 @@ def test_a_robotwin_camera_without_a_near_plane_keeps_robotwins_value(task_args)
     camera_cls(**task_args).load_camera(scene)
 
     assert [near for _, near, _ in scene.cameras] == [0.1, 0.1]
-
-
-@pytest.mark.parametrize(
-    ("env_cfg", "expected_near"),
-    [({}, robotwin_env.DEFAULT_CAMERA_NEAR), ({"camera_near": None}, None)],
-)
-def test_robotwin_env_passes_its_camera_near_to_robotwin(
-    monkeypatch, env_cfg, expected_near
-):
-    # Fake the RoboTwin modules RoboTwinEnv imports; capture what it hands over.
-    camera_cls = _fake_robotwin_camera_class()
-    handed_over = {}
-
-    class FakeVectorEnv:
-        def __init__(self, task_config, n_envs, env_seeds):
-            handed_over.update(task_config=task_config, n_envs=n_envs)
-
-    for name in ("envs", "robotwin", "robotwin.envs"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(
-        sys.modules, "envs.camera", types.SimpleNamespace(Camera=camera_cls)
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "robotwin.envs.vector_env",
-        types.SimpleNamespace(VectorEnv=FakeVectorEnv),
-    )
-    sapien_render = types.ModuleType("sapien.render")
-    sapien_render.set_camera_shader_dir = lambda shader_dir: None
-    sapien_pkg = types.ModuleType("sapien")
-    sapien_pkg.render = sapien_render
-    monkeypatch.setitem(sys.modules, "sapien", sapien_pkg)
-    monkeypatch.setitem(sys.modules, "sapien.render", sapien_render)
-    monkeypatch.setattr(robotwin_env.mp, "set_start_method", lambda *a, **k: None)
-    monkeypatch.setenv("ASSETS_PATH", "unused")
-    for key in (
-        "VK_ICD_FILENAMES",
-        "VK_DRIVER_FILES",
-        "MESA_SHADER_CACHE_DIR",
-        "LP_NUM_THREADS",
-        "RLINF_MANAGED_LP_NUM_THREADS",
-    ):
-        monkeypatch.delenv(key, raising=False)
-
-    env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
-    env.cfg = OmegaConf.create(
-        {
-            "assets_path": "/assets",
-            "task_config": {"task_name": "place_shoe"},
-            **env_cfg,
-        }
-    )
-    env.num_envs = 2
-    env.seed_offset = 0
-    env.total_num_processes = 1
-    env.worker_info = None
-    env.reset_state_ids = torch.tensor([7, 8])
-    env._init_env()
-
-    assert handed_over["task_config"]["camera_near"] == expected_near
-    assert handed_over["task_config"]["task_name"] == "place_shoe"
-    assert "camera_near" not in env.cfg.task_config  # the config is not modified
-    assert camera_cls._rlinf_camera_near_installed
 
 
 @pytest.mark.parametrize("state", ["parked", "unparked", "faulted", "close_error"])
@@ -7459,154 +7048,157 @@ def test_arx5_pico_eval_stops_chunk_and_closes_owned_reader(
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_arx5_eval_worker_closes_resources_after_result_or_error(monkeypatch, failed):
-    import asyncio
-    import inspect
-    import logging
+def test_arx5_eval_worker_closes_resources_after_result_or_error(
+    _real_env_probe_pool, failed
+):
+    tests_root = str(Path(__file__).resolve().parents[1])
 
-    from robot_mocks.sdks import arx5
+    async def _scenario(worker, is_failed=failed, t_root=tests_root):
+        import asyncio
+        from unittest import mock
 
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.robotics import DualARX5Config
-    from rlinf.workers.env.env_worker import EnvWorker
+        if t_root not in sys.path:
+            sys.path.insert(0, t_root)
+        from robot_mocks.sdks import arx5
 
-    sdk = arx5()["bimanual"]
-    monkeypatch.setitem(sys.modules, "bimanual", sdk)
-    base = DualARX5Env(
-        {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.robotics import DualARX5Config
+
+        sdk = arx5()["bimanual"]
+        with mock.patch.dict(sys.modules, {"bimanual": sdk}):
+            base = DualARX5Env(
+                {"require_camera": False},
+                robot_info=_robot_info(DualARX5Config(node_rank=0)),
+            )
+            worker.eval_env_list = [base]
+            try:
+                worker._eval_future = asyncio.get_running_loop().create_future()
+                if is_failed:
+                    worker._eval_future.set_exception(RuntimeError("evaluation failed"))
+                    await worker.close_eval_envs()
+                    assert isinstance(worker._eval_future.exception(), RuntimeError)
+                else:
+                    worker._eval_future.set_result({})
+                    await worker.close_eval_envs()
+                assert worker.should_stop
+                assert base._closed
+                assert all(
+                    device.close_count == 1 for device in sdk.SingleArm.instances
+                )
+                assert await worker.evaluate(None, None) == {}
+                assert worker.should_stop
+            finally:
+                base.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({}),
+        _scenario,
     )
-    # Only the scheduler constructor is bypassed; cleanup runs on a real env
-    # and real drivers backed by the external SDK fake.
-    worker = object.__new__(EnvWorker)
-    worker.eval_env_list = [base]
-    worker.should_stop = False
-    worker._active_proxy_eval_tasks = {}
-    worker._logger = logging.getLogger("arx5-cleanup-test")
-    worker._stacklevel = 1
-
-    async def close():
-        worker._eval_future = asyncio.get_running_loop().create_future()
-        if failed:
-            worker._eval_future.set_exception(RuntimeError("evaluation failed"))
-            await worker.close_eval_envs()
-            assert isinstance(worker._eval_future.exception(), RuntimeError)
-        else:
-            worker._eval_future.set_result({})
-            await worker.close_eval_envs()
-
-    try:
-        asyncio.run(close())
-        assert worker.should_stop
-        assert base._closed
-        assert all(device.close_count == 1 for device in sdk.SingleArm.instances)
-        # Calling evaluate() after close_eval_envs() must return immediately
-        # without resetting should_stop or touching closed envs.
-        assert asyncio.run(inspect.unwrap(EnvWorker.evaluate)(worker, None, None)) == {}
-        assert worker.should_stop
-    finally:
-        base.close()
 
 
 @pytest.mark.parametrize("cooperative", [False, True])
-def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(cooperative):
-    import asyncio
-    import inspect
-    import threading
+def test_arx5_eval_keeps_noncooperative_simulators_on_original_thread(
+    _real_env_probe_pool, cooperative
+):
+    async def _scenario(worker, is_coop=cooperative):
+        import threading
 
-    from rlinf.envs.real import RealWorldEnv
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.workers.env.env_worker import EnvWorker
+        from testing_workers import build_local_realworld_env
+
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.workers.env.env_worker import EnvWorker
+
+        env = DualARX5Env({"is_dummy": True}) if is_coop else gym.make("CartPole-v1")
+        wrapped = build_local_realworld_env(OmegaConf.create({}), env_fns=[lambda: env])
+        worker.eval_env_list = [wrapped if is_coop else env]
+        worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
+        worker.eval_rollout_epoch = 0
+        worker.n_eval_chunk_steps = 1
+        caller_thread = threading.current_thread()
+        eval_threads = []
+        orig_evaluate = EnvWorker._evaluate
+
+        def record_thread(self, *args, **kwargs):
+            eval_threads.append(threading.current_thread())
+            return orig_evaluate(self, *args, **kwargs)
+
+        worker._evaluate = record_thread.__get__(worker, type(worker))
+        try:
+            result = await worker.evaluate(object(), object())
+            assert result == {}
+            assert worker._eval_future is None
+            assert (eval_threads[0] is not caller_thread) == is_coop
+        finally:
+            env.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"actor": {"model": {"num_action_chunks": 1}}}),
+        _scenario,
+    )
+
+    # Subclasses with a sync evaluate() override never report cooperative stop.
+    import inspect
+
     from rlinf.workers.env.rtc_env_worker import RTCEnvWorker
 
-    env = DualARX5Env({"is_dummy": True}) if cooperative else gym.make("CartPole-v1")
-    wrapped = object.__new__(RealWorldEnv)
-    wrapped.env = SimpleNamespace(envs=[env])
-    worker = object.__new__(EnvWorker)
-    worker.eval_env_list = [wrapped if cooperative else env]
-    worker.eval_assignment = SimpleNamespace(cfg={}, scoped=lambda metrics: {})
-    worker._eval_future = None
-    worker.should_stop = False
-    worker.eval_rollout_epoch = 0
-    worker.n_eval_chunk_steps = 1
-    worker.model_cfg = SimpleNamespace(num_action_chunks=1)
-    worker.stage_num = 1
-    worker.eval_enable_offload = False
-    caller_thread = threading.current_thread()
-    eval_threads = []
-    orig_evaluate = EnvWorker._evaluate
-
-    def record_thread(self, *args, **kwargs):
-        eval_threads.append(threading.current_thread())
-        return orig_evaluate(self, *args, **kwargs)
-
-    worker._evaluate = record_thread.__get__(worker, EnvWorker)
-    try:
-        # Unwrap only the scheduler's timing decorator; execute the actual worker.
-        result = asyncio.run(
-            inspect.unwrap(EnvWorker.evaluate)(worker, object(), object())
-        )
-        assert result == {}
-        assert worker._eval_future is None
-        assert (eval_threads[0] is not caller_thread) == cooperative
-
-        # Subclasses with a sync evaluate() override never report cooperative stop.
-        rtc_worker = object.__new__(RTCEnvWorker)
-        rtc_worker.eval_env_list = [wrapped]
-        assert not rtc_worker.supports_cooperative_stop()
-    finally:
-        env.close()
+    assert not inspect.iscoroutinefunction(RTCEnvWorker.evaluate)
 
 
-def test_eval_budget_steps_decoupled_from_cooperative_and_validated():
-    from rlinf.envs.real import RealWorldEnv
-    from rlinf.envs.real.arx5 import DualARX5Env
-    from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
-    from rlinf.workers.env.env_worker import EnvWorker
+def test_eval_budget_steps_decoupled_from_cooperative_and_validated(
+    _real_env_probe_pool,
+):
+    def _scenario(worker):
+        from testing_workers import build_local_realworld_env
 
-    base = DualARX5Env({"is_dummy": True})
-    pico_env = PicoEvalControlWrapper(base, budget_steps=100)
-    try:
-        with pytest.raises(ValueError, match="positive integer"):
-            pico_env.set_eval_budget_steps(0)
+        from rlinf.envs.real.arx5 import DualARX5Env
+        from rlinf.envs.real.wrappers.episode.pico_eval import PicoEvalControlWrapper
 
-        wrapped = object.__new__(RealWorldEnv)
-        wrapped.env = SimpleNamespace(envs=[pico_env])
-        worker = object.__new__(EnvWorker)
-        worker.eval_env_list = [wrapped]
-        worker.eval_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
-        )
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 3
-        worker.model_cfg = SimpleNamespace(num_action_chunks=5)
-        worker.stage_num = 1
-        worker.eval_enable_offload = False
+        base = DualARX5Env({"is_dummy": True})
+        pico_env = PicoEvalControlWrapper(base, budget_steps=100)
+        try:
+            with pytest.raises(ValueError, match="positive integer"):
+                pico_env.set_eval_budget_steps(0)
 
-        # Even with cooperative=False, _evaluate() propagates the floor-divided
-        # budget via set_eval_budget_steps without passing options to reset().
-        worker.eval_rollout_epoch = 1
-        worker.n_eval_chunk_steps = 0
-        with pytest.raises(ValueError, match="positive integer"):
-            worker._evaluate(None, None, cooperative=False)
+            wrapped = build_local_realworld_env(
+                OmegaConf.create({}), env_fns=[lambda: pico_env]
+            )
+            worker.eval_env_list = [wrapped]
+            worker.eval_assignment = SimpleNamespace(
+                cfg=OmegaConf.create({"auto_reset": True}), scoped=lambda metrics: {}
+            )
+            worker.eval_rollout_epoch = 1
+            worker.n_eval_chunk_steps = 0
+            with pytest.raises(ValueError, match="positive integer"):
+                worker._evaluate(None, None, cooperative=False)
 
-        # Positive budget propagates cleanly and rejects reset(options=...).
-        seen_reset_kwargs = []
+            seen_reset_kwargs = []
 
-        def fake_reset(**kwargs):
-            seen_reset_kwargs.append(kwargs)
-            raise RuntimeError("stop after reset")
+            def fake_reset(**kwargs):
+                seen_reset_kwargs.append(kwargs)
+                raise RuntimeError("stop after reset")
 
-        wrapped.reset = fake_reset
-        worker.eval_rollout_epoch = 2
-        worker.n_eval_chunk_steps = 3
-        worker.eval_num_envs_per_stage = 1
-        worker.eval_prev_done = [None]
-        with pytest.raises(RuntimeError, match="stop after reset"):
-            worker._evaluate(None, None, cooperative=False)
-        assert pico_env.budget_steps == 30
-        assert seen_reset_kwargs == [{}]
-    finally:
-        pico_env.close()
+            wrapped.reset = fake_reset
+            worker.eval_rollout_epoch = 2
+            worker.n_eval_chunk_steps = 3
+            worker.eval_num_envs_per_stage = 1
+            worker.eval_prev_done = [None]
+            with pytest.raises(RuntimeError, match="stop after reset"):
+                worker._evaluate(None, None, cooperative=False)
+            assert pico_env.budget_steps == 30
+            assert seen_reset_kwargs == [{}]
+        finally:
+            pico_env.close()
+
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"actor": {"model": {"num_action_chunks": 5}}}),
+        _scenario,
+    )
 
 
 def test_record_video_close_flushes_to_subdir_and_is_idempotent(tmp_path, monkeypatch):
@@ -7697,30 +7289,31 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
                 raise self._error
             return self._value
 
-    runner = object.__new__(EmbodiedEvalRunner)
-    runner.session_server = None
-    runner.session_router = None
-    runner._session_stopped = False
-    runner._env_stopped = False
-    runner._session_serve_handles = []
-    runner.logger = SimpleNamespace(
-        info=lambda msg: events.append(("log", msg)),
-        warning=lambda msg: events.append(("warn", msg)),
-    )
-    runner.metric_logger = SimpleNamespace(
-        log_path=str(tmp_path),
-        log=lambda step, data: events.append(("metric_log", data)),
-        finish=lambda: events.append(("metric_finish", None)),
+    from testing_workers import build_local_embodied_runner
+
+    runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
+        OmegaConf.create({}),
+        rollout=None,
+        env=SimpleNamespace(
+            supports_cooperative_stop=lambda: ImmediateHandle([True]),
+            close_eval_envs=lambda: (
+                events.append(("close_eval_envs", None))
+                or ImmediateHandle(error=RuntimeError("park timeout"))
+            ),
+            shutdown=lambda: events.append(("env_shutdown", None)),
+        ),
+        metric_logger=SimpleNamespace(
+            log_path=str(tmp_path),
+            log=lambda step, data: events.append(("metric_log", data)),
+            finish=lambda: events.append(("metric_finish", None)),
+        ),
+        logger=SimpleNamespace(
+            info=lambda msg: events.append(("log", msg)),
+            warning=lambda msg: events.append(("warn", msg)),
+        ),
     )
     runner.evaluate = lambda: {"success_rate": 1.0}
-    runner.env = SimpleNamespace(
-        supports_cooperative_stop=lambda: ImmediateHandle([True]),
-        close_eval_envs=lambda: (
-            events.append(("close_eval_envs", None))
-            or ImmediateHandle(error=RuntimeError("park timeout"))
-        ),
-        shutdown=lambda: events.append(("env_shutdown", None)),
-    )
 
     with pytest.raises(RuntimeError, match="park timeout"):
         runner.run()
@@ -7735,88 +7328,98 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     ]
 
 
-def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
-    import asyncio
-    import inspect
-    import logging
-    import threading
+def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future(
+    _real_env_probe_pool,
+):
+    async def _run_close_stages(worker):
+        closed = []
 
-    from rlinf.workers.env.env_worker import EnvWorker
+        def fail_close():
+            closed.append("stage0")
+            raise RuntimeError("stage0 close failed")
 
-    closed = []
+        worker.eval_env_list = [
+            SimpleNamespace(close=fail_close),
+            SimpleNamespace(close=lambda: closed.append("stage1")),
+        ]
+        with pytest.raises(RuntimeError, match="stage0 close failed"):
+            await worker.close_eval_envs()
+        assert closed == ["stage0", "stage1"]
 
-    def fail_close():
-        closed.append("stage0")
-        raise RuntimeError("stage0 close failed")
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({}),
+        _run_close_stages,
+    )
 
-    worker = object.__new__(EnvWorker)
-    worker.eval_env_list = [
-        SimpleNamespace(close=fail_close),
-        SimpleNamespace(close=lambda: closed.append("stage1")),
-    ]
-    worker.should_stop = False
-    worker._eval_future = None
-    worker._active_proxy_eval_tasks = {}
-    worker._logger = logging.getLogger("eval-close-stages-test")
-    worker._stacklevel = 1
+    async def _run_cancel_mid_eval(worker):
+        import asyncio
+        import threading
 
-    with pytest.raises(RuntimeError, match="stage0 close failed"):
-        asyncio.run(worker.close_eval_envs())
-    assert closed == ["stage0", "stage1"]
+        entered = threading.Event()
+        release = threading.Event()
 
-    # Cancelling evaluate() must keep _eval_future until the executor thread finishes.
-    entered = threading.Event()
-    release = threading.Event()
+        def blocked_eval(*_args, **_kwargs):
+            entered.set()
+            release.wait(5)
+            return {}
 
-    def blocked_eval(*_args, **_kwargs):
-        entered.set()
-        release.wait(5)
-        return {}
-
-    async def cancel_mid_eval():
-        worker2 = object.__new__(EnvWorker)
-        worker2.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
-        worker2.should_stop = False
-        worker2._eval_future = None
-        worker2._evaluate_stoppable = blocked_eval
-        task = asyncio.create_task(
-            inspect.unwrap(EnvWorker.evaluate)(worker2, object(), object())
-        )
+        worker.eval_env_list = [SimpleNamespace(supports_cooperative_stop=True)]
+        worker._evaluate_stoppable = blocked_eval
+        task = asyncio.create_task(worker.evaluate(object(), object()))
         await asyncio.to_thread(entered.wait, 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert worker2._eval_future is not None and not worker2._eval_future.done()
+        assert worker._eval_future is not None and not worker._eval_future.done()
         release.set()
-        await asyncio.wait([worker2._eval_future])
+        await asyncio.wait([worker._eval_future])
 
-    asyncio.run(cancel_mid_eval())
-
-
-def test_data_collector_stop_propagates_teardown_exception():
-    import asyncio
-    import threading
-
-    from examples.embodiment.collect_real_data import DataCollector
-
-    collector = object.__new__(DataCollector)
-    collector._stop_requested = threading.Event()
-    collector._resources_closed = False
-    collector.log_info = lambda *_a, **_kw: None
-    collector.env = SimpleNamespace(
-        request_stop=lambda: None,
-        close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+    _real_env_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({}),
+        _run_cancel_mid_eval,
     )
-    collector.replay_buffer = None
 
-    async def run_and_stop():
+
+@pytest.fixture(scope="module")
+def _real_env_probe_pool():
+    cluster = Cluster(num_nodes=1)
+    pool = SingleActorProbePool(cluster)
+    try:
+        yield pool
+    finally:
+        pool.close()
+
+
+def test_data_collector_stop_propagates_teardown_exception(_real_env_probe_pool):
+    cfg = OmegaConf.create(
+        {
+            "runner": {"num_data_episodes": 1},
+            "env": {"eval": {}},
+        }
+    )
+    probe_cls = make_probe_data_collector_cls()
+    wg = _real_env_probe_pool.get(probe_cls, cfg)
+
+    async def _scenario(collector):
+        import asyncio
+
+        collector.env = SimpleNamespace(
+            request_stop=lambda: None,
+            close=lambda: (_ for _ in ()).throw(RuntimeError("park failed")),
+        )
+        collector.replay_buffer = None
+        collector.log_info = lambda *_a, **_kw: None
         loop = asyncio.get_running_loop()
         collector._run_future = loop.create_future()
         collector._run_future.set_exception(RuntimeError("park failed"))
-        await collector.stop()
+        with pytest.raises(RuntimeError, match="park failed"):
+            await collector.stop()
 
-    with pytest.raises(RuntimeError, match="park failed"):
-        asyncio.run(run_and_stop())
+    wg.run_scenario(cfg, _scenario).wait()
 
 
 def _ur_collection_env(hardware=None, **overrides):
@@ -8471,3 +8074,329 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
         finally:
             env.close()
+
+
+def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
+    """GimArmEnv reopens its camera and retries when a frame read raises queue.Empty."""
+    import queue
+
+    from rlinf.envs.real.gim_arm import base as gim_base
+    from rlinf.robotics.parts.arms.gim_arm import GimArmRobotState
+    from rlinf.robotics.robots.gim_arm import GimArmConfig, GimArmRobot
+
+    class _StallingCamera:
+        name = "wrist_1"
+
+        def __init__(self):
+            self.reads = 0
+            self.reopens = 0
+
+        def get_frame(self):
+            self.reads += 1
+            if self.reads == 1:
+                raise queue.Empty
+            return np.full((16, 16, 3), 42, dtype=np.uint8)
+
+        def reopen(self):
+            self.reopens += 1
+
+    class _FakeArm:
+        def is_robot_up(self):
+            return True
+
+        def reset_joint(self, qpos):
+            del qpos
+
+        def get_state(self):
+            return GimArmRobotState()
+
+    camera = _StallingCamera()
+
+    class _FakeGimArmRobot:
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            return action
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {"wrist_1": camera}
+
+    monkeypatch.setattr(gim_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(GimArmRobot, "build", lambda **kwargs: _FakeGimArmRobot())
+
+    env = GimArmEnv(
+        config=GimArmEnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(GimArmConfig(node_rank=0, camera_serials=["s1"])),
+        env_idx=0,
+    )
+    try:
+        obs, _ = env.reset()
+        assert camera.reopens == 1
+        assert camera.reads == 2
+        assert obs["frames"]["wrist_1"].shape == (128, 128, 3)
+        assert int(obs["frames"]["wrist_1"][0, 0, 0]) == 42
+    finally:
+        env.close()
+
+
+def test_so101_camera_failure_uses_camera_retry_policy(monkeypatch):
+    """SO101Env forwards camera retry limits to BaseCamera.get_frame and fails loudly on Empty."""
+    import queue
+
+    from rlinf.envs.real.so101.base import SO101Env, SO101EnvConfig
+    from rlinf.robotics.parts.base import RobotPart
+    from rlinf.robotics.robots.so101 import SO101Robot
+
+    class _FailingCamera:
+        name = "wrist_1"
+
+        def __init__(self):
+            self.calls: list[dict[str, Any]] = []
+
+        def get_frame(self, **kwargs):
+            self.calls.append(kwargs)
+            raise queue.Empty
+
+    class _FakeArm(RobotPart):
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        @property
+        def observation_features(self):
+            return {}
+
+        def get_observation(self):
+            return {
+                "arm_joint_position": np.zeros(5, dtype=np.float64),
+                "end_effector": {"state": np.zeros(1, dtype=np.float64)},
+            }
+
+        def send_action(self, action):
+            del action
+
+    camera = _FailingCamera()
+
+    class _FakeSO101Robot:
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            return action
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {"wrist_1": camera}
+
+    monkeypatch.setattr(SO101Robot, "build", lambda **kwargs: _FakeSO101Robot())
+
+    env = SO101Env(
+        config=SO101EnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            reset_on_init=False,
+            camera_max_age=0.5,
+            camera_reopen_attempts=5,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(
+            SO101Config(
+                node_rank=0,
+                serial_port="/dev/mock-so101",
+                calibration_id="bench",
+                camera_serials=["s1"],
+            )
+        ),
+        env_idx=0,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
+            env.step(np.zeros(6, dtype=np.float32))
+        assert camera.calls == [{"timeout": 0.5, "attempts": 5, "max_age": 0.5}]
+    finally:
+        env.close()
+
+
+def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure(monkeypatch):
+    """SO101Env retains its robot handle when disconnect fails so a retry can finish cleanup."""
+    from rlinf.envs.real.so101.base import SO101Env, SO101EnvConfig
+    from rlinf.robotics.parts.base import RobotPart
+    from rlinf.robotics.robots.so101 import SO101Robot
+
+    class _FakeArm(RobotPart):
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        @property
+        def observation_features(self):
+            return {}
+
+        def get_observation(self):
+            return {
+                "arm_joint_position": np.zeros(5, dtype=np.float64),
+                "end_effector": {"state": np.zeros(1, dtype=np.float64)},
+            }
+
+        def send_action(self, action):
+            del action
+
+    class _FlakyDisconnectRobot:
+        def __init__(self):
+            self.disconnect_calls = 0
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            self.disconnect_calls += 1
+            if self.disconnect_calls == 1:
+                raise RuntimeError("disconnect failed")
+
+        def child(self, name, part_type=None):
+            del part_type
+            assert name == "arm"
+            return _FakeArm()
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return {}
+
+    robot = _FlakyDisconnectRobot()
+    monkeypatch.setattr(SO101Robot, "build", lambda **kwargs: robot)
+
+    env = SO101Env(
+        config=SO101EnvConfig(
+            is_dummy=False,
+            enable_camera_player=False,
+            reset_on_init=False,
+            step_frequency=1000.0,
+        ),
+        worker_info=None,
+        robot_info=_robot_info(
+            SO101Config(
+                node_rank=0,
+                serial_port="/dev/mock-so101",
+                calibration_id="bench",
+            )
+        ),
+        env_idx=0,
+    )
+    with pytest.raises(RuntimeError, match="disconnect failed"):
+        env.close()
+    assert env.robot is robot
+    assert robot.disconnect_calls == 1
+
+    env.close()
+    assert env.robot is None
+    assert robot.disconnect_calls == 2
+
+
+def _make_turtle2_env_with_cameras(
+    monkeypatch: pytest.MonkeyPatch,
+    camera_ids: list[int],
+    ready_flags: list[bool],
+) -> Turtle2Env:
+    from rlinf.envs.real.xsquare import base as xsquare_base
+    from rlinf.robotics.robots.turtle2 import Turtle2Config, Turtle2Robot
+
+    class _FakeCamera:
+        def __init__(self, ready: bool):
+            self._ready = ready
+
+        def is_ready(self) -> bool:
+            return self._ready
+
+    class _FakeTurtle2Robot:
+        def __init__(self):
+            self._poses = {
+                "left": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                "right": np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            }
+            self._cameras = {
+                f"wrist_{idx + 1}": _FakeCamera(flag)
+                for idx, flag in enumerate(ready_flags)
+            }
+
+        def connect(self):
+            pass
+
+        def disconnect(self):
+            pass
+
+        def send_action(self, action):
+            for side in ("left", "right"):
+                if side in action:
+                    self._poses[side][:6] = action[side]["arm"]["tcp_pose"]
+                    self._poses[side][6] = action[side]["gripper"]["target"][0]
+
+        def get_observation(self):
+            obs = {
+                side: {"arm": {"tcp_pose": self._poses[side].copy()}}
+                for side in ("left", "right")
+            }
+            for cam_name in self._cameras:
+                obs[cam_name] = {"frame": np.zeros((16, 16, 3), dtype=np.uint8)}
+            return obs
+
+        def parts_of_type(self, part_type):
+            del part_type
+            return dict(self._cameras)
+
+    monkeypatch.setattr(xsquare_base.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(Turtle2Robot, "build", lambda **kwargs: _FakeTurtle2Robot())
+    return Turtle2Env(
+        config=Turtle2EnvConfig(is_dummy=False, step_frequency=1000.0),
+        worker_info=None,
+        robot_info=_robot_info(Turtle2Config(node_rank=0, camera_ids=camera_ids)),
+        env_idx=0,
+    )
+
+
+def test_turtle2_accepts_a_camera_selected_by_a_nonzero_id(monkeypatch):
+    """Turtle2Env indexes camera parts by position even when camera_ids selects nonzero IDs."""
+    for camera_ids, ready in (
+        ([2], [True]),
+        ([1], [True]),
+        ([0, 1, 2], [True, True, True]),
+    ):
+        env = _make_turtle2_env_with_cameras(monkeypatch, camera_ids, ready)
+        env.close()
+
+
+def test_turtle2_refuses_a_camera_that_is_not_delivering(monkeypatch):
+    """Turtle2Env reports the failing hardware camera ID when a camera is missing or stalled."""
+    with pytest.raises(ValueError, match="Camera 3 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [2], [False])
+    with pytest.raises(ValueError, match="Camera 3 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [2], [])
+    with pytest.raises(ValueError, match="Camera 2 not available"):
+        _make_turtle2_env_with_cameras(monkeypatch, [0, 1, 2], [True, False, True])

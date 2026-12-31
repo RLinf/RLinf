@@ -74,7 +74,7 @@ class MultiStepRolloutWorker(Worker):
     _evaluate_task: asyncio.Task | None = None
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
-        Worker.__init__(self)
+        super().__init__()
 
         self.cfg = cfg
         self.should_stop = False

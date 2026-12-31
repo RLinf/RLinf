@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib.util
-import inspect
 import json
 import logging
 import math
@@ -66,7 +65,6 @@ from rlinf.models.embodiment.openpi.modules.siglip import (
     Encoder1DBlock,
     SigLIPViT,
 )
-from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 from rlinf.models.embodiment.openwam.checkpoint import (
     _checkpoint_with_encoder_override,
 )
@@ -94,8 +92,6 @@ from rlinf.utils.env_helpers.delay_sampler import (
     UniformDelaySampler,
 )
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
-from rlinf.workers.rollout.phyai import phyai_rollout_worker
-from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
 from toolkits.openwam.export_checkpoint import (
     export_checkpoint,
     infer_step,
@@ -923,93 +919,6 @@ def test_qwen_npu_attention_preserves_vision_windows_and_weight_updates(monkeypa
             error = (actual.grad.float() - expected.grad.float()).norm()
             assert torch.isfinite(actual.grad).all()
             assert error <= expected.grad.float().norm() * 0.01 + 1e-8
-
-
-def _small_openvla():
-    # Prismatic configures process-wide logging when imported.
-    with patch("logging.config.dictConfig"):
-        pytest.importorskip("prismatic")
-    from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
-    from transformers import GenerationConfig, LlamaForCausalLM
-
-    from rlinf.models.embodiment.openvla.openvla_action_model import (
-        OpenVLAForRLActionPrediction,
-    )
-
-    config = OpenVLAConfig(
-        text_config={
-            "hidden_size": 16,
-            "intermediate_size": 32,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "vocab_size": 32064,
-        },
-        norm_stats={"test": {"action": {"q01": [-1.0] * 7, "q99": [1.0] * 7}}},
-    )
-    # Keep the real multimodal forward and generation paths, with small modules.
-    model = OpenVLAForRLActionPrediction.__new__(OpenVLAForRLActionPrediction)
-    torch.nn.Module.__init__(model)
-    model.config = config
-    model.generation_config = GenerationConfig.from_model_config(config)
-    model.language_model = LlamaForCausalLM(config.text_config)
-
-    class VisionBackbone(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.projection = torch.nn.Conv2d(3, 16, 1)
-
-        def forward(self, images):
-            images = torch.nn.functional.interpolate(images, size=(16, 16))
-            return self.projection(images).flatten(2).transpose(1, 2)
-
-    def input_processor(*, text, images, **kwargs):
-        batch = len(text)
-        return {
-            "input_ids": torch.tensor([[1, 0, 3, 29871]]).repeat(batch, 1),
-            "attention_mask": torch.tensor([[1, 0, 1, 1]]).repeat(batch, 1),
-            "pixel_values": images.float() / 255,
-        }
-
-    model.vision_backbone = VisionBackbone()
-    model.projector = torch.nn.Linear(16, 16)
-    model.value_head = torch.nn.Linear(16, 1)
-    model.action_dim = 7
-    model.num_action_chunks = 1
-    model.unnorm_key = "test"
-    model.max_prompt_length = 4
-    model._init_logits_processor()
-    model.setup_config_and_processor(config, input_processor)
-    return model.eval()
-
-
-def test_openvla_bootstrap_values_match_generation_before_and_after_weight_update():
-    torch.manual_seed(1234)
-    model = _small_openvla()
-    obs = {
-        "main_images": torch.randint(0, 256, (2, 2, 2, 3), dtype=torch.uint8),
-        "task_descriptions": ["Move the block", "Move the block"],
-    }
-    for _ in range(2):
-        _, result = model.predict_action_batch(
-            env_obs=obs, do_sample=True, max_new_tokens=7
-        )
-        rng_state = torch.random.get_rng_state()
-        values = model.predict_value_batch(obs)
-        torch.testing.assert_close(values, result["prev_values"])
-        assert values.shape == (2, 1)
-        assert not values.requires_grad
-        assert torch.equal(torch.random.get_rng_state(), rng_state)
-        with torch.no_grad():
-            model.value_head.weight.add_(0.1)
-            model.language_model.model.layers[0].self_attn.q_proj.weight.add_(0.01)
-
-
-def test_openvla_bootstrap_values_require_a_value_head():
-    model = _small_openvla()
-    del model.value_head
-    with pytest.raises(ValueError, match="requires a value head"):
-        model.predict_value_batch({})
 
 
 class _DummyModel:
@@ -2869,7 +2778,9 @@ def test_openpi_augmentation_aligns_history_frames():
 
 
 def test_hf_rollout_merges_nested_observations():
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+    from testing_workers import build_local_hf_rollout_worker
+
+    worker = build_local_hf_rollout_worker()
 
     def observation(values):
         values = torch.tensor(values, dtype=torch.float32)
@@ -2887,7 +2798,6 @@ def test_hf_rollout_merges_nested_observations():
         }
 
     first, second, terminal = observation([1, 2]), observation([3]), observation([7])
-    worker = object.__new__(MultiStepRolloutWorker)
     merged = worker._merge_obs_batches(
         [
             {"obs": first, "final_obs": None},
@@ -4701,15 +4611,6 @@ def test_apxinf_a_missing_apxinf_robo_names_what_to_install(monkeypatch):
         )
 
 
-# PhyAI rollout backend. Workers are built through their constructor; only Ray
-# placement, the weight-sync transport, and the PhyAI engine are faked.
-
-_PHYAI_INSTALLED = importlib.util.find_spec("phyai") is not None
-_requires_phyai = pytest.mark.skipif(
-    not _PHYAI_INSTALLED, reason="PhyAI is not installed"
-)
-
-
 def _phyai_cfg(
     *,
     only_eval=False,
@@ -4766,95 +4667,8 @@ def _phyai_cfg(
     if algorithm is not None:
         cfg["algorithm"] = algorithm
     cfg = OmegaConf.create(cfg)
-    # Hydra-composed configs are in struct mode, so missing keys raise.
     OmegaConf.set_struct(cfg, True)
     return cfg
-
-
-class _OneGpuPlacement:
-    def __init__(self, cfg, cluster):
-        del cfg, cluster
-
-    def get_world_size(self, component):
-        del component
-        return 1
-
-
-def _build_phyai_worker(monkeypatch, cfg):
-    """Build rank 0 of a one-GPU PhyAI rollout group without starting Ray."""
-
-    def init_scheduler_side(worker):
-        worker._rank = 0
-        worker._world_size = 1
-        worker._group_name = "RolloutGroup"
-        worker.global_accelerator_ids = [0]
-        worker._logger = logging.getLogger("phyai-test")
-        worker._stacklevel = 1
-
-    monkeypatch.setattr(Worker, "__init__", init_scheduler_side)
-    monkeypatch.setattr(phyai_rollout_worker, "Cluster", lambda: None)
-    monkeypatch.setattr(
-        phyai_rollout_worker, "HybridComponentPlacement", _OneGpuPlacement
-    )
-    return PhyAIRolloutWorker(cfg)
-
-
-class _FakePhyAIEngine:
-    """Records what the worker asks of a PhyAI engine and returns ``result``."""
-
-    def __init__(self, args=None):
-        self.args = args
-        self.kernel_env = os.environ.get("PHYAI_KERNEL_CONFIG")
-        self.result = None
-        self.requests = []
-        self.events = []
-
-    def step(self, request):
-        self.requests.append(request)
-        return self.result
-
-    def rollout_step(self, request):
-        self.requests.append(request)
-        return self.result
-
-    def begin_weight_update(self):
-        self.events.append("begin")
-
-    def update_weights(self, state_dict):
-        self.events.append(("update", state_dict))
-
-    def finish_weight_update(self, version=None):
-        self.events.append(("finish", version))
-        return SimpleNamespace(loaded=[])
-
-    def abort_weight_update(self):
-        self.events.append("abort")
-
-
-def _phyai_input_transform(sample):
-    base = np.asarray(sample["observation/image"], dtype=np.uint8)
-    wrist = np.asarray(sample["observation/wrist_image"], dtype=np.uint8)
-    state = np.asarray(sample["observation/state"], dtype=np.float64) / 10
-    prompt_length = min(len(sample["prompt"]), 8)
-    return {
-        "image": {
-            IMAGE_KEYS[0]: base,
-            IMAGE_KEYS[1]: wrist,
-            IMAGE_KEYS[2]: np.zeros_like(base),
-        },
-        "image_mask": {
-            IMAGE_KEYS[0]: np.bool_(True),
-            IMAGE_KEYS[1]: np.bool_(True),
-            IMAGE_KEYS[2]: np.bool_(False),
-        },
-        "state": state,
-        "tokenized_prompt": np.arange(8, dtype=np.int64),
-        "tokenized_prompt_mask": np.arange(8) < prompt_length,
-    }
-
-
-def _phyai_output_transform(sample):
-    return {"actions": sample["actions"][..., :7] + sample["state"][0]}
 
 
 def _phyai_env_obs(batch_size=2):
@@ -4871,463 +4685,6 @@ def _phyai_env_obs(batch_size=2):
         "states": torch.arange(batch_size * 8, dtype=torch.float32).view(batch_size, 8),
         "task_descriptions": ["pick", "place"][:batch_size],
     }
-
-
-def _phyai_rollout_result(batch_size=2):
-    return SimpleNamespace(
-        actions=torch.arange(batch_size * 10 * 32, dtype=torch.float32).view(
-            batch_size, 10, 32
-        ),
-        chains=torch.arange(batch_size * 4 * 10 * 32, dtype=torch.float32).view(
-            batch_size, 4, 10, 32
-        ),
-        transition_logprobs=torch.arange(
-            batch_size * 3 * 10 * 32, dtype=torch.float32
-        ).view(batch_size, 3, 10, 32),
-        raw_values=torch.tensor([[1.0], [2.0]]),
-    )
-
-
-def _init_phyai_worker(monkeypatch, cfg):
-    """Build a PhyAI worker and run ``init_worker`` against a fake engine."""
-    import phyai.engine
-    import phyai.engine_config
-    import phyai.models.pi05.main_pi05
-
-    engines = []
-
-    def make_engine(args):
-        engines.append(_FakePhyAIEngine(args))
-        return engines[-1]
-
-    # Record the constructor arguments instead of validating them on a CPU host.
-    for module, name in [
-        (phyai.engine_config, "RuntimeConfig"),
-        (phyai.engine_config, "DeviceConfig"),
-        (phyai.engine_config, "EngineConfig"),
-        (phyai.models.pi05.main_pi05, "PI05Args"),
-        (phyai.engine, "EngineArgs"),
-    ]:
-        monkeypatch.setattr(module, name, SimpleNamespace)
-    monkeypatch.setattr(phyai.engine, "Engine", make_engine)
-
-    transform_calls = []
-
-    def build_transforms(model_path, config_name, data_kwargs=None):
-        transform_calls.append((model_path, config_name, data_kwargs))
-        return [_phyai_input_transform], [_phyai_output_transform]
-
-    # The real builder reads normalization stats from the checkpoint directory.
-    monkeypatch.setattr(
-        phyai_rollout_worker, "build_openpi_transforms", build_transforms
-    )
-    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
-    worker = _build_phyai_worker(monkeypatch, cfg)
-    worker.init_worker()
-    return worker, engines[0], transform_calls
-
-
-def test_phyai_worker_rejects_an_unknown_engine_plugin(monkeypatch):
-    with pytest.raises(NotImplementedError, match="pi05"):
-        _build_phyai_worker(monkeypatch, _phyai_cfg(phyai={"plugin": "unknown"}))
-
-
-def test_phyai_eval_worker_accepts_a_config_without_algorithm(monkeypatch):
-    # Standalone evaluation configs have no algorithm section.
-    worker = _build_phyai_worker(monkeypatch, _phyai_cfg(only_eval=True))
-
-    assert worker.only_eval
-    assert not worker.enable_prefix
-    assert worker.weight_syncer is None
-
-
-@pytest.mark.parametrize(
-    ("collect_transitions", "loss_type", "expected"),
-    [
-        (False, "actor_critic", False),
-        (True, "actor_critic", True),
-        (True, "prefix_off_policy", False),
-    ],
-)
-def test_phyai_worker_sends_raw_transition_obs_only_when_the_actor_reads_them(
-    monkeypatch, collect_transitions, loss_type, expected
-):
-    cfg = _phyai_cfg(
-        collect_transitions=collect_transitions,
-        algorithm={"loss_type": loss_type},
-    )
-    worker = _build_phyai_worker(monkeypatch, cfg)
-
-    assert worker.collect_raw_transition_obs is expected
-
-
-def test_phyai_evaluate_routes_each_pipeline_stage_through_the_env_channel(
-    monkeypatch,
-):
-    class _AsyncResult:
-        def __init__(self, value):
-            self.value = value
-
-        async def async_wait(self):
-            return self.value
-
-    cfg = _phyai_cfg(only_eval=True)
-    cfg.rollout.pipeline_stage_num = 2
-    cfg.env.eval.total_num_envs = 4
-    cfg.env.eval.max_steps_per_rollout_epoch = 5
-    worker = _build_phyai_worker(monkeypatch, cfg)
-
-    recv_calls = []
-    send_calls = []
-    predict_calls = []
-
-    def recv_from(**kwargs):
-        recv_calls.append(kwargs)
-        stage_id = kwargs["route_key"]
-        chunks = [
-            {
-                "obs": {
-                    "states": torch.tensor([[stage_id * 2 + offset]]),
-                    "task_descriptions": [f"stage-{stage_id}-{offset}"],
-                },
-                "final_obs": {"states": torch.tensor([[99]])},
-                "rlt_switch_flags": torch.ones(1, dtype=torch.bool),
-                "intervene_flags": torch.ones(1, dtype=torch.bool),
-            }
-            for offset in range(2)
-        ]
-        assert all(kwargs["infer_batch_size_fn"](chunk) == 1 for chunk in chunks)
-        merged = kwargs["merge_fn"](chunks)
-        assert set(merged) == {"obs"}
-        return _AsyncResult(merged)
-
-    def predict(obs, mode):
-        predict_calls.append((obs, mode))
-        return torch.zeros(2, 1, 1), {}
-
-    # The channel transport and inference are out of scope here.
-    monkeypatch.setattr(worker, "recv_from", recv_from)
-    monkeypatch.setattr(worker, "send_to", lambda **kwargs: send_calls.append(kwargs))
-    monkeypatch.setattr(worker, "predict", predict)
-
-    asyncio.run(inspect.unwrap(PhyAIRolloutWorker.evaluate)(worker, "input", "output"))
-
-    assert [call["route_key"] for call in recv_calls] == [0, 1]
-    assert all(call["group_name"] == "EnvGroup" for call in recv_calls)
-    assert all(call["channel"] == "input" for call in recv_calls)
-    assert all(call["tag"] == "eval_rollout_results" for call in recv_calls)
-    assert all(call["batch_size"] == 2 for call in recv_calls)
-    assert len(predict_calls) == 2
-    for stage_id, (obs, mode) in enumerate(predict_calls):
-        assert mode == "eval"
-        assert torch.equal(
-            obs["states"], torch.tensor([[stage_id * 2], [stage_id * 2 + 1]])
-        )
-        assert obs["task_descriptions"] == [
-            f"stage-{stage_id}-0",
-            f"stage-{stage_id}-1",
-        ]
-    assert [call["route_key"] for call in send_calls] == [0, 1]
-    assert all(call["group_name"] == "EnvGroup" for call in send_calls)
-    assert all(call["channel"] == "output" for call in send_calls)
-    assert all(call["tag"] == "eval_rollout_results" for call in send_calls)
-    assert all(call["batch_size"] == 2 for call in send_calls)
-    assert all(call["data"].device.type == "cpu" for call in send_calls)
-    assert all(call["data"].is_contiguous() for call in send_calls)
-
-
-def _phyai_worker_with_engine(monkeypatch):
-    worker = _build_phyai_worker(monkeypatch, _phyai_cfg())
-    engine = _FakePhyAIEngine()
-    # Stands in for init_worker, which needs the PhyAI package.
-    worker._engine = engine
-    worker._weight_target = phyai_rollout_worker._PhyAIWeightTarget(engine)
-    return worker, engine
-
-
-def _broadcast_buckets(monkeypatch, worker, buckets):
-    """Deliver ``buckets`` in order through the worker's weight broadcast."""
-
-    class _Pending:
-        def __init__(self, value):
-            self.value = value
-
-        async def async_wait(self):
-            if isinstance(self.value, Exception):
-                raise self.value
-            return self.value
-
-    pending = iter(buckets)
-    monkeypatch.setattr(
-        worker, "broadcast", lambda *args, **kwargs: _Pending(next(pending))
-    )
-
-
-def _bucket_header(total_buckets, policy_step, version):
-    return {
-        "total_buckets": torch.tensor(total_buckets),
-        "syncer_policy_step": torch.tensor(policy_step),
-        "syncer_version": torch.tensor(version),
-    }
-
-
-@pytest.mark.parametrize("has_accelerator", [False, True])
-def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
-    monkeypatch, has_accelerator
-):
-    worker, engine = _phyai_worker_with_engine(monkeypatch)
-    empty_cache = MagicMock()
-    worker.torch_platform = (
-        SimpleNamespace(empty_cache=empty_cache) if has_accelerator else None
-    )
-    qkv = torch.arange(18, dtype=torch.float32).reshape(6, 3)
-    gating = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-    value_bias = torch.ones(4)
-    _broadcast_buckets(
-        monkeypatch,
-        worker,
-        [
-            {
-                **_bucket_header(total_buckets=2, policy_step=3, version=7),
-                "model.img.encoder.layers.0.attn.in_proj_weight": qkv,
-            },
-            {
-                "model.llm.layers.0.mlps.1.w_gating": gating,
-                "value_head.mlp.0.bias": value_bias,
-            },
-        ],
-    )
-
-    asyncio.run(inspect.unwrap(PhyAIRolloutWorker.sync_model_from_actor)(worker))
-
-    assert engine.events[0] == "begin"
-    assert [event[0] for event in engine.events[1:3]] == ["update", "update"]
-    assert engine.events[3] == ("finish", 7)
-    assert worker.version == 7
-    assert worker.policy_step == 3
-    weights = {**engine.events[1][1], **engine.events[2][1]}
-    vision_prefix = (
-        "paligemma_with_expert.paligemma.model.vision_tower.vision_model."
-        "encoder.layers.0.self_attn"
-    )
-    assert torch.equal(weights[f"{vision_prefix}.q_proj.weight"], qkv[:2])
-    assert torch.equal(weights[f"{vision_prefix}.k_proj.weight"], qkv[2:4])
-    assert torch.equal(weights[f"{vision_prefix}.v_proj.weight"], qkv[4:])
-    expert_prefix = "paligemma_with_expert.gemma_expert.model.layers.0.mlp"
-    assert torch.equal(weights[f"{expert_prefix}.gate_proj.weight"], gating[0].T)
-    assert torch.equal(weights[f"{expert_prefix}.up_proj.weight"], gating[1].T)
-    assert weights["value_head.mlp.0.bias"] is value_bias
-    if has_accelerator:
-        empty_cache.assert_called_once_with()
-    else:
-        empty_cache.assert_not_called()
-
-
-def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(
-    monkeypatch,
-):
-    worker, engine = _phyai_worker_with_engine(monkeypatch)
-    _broadcast_buckets(
-        monkeypatch,
-        worker,
-        [
-            {
-                **_bucket_header(total_buckets=2, policy_step=3, version=7),
-                "value_head.mlp.0.bias": torch.ones(4),
-            },
-            ConnectionError("actor rank 0 went away"),
-        ],
-    )
-
-    with pytest.raises(ConnectionError, match="went away"):
-        asyncio.run(inspect.unwrap(PhyAIRolloutWorker.sync_model_from_actor)(worker))
-
-    assert [
-        event if isinstance(event, str) else event[0] for event in engine.events
-    ] == [
-        "begin",
-        "update",
-        "abort",
-    ]
-    assert worker.version == 0
-    assert worker.policy_step == 0
-
-
-@_requires_phyai
-@pytest.mark.parametrize("only_eval", [False, True])
-@pytest.mark.parametrize(
-    "kernel_config",
-    [
-        None,
-        "~/phyai-kernel.yaml",
-        {
-            "schema": "phyai.kernel/v1",
-            "profile": "static",
-            "defaults": {"fallback": "error"},
-            "overrides": [],
-        },
-    ],
-)
-def test_phyai_init_builds_the_engine_from_the_model_config(
-    monkeypatch, tmp_path, only_eval, kernel_config
-):
-    monkeypatch.setenv("PHYAI_KERNEL_CONFIG", "/environment/kernel.yaml")
-    trained_weight = torch.ones(4, 4)
-    ckpt_path = tmp_path / "trained.pt"
-    torch.save({"model.state_proj.weight": trained_weight}, ckpt_path)
-    cfg = _phyai_cfg(
-        only_eval=only_eval,
-        ckpt_path=str(ckpt_path),
-        phyai={"params_dtype": "bf16", "kernel_config": kernel_config},
-        rollout_model={"model_path": "/rollout-checkpoint", "num_action_chunks": 10},
-    )
-
-    worker, engine, transform_calls = _init_phyai_worker(monkeypatch, cfg)
-
-    # An inline kernel policy hides the environment override from the engine only.
-    assert engine.kernel_env == (
-        None if isinstance(kernel_config, dict) else "/environment/kernel.yaml"
-    )
-    assert os.environ["PHYAI_KERNEL_CONFIG"] == "/environment/kernel.yaml"
-    engine_args = engine.args
-    if isinstance(kernel_config, dict):
-        assert engine_args.config.kernel.policy_config == kernel_config
-        assert engine_args.config.kernel.config_path is None
-    else:
-        expected_path = str(Path(kernel_config).expanduser()) if kernel_config else None
-        assert engine_args.config.kernel.config_path == expected_path
-        assert engine_args.config.kernel.policy_config is None
-    plugin_args = engine_args.plugin_args
-    plugin_cfg = plugin_args.config
-    assert engine_args.config.device.params_dtype is torch.bfloat16
-    assert plugin_args.checkpoint_dir == "/rollout-checkpoint"
-    assert plugin_cfg.chunk_size == 10
-    assert plugin_cfg.max_action_dim == 32
-    assert plugin_cfg.num_inference_steps == 3
-    assert plugin_cfg.critic_action_chunk is None
-    assert plugin_cfg.add_value_head
-    assert plugin_cfg.value_after_vlm
-    # Training keeps the actor's model and takes only the path from rollout.model.
-    assert worker.model_cfg.num_action_chunks == (10 if only_eval else 5)
-    assert transform_calls == [("/rollout-checkpoint", "pi05_libero", None)]
-    assert engine.events[0] == "begin"
-    assert engine.events[1][0] == "update"
-    assert torch.equal(engine.events[1][1]["state_proj.weight"], trained_weight)
-    assert engine.events[2] == ("finish", None)
-
-
-@_requires_phyai
-def test_phyai_eval_sends_the_preprocessed_observation_to_the_engine(monkeypatch):
-    worker, engine, _ = _init_phyai_worker(monkeypatch, _phyai_cfg(only_eval=True))
-    env_obs = _phyai_env_obs()
-    engine.result = _phyai_rollout_result().actions
-
-    actions, result = inspect.unwrap(PhyAIRolloutWorker.predict)(
-        worker, env_obs, mode="eval"
-    )
-
-    (request,) = engine.requests
-    assert torch.equal(request.input_ids, torch.arange(8).expand(2, -1))
-    assert torch.equal(request.lang_lens, torch.tensor([4, 5]))
-    assert request.pixel_values.shape[1] == 2
-    assert request.pixel_values.dtype is torch.float32
-    assert request.pixel_values.is_contiguous()
-    for index, images in enumerate((env_obs["main_images"], env_obs["wrist_images"])):
-        normalized = images.to(torch.float32) / 255 * 2 - 1
-        assert torch.equal(
-            request.pixel_values[:, index], normalized.permute(0, 3, 1, 2)
-        )
-    normalized_state = env_obs["states"] / 10
-    assert torch.equal(
-        actions, engine.result[:, :5, :7] + normalized_state[:, :1, None]
-    )
-    assert result["prev_logprobs"] is None
-    assert result["prev_values"] is None
-
-
-@_requires_phyai
-def test_phyai_train_predict_returns_the_actor_replay_contract(monkeypatch):
-    batch_size = 2
-    cfg = _phyai_cfg(
-        openpi={"noise_method": "flow_sde", "noise_level": 0.5, "ignore_last": True}
-    )
-    worker, engine, _ = _init_phyai_worker(monkeypatch, cfg)
-    env_obs = _phyai_env_obs(batch_size)
-    rollout_result = _phyai_rollout_result(batch_size)
-    engine.result = rollout_result
-
-    def select_denoise_step(low, high):
-        # ignore_last leaves the final of the three steps out of the draw.
-        assert (low, high) == (0, 1)
-        return 1
-
-    monkeypatch.setattr(phyai_rollout_worker.random, "randint", select_denoise_step)
-
-    actions, result = inspect.unwrap(PhyAIRolloutWorker.predict)(
-        worker, env_obs, mode="train"
-    )
-
-    normalized_state = env_obs["states"] / 10
-    model_actions = rollout_result.actions
-    expected_actions = model_actions[:, :5, :7] + normalized_state[:, :1, None]
-    (request,) = engine.requests
-    assert request.pixel_values.dtype is torch.float32
-    assert request.noise is None
-    assert request.step_noise is None
-    torch.testing.assert_close(
-        request.sigmas, torch.tensor([[0.0, math.sqrt(0.5), 0.0]]).expand(2, -1)
-    )
-    assert actions.shape == (batch_size, 5, 7)
-    assert torch.equal(actions, expected_actions)
-    assert torch.equal(
-        result["prev_logprobs"], rollout_result.transition_logprobs[:, 1, :5, :7]
-    )
-    assert torch.equal(result["prev_values"], torch.tensor([[1.0], [2.0]]))
-    forward_inputs = result["forward_inputs"]
-    assert torch.equal(forward_inputs["chains"], rollout_result.chains)
-    assert forward_inputs["denoise_inds"].eq(1).all()
-    assert torch.equal(
-        forward_inputs["obs_state"],
-        torch.nn.functional.pad(normalized_state, (0, 24)),
-    )
-    assert torch.equal(
-        forward_inputs["tokenized_prompt"], torch.arange(8).expand(2, -1)
-    )
-    assert torch.equal(
-        forward_inputs["tokenized_prompt_mask"],
-        torch.arange(8)[None] < torch.tensor([[4], [5]]),
-    )
-    assert torch.equal(forward_inputs["action"], actions.reshape(batch_size, -1))
-    assert torch.equal(
-        forward_inputs["model_action"], model_actions.reshape(batch_size, -1)
-    )
-    for key, image in zip(
-        IMAGE_KEYS,
-        (
-            env_obs["main_images"],
-            env_obs["wrist_images"],
-            torch.zeros_like(env_obs["main_images"]),
-        ),
-        strict=True,
-    ):
-        assert torch.equal(
-            forward_inputs[f"obs_image__{key}"], image.to(torch.float32) / 255 * 2 - 1
-        )
-        assert torch.equal(
-            forward_inputs[f"obs_image_mask__{key}"],
-            torch.full((batch_size,), key != IMAGE_KEYS[2]),
-        )
-
-
-@_requires_phyai
-def test_phyai_train_predict_defaults_to_deterministic_denoising(monkeypatch):
-    worker, engine, _ = _init_phyai_worker(monkeypatch, _phyai_cfg())
-    engine.result = _phyai_rollout_result()
-
-    inspect.unwrap(PhyAIRolloutWorker.predict)(worker, _phyai_env_obs(), mode="train")
-
-    (request,) = engine.requests
-    assert request.sigmas.eq(0).all()
 
 
 @pytest.fixture
@@ -5543,17 +4900,19 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
 
 
 def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from testing_workers import build_local_embodied_fsdp_actor
+
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
     from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
         AsyncEmbodiedDAGGERFSDPPolicy,
     )
 
-    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
-    worker.cfg = OmegaConf.create(
+    worker = build_local_embodied_fsdp_actor(
+        AsyncEmbodiedDAGGERFSDPPolicy,
         {
             "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
             "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
-        }
+        },
     )
     worker._build_lerobot_dataset()
     assert type(worker.dataset) is RollingLeRobotDataset
@@ -5782,71 +5141,6 @@ def test_select_env_rows_and_infer_batch_size_support_ndarray():
     assert sliced["task_descriptions"] == ["t3", "t1"]
 
 
-def test_dreamzero_sglang_adapter_orders_by_input_index_and_per_env_reset_mask(
-    monkeypatch,
-):
-    import importlib.util
-
-    from rlinf.models.embodiment.sglang_adapter import RequestContext
-
-    dz_path = (
-        Path(__file__).resolve().parents[2]
-        / "rlinf"
-        / "models"
-        / "embodiment"
-        / "dreamzero"
-        / "sglang_adapter.py"
-    )
-    dz_spec = importlib.util.spec_from_file_location(
-        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
-    )
-    dz_module = importlib.util.module_from_spec(dz_spec)
-    monkeypatch.setitem(
-        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
-    )
-    dz_spec.loader.exec_module(dz_module)
-    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
-
-    adapter = DreamZeroSGLangAdapter.__new__(DreamZeroSGLangAdapter)
-    adapter.rank = 0
-    adapter._model = "dreamzero"
-    adapter._seed = 7
-    adapter._unapply = lambda actions, _obs: actions
-    adapter._actions_from_unapply = lambda actions: actions.numpy()
-
-    payload = adapter._build_payload(
-        {
-            "state": np.zeros((3, 1, 7), dtype=np.float32),
-            "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
-        },
-        RequestContext(mode="eval", stage_id=0, reset=[False, True, False]),
-    )
-    assert payload["parameters"]["reset_mask"] == [False, True, False]
-
-    with pytest.raises(ValueError, match="reset_mask length"):
-        adapter._build_payload(
-            {
-                "state": np.zeros((3, 1, 7), dtype=np.float32),
-                "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
-            },
-            RequestContext(mode="eval", stage_id=0, reset=[True, False]),
-        )
-
-    actions, _ = adapter.decode_response(
-        {
-            "data": [
-                {"input_index": 1, "action": {"values": np.full((2, 7), 2.0)}},
-                {"input_index": 0, "action": {"values": np.full((2, 7), 1.0)}},
-            ]
-        },
-        converted_obs={},
-        mode="eval",
-    )
-    assert actions.shape == (2, 2, 7)
-    assert torch.all(actions[0] == 1.0)
-    assert torch.all(actions[1] == 2.0)
-
-
 def test_cosmos3_validate_training_rejects_omitted_ema_enabled():
     from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
 
@@ -6060,66 +5354,6 @@ def test_cosmos3_load_diffusers_checkpoint_validates_action_and_target_keys(
     state["loaded_keys"] = set()
     with pytest.raises(ValueError, match="must cover every model tensor"):
         _load_diffusers_checkpoint(dummy_model, tmp_path)
-
-
-def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
-    from rlinf.models.embodiment.base_policy import BasePolicy
-    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
-
-    class _NonBasePolicyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.linear = torch.nn.Linear(2, 2)
-
-    class _BasePolicyStub(torch.nn.Module, BasePolicy):
-        def __init__(self):
-            super().__init__()
-            self.prepared_device = None
-
-        def prepare_for_inference(self, device):
-            self.prepared_device = device
-
-        def default_forward(self, *args, **kwargs):
-            return None
-
-        def predict_action_batch(self, *args, **kwargs):
-            return None, {}
-
-    for model, expect_prepared in (
-        (_NonBasePolicyModel(), False),
-        (_BasePolicyStub(), True),
-    ):
-        worker = hf_mod.MultiStepRolloutWorker.__new__(hf_mod.MultiStepRolloutWorker)
-        worker.cfg = OmegaConf.create(
-            {
-                "runner": {"ckpt_path": None},
-                "rollout": {
-                    "model": {"model_type": "openpi", "precision": "fp32"},
-                    "rlt_feature_model": None,
-                },
-            }
-        )
-        worker.model_cfg = worker.cfg.rollout.model
-        worker.enable_prefix = False
-        worker.enable_opd = False
-        worker.enable_cuda_graph = False
-        worker.value_only_bootstrap = False
-        worker.enable_offload = False
-        worker.expert_model = None
-        worker.torch_device_type = "cpu"
-        worker.device = 0
-        worker.setup_sample_params = lambda: None
-        monkeypatch.setattr(hf_mod, "get_model", lambda cfg: model)
-        monkeypatch.setattr(
-            hf_mod.PrefixRolloutRuntime,
-            "build",
-            staticmethod(lambda cfg, m, device=None: None),
-        )
-        worker.init_worker()
-        if expect_prepared:
-            assert model.prepared_device == torch.device("cpu:0")
-        else:
-            assert not hasattr(model, "prepare_for_inference")
 
 
 # --- OpenWAM checkpoint export ---------------------------------------------
@@ -6987,8 +6221,10 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         # A second microbatch must not let accumulated critic gradients change clipping.
         second_loss, _, _ = algorithm.actor_loss(context, batch)
         second_loss.backward()
+        from testing_workers import build_local_embodied_fsdp_actor
+
         from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyRuntime,
+            PrefixOffPolicyFSDPPolicy,
         )
 
         actor_params = list(raw_model.actor_head.parameters())
@@ -6997,7 +6233,28 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         for p in raw_model.q_head.parameters():
             p.grad.mul_(1000)
         optimizer = torch.optim.SGD(actor_params, lr=0.01)
-        worker = object.__new__(PrefixOffPolicyRuntime)
+        prefix_cfg = OmegaConf.merge(
+            context.cfg,
+            OmegaConf.create(
+                {
+                    "actor": {
+                        "global_batch_size": 3,
+                        "micro_batch_size": 3,
+                        "optim": {"clip_grad": 10.0},
+                        "critic_optim": {"clip_grad": 10.0},
+                    },
+                    "algorithm": {
+                        "loss_type": "prefix_td3"
+                        if algorithm_name == "td3"
+                        else "prefix_ac",
+                        "critic_actor_ratio": 2,
+                        "target_update_freq": 2 if algorithm_name == "td3" else 1,
+                        "tau": 0.5,
+                    },
+                }
+            ),
+        )
+        worker = build_local_embodied_fsdp_actor(PrefixOffPolicyFSDPPolicy, prefix_cfg)
         worker.model = context.model
         norm = worker.clip_optimizer_grad_norm(optimizer, max_norm=0.01)
         torch.testing.assert_close(norm, expected_norm)
@@ -7005,13 +6262,6 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         assert torch.stack([p.grad.norm() for p in actor_params]).norm() <= 0.01001
         assert all(m.steps.item() == 1 for m in renorms)
 
-        from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
-        from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
-            PrefixOffPolicyFSDPPolicy,
-        )
-
-        worker = object.__new__(PrefixOffPolicyFSDPPolicy)
-        worker.cfg = context.cfg
         from rlinf.data.schema.embodied_trajectory import RolloutGeometry
         from rlinf.envs.layout import EnvLayout
 
@@ -7021,18 +6271,9 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
             num_action_chunks=2,
             actor_world_size=1,
         )
-        worker.cfg.actor.global_batch_size = worker.cfg.actor.micro_batch_size = 3
-        worker.cfg.actor.optim = worker.cfg.actor.critic_optim = {"clip_grad": 10.0}
-        worker.cfg.algorithm.critic_actor_ratio = 2
-        worker.cfg.algorithm.target_update_freq = 2 if algorithm_name == "td3" else 1
-        worker.cfg.algorithm.tau = 0.5
         worker.algorithm_component = algorithm
         worker.model, worker.target_model = context.model, context.target_model
-        worker.device = torch.device("cpu")
         worker.torch_dtype = torch.float32
-        worker._world_size = worker.gradient_accumulation = 1
-        worker._accelerator_type = AcceleratorType.NO_ACCEL
-        worker._timer_metrics = {}
         worker.enable_drq = False
         worker.target_model_initialized = True
         worker.target_update_type = "all"
@@ -8008,116 +7249,6 @@ def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     )
 
 
-def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode():
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
-        LingbotVLAV2ActionModel,
-    )
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
-        LingbotVLAV2SftModel,
-    )
-
-    class Policy(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = torch.nn.Module()
-            self.model.qwenvl_with_expert = torch.nn.Module()
-            self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
-
-    sft_model = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
-    torch.nn.Module.__init__(sft_model)
-    sft_model.vla_model = Policy()
-    sft_model.train()
-
-    rl_model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
-    torch.nn.Module.__init__(rl_model)
-    rl_model.vla_model = Policy()
-    rl_model.train()
-
-    assert sft_model.vla_model.model.qwenvl_with_expert.qwenvl.training
-    assert not rl_model.vla_model.model.qwenvl_with_expert.qwenvl.training
-    assert not hasattr(rl_model, "apply_fsdp2")
-    assert not hasattr(rl_model, "register_optimizer_hooks")
-
-
-def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
-        LingbotVLAV2SftModel,
-    )
-
-    class CapturingPolicy(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.model = torch.nn.Linear(1, 1)
-            self.received = None
-
-        def forward(self, **kwargs):
-            self.received = kwargs
-            scalar = torch.tensor(1.0)
-            loss_dict = {
-                "router_z_loss": torch.tensor(0.1),
-                "moe_summary/entropy_avg_rank0": torch.tensor(0.5),
-                "batch_mean_losses": torch.tensor([1.0, 2.0]),
-                "extra_detail": torch.tensor(0.25),
-            }
-            return scalar, scalar, scalar, scalar, scalar, scalar, loss_dict, None
-
-    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
-    torch.nn.Module.__init__(adapter)
-    policy = CapturingPolicy()
-    adapter.vla_model = policy
-    adapter.sft_teachers = None
-    adapter.log_detailed_sft_metrics = False
-    joint_mask = torch.tensor([[[True, False], [True, True]]])
-    action_is_pad = torch.tensor([[False, True]])
-    noise = torch.randn(1, 2, 2)
-    time = torch.tensor([0.25])
-    data = {
-        "images": torch.randn(1, 1, 3, 2, 2),
-        "img_masks": torch.ones(1, 1, dtype=torch.bool),
-        "state": torch.randn(1, 2),
-        "lang_tokens": torch.ones(1, 2, dtype=torch.long),
-        "lang_masks": torch.ones(1, 2, dtype=torch.bool),
-        "actions": torch.randn(1, 2, 2),
-        "joint_mask": joint_mask,
-        "action_is_pad": action_is_pad,
-        "noise": noise,
-        "time": time,
-        "depth_targets": torch.randn(1, 3, 2),
-        "future_depth_targets": torch.randn(1, 3, 2),
-        "future_video_targets": torch.randn(1, 3, 2),
-        "future_video_current_patch": torch.randn(1, 3, 2),
-    }
-    original_joint_mask = joint_mask.clone()
-    original_noise = noise.clone()
-    original_time = time.clone()
-
-    output = adapter.sft_forward(data)
-
-    assert torch.equal(policy.received["joint_mask"], original_joint_mask)
-    assert torch.equal(policy.received["action_is_pad"], action_is_pad)
-    assert torch.equal(policy.received["noise"], original_noise)
-    assert torch.equal(policy.received["time"], original_time)
-    assert torch.equal(data["joint_mask"], original_joint_mask)
-    assert policy.received["state"].dtype == data["state"].dtype
-    for key in (
-        "depth_targets",
-        "future_depth_targets",
-        "future_video_targets",
-        "future_video_current_patch",
-    ):
-        torch.testing.assert_close(policy.received[key], data[key], rtol=0, atol=0)
-    assert "router_z_loss" in output
-    assert "moe_summary/entropy_avg" in output
-    assert "moe_summary/entropy_avg_rank0" not in output
-    assert "batch_mean_losses" not in output
-    assert "extra_detail" not in output
-
-    adapter.log_detailed_sft_metrics = True
-    detailed = adapter.sft_forward(data)
-    assert "extra_detail" in detailed
-    assert "batch_mean_losses" not in detailed
-
-
 def test_lingbotvlav2_read_checkpoint_metadata(monkeypatch, tmp_path):
     from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
 
@@ -8287,20 +7418,6 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         OmegaConf.update(bad_cfg, dotted_key, bad_value)
         with pytest.raises(ValueError, match=match):
             validate_sft_cfg(bad_cfg)
-
-
-@pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
-def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
-        AlignmentTeachers,
-    )
-
-    teachers = object.__new__(AlignmentTeachers)
-    teachers.align_params = {"depth": None, "use_future_video": True}
-    batch = {"pil_images": torch.ones(1), **future_images}
-
-    with pytest.raises(ValueError, match="requires future_pil_images"):
-        teachers.add_targets(batch, torch.device("cpu"), "cpu")
 
 
 @pytest.mark.parametrize("sharded", [False, True])
@@ -9336,6 +8453,7 @@ def test_phyai_http_response_rejects_nonfinite_values(phyai_http_worker):
 def test_phyai_http_merge_decompresses_images_and_keeps_epoch_end(
     phyai_http_worker, codec
 ):
+    pytest.importorskip("lz4.frame" if codec == "lz4" else "zstandard")
     from rlinf.utils.obs_compression import compress_obs, infer_obs_batch_size
 
     obs = _phyai_env_obs()
@@ -10073,31 +9191,6 @@ def test_abot_m0_override_vggt_model_path_redirects_and_restores(monkeypatch):
         "other/model",
         "facebook/VGGT-1B",
     ]
-
-
-def test_openvla_prepare_observation_accepts_5d_multi_image_tensors():
-    model = _small_openvla()
-    seen_shapes: list[tuple[int, ...]] = []
-    orig_processor = model.input_processor
-
-    def recording_processor(*, text, images, padding, max_length):
-        seen_shapes.append(tuple(images.shape))
-        return orig_processor(
-            text=text, images=images, padding=padding, max_length=max_length
-        )
-
-    model.input_processor = recording_processor
-    obs_4d = {
-        "main_images": torch.randint(0, 256, (2, 4, 5, 3), dtype=torch.uint8),
-        "task_descriptions": ["pick", "place"],
-    }
-    obs_5d = {
-        "main_images": torch.randint(0, 256, (2, 3, 4, 5, 3), dtype=torch.uint8),
-        "task_descriptions": ["pick", "place"],
-    }
-    model._prepare_observation(obs_4d)
-    model._prepare_observation(obs_5d)
-    assert seen_shapes == [(2, 1, 3, 4, 5), (2, 3, 3, 4, 5)]
 
 
 def test_npu_flash_attention_cache_defaults_softmax_scale_and_evicts_dead_keys(
@@ -11225,166 +10318,6 @@ def test_prefix_rollout_keeps_realworld_on_existing_rlt_route():
         build_prefix_route(cfg)
 
 
-def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
-    from rlinf.algorithms.prefix_off_policy.rollout import PrefixRolloutRuntime
-    from rlinf.algorithms.rlt.rlt_steam_critical_phase_gate import SteamRoutingGate
-    from rlinf.data.schema.embodied_types import ActionPayload
-    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
-
-    policy = PrefixPolicy(
-        prefix_dim=8,
-        proprio_dim=3,
-        action_dim=7,
-        num_action_chunks=4,
-        ref_num_action_chunks=4,
-        actor_head_cfg={"name": "fixed_std_mlp", "hidden_dims": [8]},
-        critic_head_cfg={"name": "multi_q_mlp", "hidden_dims": [8]},
-    )
-    gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
-    rollout = object.__new__(MultiStepRolloutWorker)
-    rollout.version = 0
-    rollout.policy_step = 0
-    rollout.prefix_runtime = PrefixRolloutRuntime(
-        OmegaConf.create(
-            {
-                "runner": {},
-                "algorithm": {},
-                "env": {"train": {"env_type": "maniskill_rlt"}},
-            }
-        ),
-        policy,
-        _PrefixFeatureModel(),
-        gate=gate,
-    )
-
-    def step(ranks, pixels, *, stage_id=0):
-        shards = [
-            {
-                "obs": {
-                    "main_images": torch.full((1, 2, 2, 3), pixel, dtype=torch.uint8),
-                    "states": torch.zeros(1, 3),
-                    "task_descriptions": ["insert"],
-                }
-            }
-            for pixel in pixels
-        ]
-        for index, shard in enumerate(shards):
-            shape = (1,) if index == 0 else (1, 4)
-            shard["dones"] = torch.zeros(shape, dtype=torch.bool)
-        payload = rollout._predict_eval_shards(
-            shards, (), peer_ranks=ranks, stage_id=stage_id
-        )
-        assert isinstance(payload, ActionPayload)
-        assert payload.actions.shape == (len(ranks), 4, 7)
-        return payload.rollout_infos
-
-    assert not step([7, 9], [10, 100])["rlt_gate_score_ready"].any()
-    infos = step([9, 7], [105, 11])
-    assert infos["rlt_gate_score_ready"].all()
-    torch.testing.assert_close(
-        infos["rlt_gate_score_min"][:, 0], torch.tensor([5.0, 1.0])
-    )
-    torch.testing.assert_close(
-        step([7], [14])["rlt_gate_score_min"][:, 0], torch.tensor([3.0])
-    )
-    assert not step([7, 9], [14, 105], stage_id=1)["rlt_gate_score_ready"].any()
-
-    from rlinf.data.schema.embodied_types import (
-        PolicyInput,
-        TrajectoryKey,
-        TrajectorySource,
-    )
-    from rlinf.envs.layout import EnvLayout
-
-    rollout.train_layout = EnvLayout(
-        OmegaConf.create({"auto_reset": False}), 10, "env.train"
-    )
-    for epoch, chunk, pixel, ready in [
-        (0, 0, 10, False),
-        (0, 1, 12, True),
-        (1, 0, 50, False),
-    ]:
-        request = PolicyInput(
-            obs={
-                "main_images": torch.full((1, 2, 2, 3), pixel, dtype=torch.uint8),
-                "states": torch.zeros(1, 3),
-                "task_descriptions": ["insert"],
-            },
-            sources=[TrajectorySource(TrajectoryKey(0, epoch, 7, 0, chunk), 1)],
-        )
-        _, result = rollout._predict_rollout_actions(request)
-        assert bool(result["rollout_infos"]["rlt_gate_score_ready"].any()) is ready
-
-
-def _prefix_pool_model(rlt_cfg):
-    from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
-
-    model = Pi0Eval.__new__(Pi0Eval)
-    torch.nn.Module.__init__(model)
-    model.rlt_cfg = rlt_cfg
-    return model
-
-
-def test_encode_vlm_prefix_flat_mean_pool_with_mask():
-    model = _prefix_pool_model(OpenPiPytorchRLTConfig(prefix_pool="masked_mean"))
-    prefix = torch.tensor(
-        [
-            [[1.0, 0.0], [3.0, 0.0], [9.0, 0.0]],
-            [[2.0, 0.0], [4.0, 0.0], [8.0, 0.0]],
-        ]
-    )
-    mask = torch.tensor([[True, True, False], [True, False, False]])
-    pooled = model._encode_vlm_prefix_flat(prefix, mask)
-    torch.testing.assert_close(pooled[0], torch.tensor([2.0, 0.0]))
-    torch.testing.assert_close(pooled[1], torch.tensor([2.0, 0.0]))
-
-
-def test_encode_vlm_prefix_flat_mean_pool_without_mask():
-    model = _prefix_pool_model(OpenPiPytorchRLTConfig(prefix_pool="mean"))
-    prefix = torch.ones(2, 4, 3)
-    pooled = model._encode_vlm_prefix_flat(prefix, torch.ones(2, 4, dtype=torch.bool))
-    torch.testing.assert_close(pooled, torch.ones(2, 3))
-
-
-def test_encode_vlm_prefix_flat_uses_shared_pool_prefix():
-    from rlinf.models.embodiment.prefix_features import pool_prefix
-
-    model = _prefix_pool_model(OpenPiPytorchRLTConfig(prefix_pool="last"))
-    prefix = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
-    mask = torch.tensor([[True, False], [True, True]])
-    pooled = model._encode_vlm_prefix_flat(prefix, mask)
-    torch.testing.assert_close(pooled, pool_prefix(prefix, mask, mode="last"))
-
-
-def test_prefix_pooling_requires_rlt_only_for_rlt_tokens():
-    for pool, use_rlt, required in (
-        ("masked_mean", False, False),
-        ("rlt_token", True, True),
-    ):
-        model = _prefix_pool_model(
-            OpenPiPytorchRLTConfig(use_rlt=use_rlt, prefix_pool=pool)
-        )
-        assert model._stage2_requires_rlt() is required
-
-
-@pytest.mark.parametrize("image_only,expected", [(True, 2.0), (False, 51.0)])
-def test_stage2_pooling_respects_explicit_image_only_setting(image_only, expected):
-    from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
-
-    cfg = OmegaConf.create(
-        {
-            "prefix": {"pool": "masked_mean", "image_only": image_only},
-            "openpi": {"use_rlt": False},
-        }
-    )
-    model = _prefix_pool_model(build_rlt_config(cfg.openpi, parent_cfg=cfg))
-    hidden = torch.tensor([[[2.0], [4.0], [100.0]]])
-    mask = torch.tensor([[True, False, True]])
-    language = torch.ones(1, 1, dtype=torch.long)
-    pooled = model._encode_stage2_z(hidden, mask, language)
-    torch.testing.assert_close(pooled, torch.tensor([[expected]]))
-
-
 @pytest.mark.parametrize(
     "config_name",
     [
@@ -11567,7 +10500,6 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
     from rlinf.hybrid_engines.fsdp.muon import Muon
     from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
     from rlinf.models.embodiment.lingbotvlav2.utils import build_moe_lr_multipliers
-    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
@@ -11609,10 +10541,9 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
                 )
             )
 
-    worker = object.__new__(FSDPVlaSftWorker)
-    worker._cfg = cfg.actor
-    worker._logger = MagicMock()
-    worker.store_requires_grad_param_name = []
+    from testing_workers import build_local_fsdp_model_manager
+
+    worker = build_local_fsdp_model_manager(cfg.actor, logger=MagicMock())
 
     model = Policy()
     optimizer = worker.build_optimizer(model)
@@ -11650,52 +10581,6 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
     scheduler.step()
     assert optimizer.param_groups[0]["lr"] <= 1e-4
     assert optimizer.param_groups[0]["lr"] > 5e-5
-
-
-def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
-    pytest.importorskip("lingbotvla")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
-    from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
-        Qwen2TokenMoeBlock,
-    )
-
-    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
-        LingbotVLAV2SftModel,
-    )
-
-    def make_moe_block():
-        block = Qwen2TokenMoeBlock.__new__(Qwen2TokenMoeBlock)
-        torch.nn.Module.__init__(block)
-        block.register_buffer("tokens_per_expert", torch.tensor([10.0, 2.0]))
-        block.register_buffer("e_score_correction_bias", torch.zeros(2))
-        block.register_buffer("last_tokens_per_expert", torch.zeros(2))
-        return block
-
-    param = torch.nn.Parameter(torch.randn(2, 2))
-    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
-    torch.nn.Module.__init__(adapter)
-    adapter.moe = make_moe_block()
-    adapter._moe_load_balance_cfg = {
-        "coeff": 0.5,
-        "bias_centering": False,
-        "update_interval": 1,
-    }
-    opt_sft = torch.optim.SGD([param], lr=1e-3)
-    adapter.register_optimizer_hooks(opt_sft)
-    opt_sft.step()
-    torch.testing.assert_close(
-        adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
-    )
-    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
-
-    adapter.moe = make_moe_block()
-    adapter._moe_load_balance_cfg = None
-    opt_no_moe = torch.optim.SGD([param], lr=1e-3)
-    adapter.register_optimizer_hooks(opt_no_moe)
-    opt_no_moe.step()
-    torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
-    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
 
 
 def test_cosmos3_action_codec_validation_and_1d_array():
@@ -14078,3 +12963,353 @@ def test_standalone_openpi_eval_policy_without_external_openpi(tmp_path, monkeyp
     assert dummy_model.seen_sample_kwargs == {"num_steps": 5}
     assert out["actions"].shape == (train_cfg.model.action_horizon, 7)
     assert "prompt" in obs
+
+
+def test_dreamzero_sglang_adapter_orders_by_input_index_and_per_env_reset_mask(
+    monkeypatch,
+):
+    """DreamZeroSGLangAdapter validates reset_mask length and reorders actions by input_index."""
+    import importlib.util
+
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    dz_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "dreamzero"
+        / "sglang_adapter.py"
+    )
+    dz_spec = importlib.util.spec_from_file_location(
+        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
+    )
+    dz_module = importlib.util.module_from_spec(dz_spec)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
+    )
+    dz_spec.loader.exec_module(dz_module)
+    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
+
+    class _LocalDreamZeroAdapter(DreamZeroSGLangAdapter):
+        def __init__(self):
+            self.rank = 0
+            self._model = "dreamzero"
+            self._seed = 7
+
+        def _unapply(self, actions, obs=None):
+            del obs
+            return actions
+
+        def _actions_from_unapply(self, act_dict):
+            return act_dict.numpy()
+
+    adapter = _LocalDreamZeroAdapter()
+    payload = adapter._build_payload(
+        {
+            "state": np.zeros((3, 1, 7), dtype=np.float32),
+            "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+        },
+        RequestContext(mode="eval", stage_id=0, reset=[False, True, False]),
+    )
+    assert payload["parameters"]["reset_mask"] == [False, True, False]
+
+    with pytest.raises(ValueError, match="reset_mask length"):
+        adapter._build_payload(
+            {
+                "state": np.zeros((3, 1, 7), dtype=np.float32),
+                "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+            },
+            RequestContext(mode="eval", stage_id=0, reset=[True, False]),
+        )
+
+    actions, _ = adapter.decode_response(
+        {
+            "data": [
+                {"input_index": 1, "action": {"values": np.full((2, 7), 2.0)}},
+                {"input_index": 0, "action": {"values": np.full((2, 7), 1.0)}},
+            ]
+        },
+        converted_obs={},
+        mode="eval",
+    )
+    assert actions.shape == (2, 2, 7)
+    assert torch.all(actions[0] == 1.0)
+    assert torch.all(actions[1] == 2.0)
+
+
+def _make_local_lingbotvlav2_sft(vla_model: torch.nn.Module, **attrs):
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
+    )
+
+    class _LocalSft(LingbotVLAV2SftModel):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.vla_model = vla_model
+            self.sft_teachers = None
+            self.log_detailed_sft_metrics = False
+            self._moe_load_balance_cfg = None
+            for k, v in attrs.items():
+                setattr(self, k, v)
+
+    return _LocalSft()
+
+
+def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode():
+    """LingbotVLAV2SftModel keeps the VLM backbone in train mode unlike the RL action model."""
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+
+    class _Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.qwenvl_with_expert = torch.nn.Module()
+            self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
+
+    class _LocalRL(LingbotVLAV2ActionModel):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.vla_model = _Policy()
+
+    sft_model = _make_local_lingbotvlav2_sft(_Policy())
+    sft_model.train()
+
+    rl_model = _LocalRL()
+    rl_model.train()
+
+    assert sft_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not rl_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not hasattr(rl_model, "apply_fsdp2")
+    assert not hasattr(rl_model, "register_optimizer_hooks")
+
+
+def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
+    """LingbotVLAV2SftModel.sft_forward forwards batch tensors unmodified and filters metrics."""
+
+    class _CapturingPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+            self.received = None
+
+        def forward(self, **kwargs):
+            self.received = kwargs
+            scalar = torch.tensor(1.0)
+            loss_dict = {
+                "router_z_loss": torch.tensor(0.1),
+                "moe_summary/entropy_avg_rank0": torch.tensor(0.5),
+                "batch_mean_losses": torch.tensor([1.0, 2.0]),
+                "extra_detail": torch.tensor(0.25),
+            }
+            return scalar, scalar, scalar, scalar, scalar, scalar, loss_dict, None
+
+    policy = _CapturingPolicy()
+    adapter = _make_local_lingbotvlav2_sft(policy)
+    joint_mask = torch.tensor([[[True, False], [True, True]]])
+    action_is_pad = torch.tensor([[False, True]])
+    noise = torch.randn(1, 2, 2)
+    time_t = torch.tensor([0.25])
+    data = {
+        "images": torch.randn(1, 1, 3, 2, 2),
+        "img_masks": torch.ones(1, 1, dtype=torch.bool),
+        "state": torch.randn(1, 2),
+        "lang_tokens": torch.ones(1, 2, dtype=torch.long),
+        "lang_masks": torch.ones(1, 2, dtype=torch.bool),
+        "actions": torch.randn(1, 2, 2),
+        "joint_mask": joint_mask,
+        "action_is_pad": action_is_pad,
+        "noise": noise,
+        "time": time_t,
+        "depth_targets": torch.randn(1, 3, 2),
+        "future_depth_targets": torch.randn(1, 3, 2),
+        "future_video_targets": torch.randn(1, 3, 2),
+        "future_video_current_patch": torch.randn(1, 3, 2),
+    }
+    original_joint_mask = joint_mask.clone()
+    original_noise = noise.clone()
+    original_time = time_t.clone()
+
+    output = adapter.sft_forward(data)
+
+    assert torch.equal(policy.received["joint_mask"], original_joint_mask)
+    assert torch.equal(policy.received["action_is_pad"], action_is_pad)
+    assert torch.equal(policy.received["noise"], original_noise)
+    assert torch.equal(policy.received["time"], original_time)
+    assert torch.equal(data["joint_mask"], original_joint_mask)
+    assert policy.received["state"].dtype == data["state"].dtype
+    for key in (
+        "depth_targets",
+        "future_depth_targets",
+        "future_video_targets",
+        "future_video_current_patch",
+    ):
+        torch.testing.assert_close(policy.received[key], data[key], rtol=0, atol=0)
+    assert "router_z_loss" in output
+    assert "moe_summary/entropy_avg" in output
+    assert "moe_summary/entropy_avg_rank0" not in output
+    assert "batch_mean_losses" not in output
+    assert "extra_detail" not in output
+
+    adapter.log_detailed_sft_metrics = True
+    detailed = adapter.sft_forward(data)
+    assert "extra_detail" in detailed
+    assert "batch_mean_losses" not in detailed
+
+
+@pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
+def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
+    """AlignmentTeachers.add_targets fails fast when future alignment lacks future_pil_images."""
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        AlignmentTeachers,
+    )
+
+    class _LocalAlignmentTeachers(AlignmentTeachers):
+        def __init__(self, align_params):
+            self.align_params = align_params
+            self.depth_models = None
+            self.video_teacher = None
+
+    teachers = _LocalAlignmentTeachers({"depth": None, "use_future_video": True})
+    batch = {"pil_images": torch.ones(1), **future_images}
+
+    with pytest.raises(ValueError, match="requires future_pil_images"):
+        teachers.add_targets(batch, torch.device("cpu"), "cpu")
+
+
+def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook():
+    """LingbotVLAV2SftModel attaches the MoE bias update hook only when configured."""
+    pytest.importorskip("lingbotvla.models.vla.lingbot_vla.moe_load_balance")
+    from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla import (
+        Qwen2TokenMoeBlock,
+    )
+
+    class _LocalMoeBlock(Qwen2TokenMoeBlock):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.register_buffer("tokens_per_expert", torch.tensor([10.0, 2.0]))
+            self.register_buffer("e_score_correction_bias", torch.zeros(2))
+            self.register_buffer("last_tokens_per_expert", torch.zeros(2))
+
+    param = torch.nn.Parameter(torch.randn(2, 2))
+    adapter = _make_local_lingbotvlav2_sft(
+        torch.nn.Linear(2, 2),
+        moe=_LocalMoeBlock(),
+        _moe_load_balance_cfg={
+            "coeff": 0.5,
+            "bias_centering": False,
+            "update_interval": 1,
+        },
+    )
+    opt_sft = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_sft)
+    opt_sft.step()
+    torch.testing.assert_close(
+        adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
+    )
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
+
+    adapter_no_moe = _make_local_lingbotvlav2_sft(
+        torch.nn.Linear(2, 2),
+        moe=_LocalMoeBlock(),
+        _moe_load_balance_cfg=None,
+    )
+    opt_no_moe = torch.optim.SGD([param], lr=1e-3)
+    adapter_no_moe.register_optimizer_hooks(opt_no_moe)
+    opt_no_moe.step()
+    torch.testing.assert_close(
+        adapter_no_moe.moe.e_score_correction_bias, torch.zeros(2)
+    )
+    torch.testing.assert_close(
+        adapter_no_moe.moe.tokens_per_expert, torch.tensor([10.0, 2.0])
+    )
+
+
+def _make_openpi_prefix_harness(rlt_cfg):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.prefix import OpenPiPrefixMixin
+
+    class _OpenPiPrefixHarness(OpenPiPrefixMixin, torch.nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.rlt_cfg = cfg
+
+        _select_rlt_prefix_embeddings = Pi0._select_rlt_prefix_embeddings
+
+    return _OpenPiPrefixHarness(rlt_cfg)
+
+
+def test_encode_vlm_prefix_flat_mean_pool_with_mask():
+    """OpenPiPrefixMixin masked_mean pooling averages only unmasked prefix positions."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    model = _make_openpi_prefix_harness(
+        OpenPiPytorchRLTConfig(prefix_pool="masked_mean")
+    )
+    prefix = torch.tensor(
+        [
+            [[1.0, 0.0], [3.0, 0.0], [9.0, 0.0]],
+            [[2.0, 0.0], [4.0, 0.0], [8.0, 0.0]],
+        ]
+    )
+    mask = torch.tensor([[True, True, False], [True, False, False]])
+    pooled = model._encode_vlm_prefix_flat(prefix, mask)
+    torch.testing.assert_close(pooled[0], torch.tensor([2.0, 0.0]))
+    torch.testing.assert_close(pooled[1], torch.tensor([2.0, 0.0]))
+
+
+def test_encode_vlm_prefix_flat_mean_pool_without_mask():
+    """OpenPiPrefixMixin mean pooling ignores mask and averages all prefix tokens."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    model = _make_openpi_prefix_harness(OpenPiPytorchRLTConfig(prefix_pool="mean"))
+    prefix = torch.ones(2, 4, 3)
+    pooled = model._encode_vlm_prefix_flat(prefix, torch.ones(2, 4, dtype=torch.bool))
+    torch.testing.assert_close(pooled, torch.ones(2, 3))
+
+
+def test_encode_vlm_prefix_flat_uses_shared_pool_prefix():
+    """OpenPiPrefixMixin delegates last-token pooling directly to shared pool_prefix."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+    from rlinf.models.embodiment.prefix_features import pool_prefix
+
+    model = _make_openpi_prefix_harness(OpenPiPytorchRLTConfig(prefix_pool="last"))
+    prefix = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    mask = torch.tensor([[True, False], [True, True]])
+    pooled = model._encode_vlm_prefix_flat(prefix, mask)
+    torch.testing.assert_close(pooled, pool_prefix(prefix, mask, mode="last"))
+
+
+def test_prefix_pooling_requires_rlt_only_for_rlt_tokens():
+    """OpenPiPrefixMixin requires the RLT head only when prefix_pool resolves to rlt_token."""
+    from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+
+    for pool, use_rlt, required in (
+        ("masked_mean", False, False),
+        ("rlt_token", True, True),
+    ):
+        model = _make_openpi_prefix_harness(
+            OpenPiPytorchRLTConfig(use_rlt=use_rlt, prefix_pool=pool)
+        )
+        assert model._stage2_requires_rlt() is required
+
+
+@pytest.mark.parametrize("image_only,expected", [(True, 2.0), (False, 51.0)])
+def test_stage2_pooling_respects_explicit_image_only_setting(image_only, expected):
+    """OpenPiPrefixMixin._encode_stage2_z slices language tokens out when image_only=True."""
+    from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
+
+    cfg = OmegaConf.create(
+        {
+            "prefix": {"pool": "masked_mean", "image_only": image_only},
+            "openpi": {"use_rlt": False},
+        }
+    )
+    model = _make_openpi_prefix_harness(build_rlt_config(cfg.openpi, parent_cfg=cfg))
+    hidden = torch.tensor([[[2.0], [4.0], [100.0]]])
+    mask = torch.tensor([[True, False, True]])
+    language = torch.ones(1, 1, dtype=torch.long)
+    pooled = model._encode_stage2_z(hidden, mask, language)
+    torch.testing.assert_close(pooled, torch.tensor([[expected]]))

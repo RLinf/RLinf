@@ -27,6 +27,11 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from testing_workers import (
+    SingleActorProbePool,
+    make_cpu_placement_cfg,
+    make_probe_env_worker_cls,
+)
 
 from rlinf.config import (
     resolve_embodied_env_defaults,
@@ -42,9 +47,18 @@ from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.sim.rmbench import sim_worker as rmbench
 from rlinf.models.embodiment.maniskill_eef import EEFNormalizer, decode_eef_actions
+from rlinf.scheduler import Cluster
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.utils.rot6d import canonicalize_rot6d, tensor_rot6d_to_matrix
-from rlinf.workers.env.env_worker import EnvWorker
+
+
+@pytest.fixture(scope="module")
+def _envs_probe_pool():
+    pool = SingleActorProbePool(Cluster(num_nodes=1))
+    try:
+        yield pool
+    finally:
+        pool.close()
 
 
 def _env(env_type: str, total_num_envs: int, **fields) -> dict:
@@ -326,24 +340,12 @@ def test_removed_env_python_interpreter_path_fails_fast():
         validate_env_sandbox_cfg(full_cfg)
 
 
-def test_unified_env_registry_builtins_actions_and_hooks():
-    from pathlib import Path
+def test_env_registry_autodiscovery_and_no_eager_torch_ray():
+    import subprocess
+    import sys
 
-    import yaml
+    from rlinf.envs import EnvRegistry, LazyEnvLoader, ShellEnv
 
-    from rlinf.envs import (
-        ActionContext,
-        EnvRegistry,
-        LazyEnvLoader,
-        ShellEnv,
-        VectorEnv,
-        register_env,
-    )
-    from rlinf.envs.sim.libero.libero_env import LiberoEnv
-    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
-    from rlinf.envs.sim.world_model.env import WorldModelEnv
-
-    # Every in-tree environment auto-discovers via @register_env without a central catalog.
     discovered = EnvRegistry.list_envs()
     assert len(discovered) >= 28
     expected_builtins = {
@@ -381,16 +383,10 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         manifest = EnvRegistry.get(name)
         assert manifest.name == name
         if name == "shell":
-            assert manifest.batched is False
-            assert manifest.resolve_env_cls() is ShellEnv
+            assert manifest.batched is False and manifest.resolve_env_cls() is ShellEnv
         else:
             assert manifest.batched is True
             assert isinstance(manifest.loader, LazyEnvLoader)
-
-    # Auto-discovery imports zero torch/ray modules and stays order-invariant when a
-    # built-in package is imported directly before EnvRegistry.get(..., env_dir=...).
-    import subprocess
-    import sys
 
     probe = subprocess.run(
         [
@@ -419,14 +415,19 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
     assert "AUTODISCOVERY_OK" in probe.stdout
 
-    # Canonical names resolve cleanly; retired aliases are rejected.
+
+def test_env_registry_aliases_config_policies_and_hetero_yaml():
+    from pathlib import Path
+
+    import yaml
+
+    from rlinf.envs import EnvRegistry
+
     real_manifest = EnvRegistry.get("real")
-    assert real_manifest.name == "real"
-    assert real_manifest.physical is True
-    with pytest.raises(KeyError):
-        EnvRegistry.get("realworld")
-    with pytest.raises(KeyError):
-        EnvRegistry.get("wan_wm")
+    assert real_manifest.name == "real" and real_manifest.physical is True
+    for retired in ("realworld", "wan_wm"):
+        with pytest.raises(KeyError):
+            EnvRegistry.get(retired)
 
     assert EnvRegistry.get_config_policy("robodojo").supports_offload is False
     assert EnvRegistry.get_config_policy("robolab").supports_offload is False
@@ -458,7 +459,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     assert EnvRegistry.get_config_policy("maniskill").supports_concurrent_reset is False
     assert EnvRegistry.get_config_policy("d4rl").supports_concurrent_reset is False
 
-    # Config policies derive defaults cleanly for dict configs (from_yaml path).
     ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
     resolve_embodied_env_defaults(
         "maniskill",
@@ -475,7 +475,27 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             "behavior", {"base_config_name": "wrong_robot"}, {}, mode="train"
         )
 
-    # Action preparation lives on each simulator env class via prepare_actions(raw, context).
+    repo_root = Path(__file__).resolve().parents[2]
+    hetero_yaml = yaml.safe_load(
+        (
+            repo_root
+            / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    assert "sandboxes" not in hetero_yaml
+    for split in ("train", "eval"):
+        for env_name, block in hetero_yaml["env"][split]["envs"].items():
+            assert "python_interpreter_path" not in block
+            assert "sandbox" not in block
+            assert env_name in block["python"]
+
+
+def test_env_registry_prepare_actions_and_custom_registration():
+    from rlinf.envs import ActionContext, EnvRegistry, VectorEnv, register_env
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+
     raw = np.array([[[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.8]]], dtype=np.float32)
     libero_act = LiberoEnv.prepare_actions(
         raw.copy(),
@@ -500,10 +520,7 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     )
     assert wm_act[0, 0, -1] == pytest.approx(-1.0)
 
-    @register_env(
-        "unit_registry_action_env",
-        override=True,
-    )
+    @register_env("unit_registry_action_env", override=True)
     class _DummyRegisteredEnv(VectorEnv):
         def reset(self, *, seed=None, options=None, env_ids=None):
             return {}, {}
@@ -527,21 +544,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         np.testing.assert_allclose(doubled, raw * 2.0)
     finally:
         EnvRegistry.unregister("unit_registry_action_env")
-
-    # Migrated multi-env config declares per-env python without env-level python_interpreter_path.
-    repo_root = Path(__file__).resolve().parents[2]
-    hetero_yaml = yaml.safe_load(
-        (
-            repo_root
-            / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
-        ).read_text(encoding="utf-8")
-    )
-    assert "sandboxes" not in hetero_yaml
-    for split in ("train", "eval"):
-        for env_name, block in hetero_yaml["env"][split]["envs"].items():
-            assert "python_interpreter_path" not in block
-            assert "sandbox" not in block
-            assert env_name in block["python"]
 
 
 def test_simulator_prepare_actions_accepts_unregistered_out_of_tree_model(
@@ -757,67 +759,69 @@ def test_each_env_reports_its_own_metrics_beside_the_overall_ones():
     assert metrics["num_trajectories"] == 6
 
 
-def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
-    created = []
-
-    class Simulator:
-        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
-            created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
-
-    requested = []
-
-    def _make_resolver(name):
-        def _resolve(_env_cfg):
-            requested.append(name)
-            return Simulator
-
-        return _resolve
-
-    import rlinf.envs as envs_module
-    from rlinf.envs import EnvManifest, EnvRegistry, LazyEnvLoader
-
-    for name in ("libero", "maniskill"):
-        monkeypatch.setitem(
-            EnvRegistry._MANIFESTS,
-            name,
-            EnvManifest(
-                name=name,
-                batched=True,
-                loader=LazyEnvLoader(_make_resolver(name)),
-            ),
-        )
+def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(_envs_probe_pool):
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
         maniskill=_env(
             "maniskill", 8, override_cfgs=[{"scene": "first"}, {"scene": "second"}]
         ),
     )
-    worker = object.__new__(EnvWorker)
-    worker._rank = 3
-    worker.cfg = OmegaConf.create({"env": {}})
-    worker.stage_num = 2
-    worker._worker_info = None
-    worker.use_reward_model = False
-    worker.use_realworld_reward = False
-    worker.env_list = []
-    worker.eval_env_list = []
-    # The last of 4 workers is the second of the 2 hosting ManiSkill.
-    worker.train_assignment = EnvLayout(mode_cfg, 4, "env.train").assign(3)
-    worker.eval_assignment = None
 
-    worker.update_env_cfg()
-    envs = worker._setup_env_and_wrappers(
-        worker.train_assignment,
-        num_envs_per_stage=2,
-        insert_delay=False,
+    def _scenario(worker, m_cfg=mode_cfg):
+        from unittest import mock
+
+        import rlinf.envs as envs_module
+        from rlinf.envs import EnvManifest, EnvRegistry, LazyEnvLoader
+
+        created = []
+        requested = []
+
+        class Simulator:
+            def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
+                created.append(
+                    (cfg.env_type, num_envs, seed_offset, total_num_processes)
+                )
+
+        def _make_resolver(name):
+            def _resolve(_env_cfg):
+                requested.append(name)
+                return Simulator
+
+            return _resolve
+
+        patched = {
+            name: EnvManifest(
+                name=name,
+                batched=True,
+                loader=LazyEnvLoader(_make_resolver(name)),
+            )
+            for name in ("libero", "maniskill")
+        }
+        EnvRegistry.list_envs()
+        with mock.patch.dict(EnvRegistry._MANIFESTS, patched):
+            worker.train_assignment = EnvLayout(m_cfg, 4, "env.train").assign(3)
+            worker.eval_assignment = None
+            worker.update_env_cfg()
+            envs = worker._setup_env_and_wrappers(
+                worker.train_assignment,
+                num_envs_per_stage=2,
+                insert_delay=False,
+            )
+            try:
+                assert requested == ["maniskill"]
+                assert all(isinstance(env, envs_module.SyncEnvClient) for env in envs)
+                assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
+                assert m_cfg.envs.maniskill.override_cfg.scene == "second"
+            finally:
+                worker._close_env_clients()
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        OmegaConf.create({"env": {}, "rollout": {"pipeline_stage_num": 2}}),
+        _scenario,
+        rank=3,
     )
-    try:
-        assert requested == ["maniskill"]
-        assert all(isinstance(env, envs_module.SyncEnvClient) for env in envs)
-        assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
-        assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
-    finally:
-        worker._close_env_clients()
 
 
 def test_config_gives_a_heterogeneous_mode_the_loop_fields_rollout_reads():
@@ -1834,318 +1838,6 @@ def test_robodojo_and_robolab_training_recipes_compose(
     assert samples % cfg.actor.global_batch_size == 0
 
 
-def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
-    from types import SimpleNamespace
-
-    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
-
-    def _robolab_obs(num_envs: int) -> dict:
-        return {
-            "main_images": np.zeros((num_envs, 8, 8, 3), dtype=np.uint8),
-            "wrist_images": np.zeros((num_envs, 8, 8, 3), dtype=np.uint8),
-            "states": np.zeros((num_envs, 8), dtype=np.float32),
-            "task_descriptions": ["put the banana in the bowl"] * num_envs,
-            "active_mask": np.ones(num_envs, dtype=bool),
-        }
-
-    env = object.__new__(RoboLabEnv)
-    env.num_envs = 2
-    env._closed = True
-    env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
-    terminal_obs = _robolab_obs(2)
-    reset_obs = _robolab_obs(2)
-    reset_obs["states"][0, 0] = 1
-
-    result = {
-        "observation": reset_obs,
-        "final_observation": terminal_obs,
-        "final_mask": np.array([True, False]),
-        "executed_steps": np.array([2, 3]),
-        "rewards": np.array([[0, 1, 0], [0, 0, 0]], dtype=np.float32),
-        "terminations": np.array(
-            [[False, False, True], [False, False, False]], dtype=bool
-        ),
-        "truncations": np.zeros((2, 3), dtype=bool),
-        "episode": {
-            "success_once": np.array([1, 0], dtype=np.float32),
-            "return": np.array([1, 0], dtype=np.float32),
-            "episode_len": np.array([2, 3], dtype=np.float32),
-            "reward": np.array([0.5, 0], dtype=np.float32),
-        },
-    }
-    # Simulate Ray Plasma read-only NumPy deserialization.
-    for value in (
-        result["final_mask"],
-        result["executed_steps"],
-        result["rewards"],
-        result["terminations"],
-        result["truncations"],
-        *result["episode"].values(),
-    ):
-        value.setflags(write=False)
-
-    class RemoteChunkStep:
-        def remote(self, actions, collect_frames=False):
-            del actions, collect_frames
-            return result
-
-    env._process = SimpleNamespace(chunk_step=RemoteChunkStep())
-    monkeypatch.setattr(
-        "rlinf.envs.sim.robolab.robolab_env.ray.get", lambda value: value
-    )
-
-    import warnings
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        observations, rewards, terminations, truncations, infos = env.chunk_step(
-            np.zeros((2, 3, 8), dtype=np.float32)
-        )
-
-    assert not [w for w in caught if "not writable" in str(w.message)]
-
-    assert len(observations) == len(infos) == 1
-    assert rewards.shape == terminations.shape == truncations.shape == (2, 3)
-    assert infos[0]["valid_action_mask"].tolist() == [
-        [True, True, False],
-        [True, True, True],
-    ]
-    assert infos[0]["_final_observation"].tolist() == [True, False]
-    assert infos[0]["final_info"]["episode"]["return"].tolist() == [1, 0]
-    assert observations[0]["states"][0, 0].item() == 1
-    assert infos[0]["final_observation"]["states"][0, 0].item() == 0
-
-    # Eval envs must still emit valid_action_mask so CollectEpisode stays aligned.
-    env.cfg.is_eval = True
-    _, _, _, _, eval_infos = env.chunk_step(np.zeros((2, 3, 8), dtype=np.float32))
-    assert eval_infos[0]["valid_action_mask"].tolist() == [
-        [True, True, False],
-        [True, True, True],
-    ]
-
-
-def test_robolab_process_done_flags_and_partial_reset_contract():
-    from types import SimpleNamespace
-
-    from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
-
-    process_cls = RoboLabProcess.__ray_metadata__.modified_class
-
-    def _raw_obs(value: float) -> dict:
-        return {
-            "image_obs": {
-                "over_shoulder_left_camera": torch.full(
-                    (1, 4, 4, 3), int(value), dtype=torch.uint8
-                ),
-                "wrist_cam": torch.zeros((1, 4, 4, 3), dtype=torch.uint8),
-            },
-            "proprio_obs": {
-                "arm_joint_pos": torch.full((1, 7), value, dtype=torch.float32),
-                "gripper_pos": torch.zeros((1, 1), dtype=torch.float32),
-            },
-        }
-
-    def _make_process(
-        *, auto_reset: bool, max_steps: int | None, finish_on_step: int | None
-    ):
-        events: list[tuple[str, Any]] = []
-        step_counter = {"n": 0}
-
-        class FakeRecorder:
-            def export_episodes(self, env_ids=None):
-                events.append(("export_episodes", list(env_ids)))
-
-            def set_episode_index(self, episode_index, env_ids=None):
-                events.append(("set_episode_index", episode_index, list(env_ids)))
-
-        class FakeEnv:
-            device = torch.device("cpu")
-
-            def __init__(self):
-                self._frozen_envs = torch.zeros(1, dtype=torch.bool)
-                self._pre_step_frozen = torch.zeros(1, dtype=torch.bool)
-                self._env_results = {}
-                self._env_term_step = {}
-                self._has_stepped = True
-                self.recorder_manager = FakeRecorder()
-
-            @property
-            def active_env_ids(self):
-                return (~self._frozen_envs).nonzero(as_tuple=False).squeeze(-1).tolist()
-
-            def step(self, action):
-                del action
-                step_counter["n"] += 1
-                if finish_on_step is not None and step_counter["n"] == finish_on_step:
-                    self._frozen_envs[0] = True
-                    self._env_results[0] = True
-                return _raw_obs(float(step_counter["n"])), None, None, None, {}
-
-            def get_env_results(self):
-                return [
-                    {
-                        "env_id": 0,
-                        "success": self._env_results.get(0),
-                        "step": step_counter["n"],
-                    }
-                ]
-
-            def reset(self, seed=None, env_ids=None):
-                del seed
-                assert not self._has_stepped
-                events.append(("env.reset", env_ids.tolist()))
-                return _raw_obs(99.0), {}
-
-        proc = object.__new__(process_cls)
-        proc.env = FakeEnv()
-        proc._image_tools = SimpleNamespace(resize_with_pad=lambda img, h, w: img)
-        proc._end_episode = lambda env: events.append(("end_episode", None))
-        proc._get_current_subtask_info = lambda env, env_id=0: {"score": 0.5}
-        proc.enable_subtask = False
-        proc.prompt = "pick"
-        proc.timeline = SimpleNamespace(is_playing=lambda: True)
-        proc.kit_app = SimpleNamespace(update=lambda: None)
-        proc.num_envs = 1
-        proc.max_steps = max_steps
-        proc.auto_reset = auto_reset
-        proc.steps = np.zeros(1, dtype=np.int32)
-        proc.finished = np.zeros(1, dtype=bool)
-        proc.success = np.zeros(1, dtype=np.float32)
-        proc.score = np.zeros(1, dtype=np.float32)
-        proc.episode_indices = np.arange(1, dtype=np.int64)
-        proc.last_obs = _raw_obs(0.0)
-        proc.episode_open = True
-        return proc, events
-
-    # Eval (auto_reset=False): done appears once at finishing step, not duplicated at -1,
-    # and no final_observation/final_mask is emitted (avoiding double-pack and duplicate video frames).
-    eval_proc, _ = _make_process(auto_reset=False, max_steps=10, finish_on_step=2)
-    pack_calls = {"n": 0}
-    orig_pack = eval_proc._pack_obs
-
-    def _counting_pack(*args, **kwargs):
-        pack_calls["n"] += 1
-        return orig_pack(*args, **kwargs)
-
-    eval_proc._pack_obs = _counting_pack
-    eval_res = eval_proc.chunk_step(np.zeros((1, 4, 8), dtype=np.float32))
-    assert eval_res["terminations"].tolist() == [[False, True, False, False]]
-    assert not eval_res["truncations"].any()
-    assert eval_res["final_observation"] is None
-    assert eval_res["final_mask"] is None
-    assert pack_calls["n"] == 1
-
-    # Training (auto_reset=True) timeout: done stays on the real finishing step,
-    # recorder exports before reset, public env.reset(env_ids=...) supplies fresh
-    # post-reset obs, and episode index advances after.
-    train_proc, events = _make_process(
-        auto_reset=True, max_steps=2, finish_on_step=None
-    )
-    train_res = train_proc.chunk_step(np.zeros((1, 4, 8), dtype=np.float32))
-    assert not train_res["terminations"].any()
-    assert train_res["truncations"].tolist() == [[False, True, False, False]]
-    assert train_res["observation"]["states"][0, 0].item() == 99.0
-    assert train_res["final_observation"]["states"][0, 0].item() == 2.0
-    assert events == [
-        ("export_episodes", [0]),
-        ("env.reset", [0]),
-        ("set_episode_index", 1, [0]),
-    ]
-
-    # Training (auto_reset=True) mid-chunk success keeps rewards and terminations on the real step.
-    train_success_proc, _ = _make_process(
-        auto_reset=True, max_steps=10, finish_on_step=2
-    )
-    train_success_res = train_success_proc.chunk_step(
-        np.zeros((1, 4, 8), dtype=np.float32)
-    )
-    assert train_success_res["rewards"].tolist() == [[0.0, 1.0, 0.0, 0.0]]
-    assert train_success_res["terminations"].tolist() == [[False, True, False, False]]
-    assert not train_success_res["truncations"].any()
-
-    # Multi-env mid-chunk timeout: slot 0 times out at step 2 while slot 1 stays active to step 4.
-    # Slot 0 is frozen immediately and final_observation keeps its step-2 snapshot, not step-4 obs.
-    def _multi_raw_obs(values: list[float]) -> dict:
-        return {
-            "image_obs": {
-                "over_shoulder_left_camera": torch.stack(
-                    [torch.full((4, 4, 3), int(v), dtype=torch.uint8) for v in values]
-                ),
-                "wrist_cam": torch.zeros((len(values), 4, 4, 3), dtype=torch.uint8),
-            },
-            "proprio_obs": {
-                "arm_joint_pos": torch.stack(
-                    [torch.full((7,), v, dtype=torch.float32) for v in values]
-                ),
-                "gripper_pos": torch.zeros((len(values), 1), dtype=torch.float32),
-            },
-        }
-
-    frozen_during_steps: list[list[bool]] = []
-    multi_step = {"n": 0}
-
-    class MultiFakeEnv:
-        device = torch.device("cpu")
-
-        def __init__(self):
-            self._frozen_envs = torch.zeros(2, dtype=torch.bool)
-            self._pre_step_frozen = torch.zeros(2, dtype=torch.bool)
-            self._env_results = {}
-            self._env_term_step = {}
-            self._has_stepped = True
-            self.recorder_manager = None
-
-        @property
-        def active_env_ids(self):
-            return (~self._frozen_envs).nonzero(as_tuple=False).squeeze(-1).tolist()
-
-        def step(self, action):
-            del action
-            multi_step["n"] += 1
-            frozen_during_steps.append(self._frozen_envs.tolist())
-            # Overwrite both slots every step to confirm slot 0's snapshot came from step 2.
-            val = float(multi_step["n"])
-            return _multi_raw_obs([val * 10.0, val]), None, None, None, {}
-
-        def get_env_results(self):
-            return [
-                {"env_id": i, "success": None, "step": multi_step["n"]}
-                for i in range(2)
-            ]
-
-        def reset(self, seed=None, env_ids=None):
-            del seed, env_ids
-            return _multi_raw_obs([99.0, float(multi_step["n"])]), {}
-
-    multi_proc = object.__new__(process_cls)
-    multi_proc.env = MultiFakeEnv()
-    multi_proc._image_tools = SimpleNamespace(resize_with_pad=lambda img, h, w: img)
-    multi_proc._end_episode = lambda env: None
-    multi_proc._get_current_subtask_info = lambda env, env_id=0: {"score": 0.5}
-    multi_proc.enable_subtask = False
-    multi_proc.prompt = "pick"
-    multi_proc.timeline = SimpleNamespace(is_playing=lambda: True)
-    multi_proc.kit_app = SimpleNamespace(update=lambda: None)
-    multi_proc.num_envs = 2
-    multi_proc.max_steps = 4
-    multi_proc.auto_reset = True
-    multi_proc.steps = np.array([2, 0], dtype=np.int32)
-    multi_proc.finished = np.zeros(2, dtype=bool)
-    multi_proc.success = np.zeros(2, dtype=np.float32)
-    multi_proc.score = np.zeros(2, dtype=np.float32)
-    multi_proc.episode_indices = np.arange(2, dtype=np.int64)
-    multi_proc.last_obs = _multi_raw_obs([0.0, 0.0])
-    multi_proc.episode_open = True
-
-    multi_res = multi_proc.chunk_step(np.zeros((2, 3, 8), dtype=np.float32))
-    # Slot 0 hit max_steps=4 at sub-step 2, so sub-step 3 saw slot 0 frozen.
-    assert frozen_during_steps == [[False, False], [False, False], [True, False]]
-    assert multi_res["final_mask"].tolist() == [True, False]
-    assert multi_res["final_observation"]["states"][0, 0].item() == 20.0
-    assert multi_res["observation"]["states"][0, 0].item() == 99.0
-    assert multi_res["observation"]["states"][1, 0].item() == 3.0
-
-
 def test_hetero_model_envs_config_validation(monkeypatch):
     from pathlib import Path
 
@@ -2543,73 +2235,83 @@ def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
     assert nvidia_soft_args["sim_backend"] == "physx_cuda"
 
 
-def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
-    import threading
-    import time
-    from types import SimpleNamespace
-
-    class _TimedResetEnv:
-        def __init__(self, stage_id: int, barrier: threading.Barrier | None):
-            self.stage_id = stage_id
-            self.barrier = barrier
-
-        def update_reset_state_ids(self) -> None:
-            return None
-
-        def reset(self):
-            if self.barrier is not None:
-                self.barrier.wait(timeout=2.0)
-            else:
-                time.sleep(0.05)
-            return {"stage": torch.tensor([self.stage_id])}, {}
-
-    def _make_worker(env_type: str, envs: list[_TimedResetEnv]) -> EnvWorker:
-        worker = object.__new__(EnvWorker)
-        worker.stage_num = len(envs)
-        worker.train_num_envs_per_stage = 1
-        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
-        worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"env_type": env_type, "auto_reset": False})
+def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy(_envs_probe_pool):
+    def _cfg(env_type: str, num_stages: int):
+        return OmegaConf.create(
+            {
+                "rollout": {"pipeline_stage_num": num_stages},
+                "actor": {"model": {"num_action_chunks": 2}},
+                "env": {
+                    "train": {
+                        "env_type": env_type,
+                        "auto_reset": False,
+                        "total_num_envs": num_stages,
+                        "enable_offload": False,
+                    }
+                },
+            }
         )
-        worker.env_list = envs
-        worker.enable_offload = False
-        worker.train_enable_offload = False
-        worker._accelerator_type = EnvWorker.accelerator_type
-        worker._timer_metrics = {}
-        return worker
 
-    # Concurrent-capable env ("libero") hits the 2-thread barrier simultaneously
-    # and returns outputs in stage order.
-    barrier = threading.Barrier(2)
-    concurrent_worker = _make_worker(
-        "libero", [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
+    def _run_concurrent(worker):
+        import threading
+
+        class _TimedResetEnv:
+            def __init__(self, stage_id: int, barrier: threading.Barrier):
+                self.stage_id = stage_id
+                self.barrier = barrier
+
+            def update_reset_state_ids(self) -> None:
+                return None
+
+            def reset(self):
+                self.barrier.wait(timeout=2.0)
+                return {"stage": torch.tensor([self.stage_id])}, {}
+
+        barrier = threading.Barrier(2)
+        worker.env_list = [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
+        outputs = worker.bootstrap_step()
+        assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _cfg("libero", 2),
+        _run_concurrent,
     )
-    outputs = EnvWorker.bootstrap_step.__wrapped__(concurrent_worker)
-    assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
 
-    # Non-concurrent env ("maniskill") runs stages serially on the calling thread.
-    active = 0
-    max_active = 0
+    def _run_serial(worker):
+        import threading
 
-    class _SerialCheckEnv:
-        def __init__(self, stage_id: int):
-            self.stage_id = stage_id
+        active = 0
+        max_active = 0
+        gate = threading.Event()
 
-        def update_reset_state_ids(self) -> None:
-            return None
+        class _SerialCheckEnv:
+            def __init__(self, stage_id: int):
+                self.stage_id = stage_id
 
-        def reset(self):
-            nonlocal active, max_active
-            active += 1
-            max_active = max(max_active, active)
-            time.sleep(0.03)
-            active -= 1
-            return {"stage": torch.tensor([self.stage_id])}, {}
+            def update_reset_state_ids(self) -> None:
+                return None
 
-    serial_worker = _make_worker("maniskill", [_SerialCheckEnv(0), _SerialCheckEnv(1)])
-    serial_outputs = EnvWorker.bootstrap_step.__wrapped__(serial_worker)
-    assert max_active == 1
-    assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
+            def reset(self):
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                gate.wait(0.03)
+                active -= 1
+                return {"stage": torch.tensor([self.stage_id])}, {}
+
+        worker.env_list = [_SerialCheckEnv(0), _SerialCheckEnv(1)]
+        serial_outputs = worker.bootstrap_step()
+        assert max_active == 1
+        assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
+
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        _cfg("maniskill", 2),
+        _run_serial,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2816,371 +2518,6 @@ def test_apply_software_render_env_and_sim_policies(tmp_path, monkeypatch):
         }
     finally:
         in_proc.close()
-
-
-def test_robocasa_worker_and_chunk_step_skip_intermediate_renders():
-    from types import SimpleNamespace
-
-    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
-    from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
-
-    # RobocasaWorkerEnv toggles only image/depth observables through nested .env wrappers.
-    class _Obs:
-        def __init__(self) -> None:
-            self._enabled = True
-
-    obs_map = {
-        "robot0_agentview_left_image": _Obs(),
-        "robot0_eye_in_hand_image": _Obs(),
-        "robot0_agentview_left_depth": _Obs(),
-        "robot0_eef_pos": _Obs(),
-    }
-    raw_robosuite = SimpleNamespace(_observables=obs_map)
-    wrapped = SimpleNamespace(env=raw_robosuite)
-    worker = RobocasaWorkerEnv(lambda: wrapped)
-
-    worker.set_camera_rendering(False)
-    assert obs_map["robot0_agentview_left_image"]._enabled is False
-    assert obs_map["robot0_eye_in_hand_image"]._enabled is False
-    assert obs_map["robot0_agentview_left_depth"]._enabled is False
-    assert obs_map["robot0_eef_pos"]._enabled is True
-
-    worker.set_camera_rendering(True)
-    assert all(o._enabled for o in obs_map.values())
-
-    # RobocasaEnv toggles set_camera_rendering and always re-enables in finally.
-    rc_events: list[tuple[str, Any]] = []
-
-    class _FakeRobocasaVec:
-        def __init__(self, fail_at: int | None = None) -> None:
-            self.fail_at = fail_at
-            self.step_count = 0
-
-        def set_camera_rendering(self, enabled: bool) -> None:
-            rc_events.append(("render", enabled))
-
-        def call(self, method: str, actions: Any):
-            self.step_count += 1
-            rc_events.append((method, self.step_count))
-            if self.fail_at is not None and self.step_count == self.fail_at:
-                raise RuntimeError("boom")
-            return [
-                (
-                    {
-                        "robot0_agentview_left_image": np.zeros(
-                            (4, 4, 3), dtype=np.uint8
-                        ),
-                        "robot0_base_to_eef_pos": np.zeros(3, dtype=np.float32),
-                    },
-                    0.0,
-                    False,
-                    {"success": False, "ep_meta": {"lang": "close"}},
-                )
-                for _ in range(len(actions.values))
-            ]
-
-    renv = object.__new__(RobocasaEnv)
-    renv.cfg = OmegaConf.create(
-        {
-            "max_episode_steps": 50,
-            "image_space": "2views",
-            "state_space": "16d",
-            "reward_coef": 1.0,
-        }
-    )
-    renv.num_envs = 2
-    renv._is_start = False
-    renv.auto_reset = False
-    renv.ignore_terminations = False
-    renv.use_rel_reward = False
-    renv.prev_step_reward = np.zeros(2)
-    renv.success_once = np.zeros(2, dtype=bool)
-    renv.returns = np.zeros(2)
-    renv._elapsed_steps = np.zeros(2, dtype=np.int32)
-    renv._wrap_obs = lambda raw, _infos: {"wrapped": len(raw)}
-    renv.env = _FakeRobocasaVec()
-    renv.skip_intermediate_renders = True
-
-    rc_obs, _, _, _, _ = renv.chunk_step(np.zeros((2, 3, 7), dtype=np.float32))
-    assert rc_events == [
-        ("render", False),
-        ("step", 1),
-        ("step", 2),
-        ("render", True),
-        ("step", 3),
-    ]
-    assert rc_obs == [None, None, {"wrapped": 2}]
-
-    rc_events.clear()
-    renv.env = _FakeRobocasaVec(fail_at=2)
-    with pytest.raises(RuntimeError, match="boom"):
-        renv.chunk_step(np.zeros((2, 3, 7), dtype=np.float32))
-    assert rc_events[-1] == ("render", True)
-
-
-def test_calvin_worker_and_chunk_step_skip_intermediate_renders(monkeypatch):
-    pytest.importorskip("calvin_env")
-    import os
-
-    from rlinf.envs.host import HostCapabilities
-    from rlinf.envs.sim.calvin import benchmark as calvin_benchmark
-    from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv, _CalvinWorkerEnv
-
-    # On compute-only hosts, make_env disables EGL unless explicitly requested.
-    soft_host = HostCapabilities(
-        os_name="Linux",
-        arch="aarch64",
-        kernel="6.8.0",
-        cpu_count=8,
-        available_cpus=tuple(range(8)),
-        numa_cpus=(tuple(range(8)),),
-        total_memory_mb=65536,
-        has_kvm_rw=False,
-        render_nodes=(),
-        has_hardware_graphics=False,
-        software_vulkan_icd=None,
-        has_osmesa=True,
-        default_shader_cache_dir="/tmp/shader_cache",
-    )
-    monkeypatch.setattr(HostCapabilities, "probe", classmethod(lambda cls: soft_host))
-    seen_use_egl: list[bool] = []
-    monkeypatch.setattr(
-        calvin_benchmark.hydra.utils,
-        "instantiate",
-        lambda _cfg, **kw: seen_use_egl.append(bool(kw["use_egl"])) or object(),
-    )
-    calvin_benchmark.make_env()
-    calvin_benchmark.make_env(use_egl=True)
-    assert seen_use_egl == [False, True]
-
-    calls: list[str] = []
-
-    class _FakeCalvin:
-        def get_camera_obs(self):
-            calls.append("render")
-            return {"rgb_static": np.zeros((4, 4, 3), dtype=np.uint8)}, {}
-
-        def step(self, _action):
-            rgb, depth = self.get_camera_obs()
-            return {"rgb_obs": rgb, "depth_obs": depth}, 0.0, False, {}
-
-        def close(self):
-            pass
-
-    calvin_worker = _CalvinWorkerEnv(_FakeCalvin)
-    calvin_worker.set_camera_rendering(False)
-    obs_off, _, _, _ = calvin_worker.step(np.zeros(7))
-    assert obs_off["rgb_obs"] == {}
-    assert calls == []
-
-    calvin_worker.set_camera_rendering(True)
-    obs_on, _, _, _ = calvin_worker.step(np.zeros(7))
-    assert "rgb_static" in obs_on["rgb_obs"]
-    assert calls == ["render"]
-
-    calvin_events: list[tuple[str, Any]] = []
-
-    class _FakeCalvinVec:
-        def set_camera_rendering(self, enabled: bool) -> None:
-            calvin_events.append(("render", enabled))
-
-        def call(self, method: str, actions: Any):
-            calvin_events.append((method, len(actions.values)))
-            return [
-                (
-                    {
-                        # Match PyBullet TinyRenderer's int64 RGB output.
-                        "rgb_obs": {
-                            "rgb_static": np.zeros((4, 4, 3), dtype=np.int64),
-                            "rgb_gripper": np.zeros((4, 4, 3), dtype=np.int64),
-                        },
-                        "robot_obs": np.zeros(15, dtype=np.float32),
-                    },
-                    0.0,
-                    False,
-                    {"scene_info": {}},
-                )
-                for _ in range(len(actions.values))
-            ]
-
-    cenv = object.__new__(CalvinEnv)
-    cenv.cfg = OmegaConf.create(
-        {
-            "max_episode_steps": 50,
-            "reward_coef": 1.0,
-            "task_suite_name": "calvin_d",
-        }
-    )
-    cenv.seed_offset = 1
-    cenv.num_envs = 2
-    cenv.auto_reset = False
-    cenv.ignore_terminations = False
-    cenv.use_rel_reward = False
-    cenv.prev_step_reward = np.zeros(2)
-    cenv.success_once = np.zeros(2, dtype=bool)
-    cenv.returns = np.zeros(2)
-    cenv._elapsed_steps = np.zeros(2, dtype=np.int32)
-    cenv.current_task_idx = np.zeros(2, dtype=np.int32)
-    cenv.task_descriptions = ["push", "push"]
-    cenv._check_subtask_success = lambda _infos: np.zeros(2, dtype=bool)
-    cenv._reset_current_task = lambda _s, _infos: None
-    cenv.env = _FakeCalvinVec()
-    cenv.skip_intermediate_renders = True
-
-    # On compute-only hosts, get_env_fns leaves EGL_VISIBLE_DEVICES unset.
-    monkeypatch.delenv("EGL_VISIBLE_DEVICES", raising=False)
-    fns = cenv.get_env_fns()
-    fns[0]()
-    assert "EGL_VISIBLE_DEVICES" not in os.environ
-
-    obs_list, _, _, _, _ = cenv.chunk_step(np.zeros((2, 4, 7), dtype=np.float32))
-    assert calvin_events == [
-        ("render", False),
-        ("step", 2),
-        ("step", 2),
-        ("step", 2),
-        ("render", True),
-        ("step", 2),
-    ]
-    assert obs_list[:3] == [None, None, None]
-    assert obs_list[-1] is not None and obs_list[-1]["main_images"].shape == (
-        2,
-        4,
-        4,
-        3,
-    )
-    assert obs_list[-1]["main_images"].dtype == torch.uint8
-    assert obs_list[-1]["wrist_images"].dtype == torch.uint8
-
-
-def test_metaworld_chunk_step_skip_intermediate_renders():
-    pytest.importorskip("metaworld")
-    from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
-
-    render_calls = 0
-
-    class _FakeVecEnv:
-        def call(self, method: str, actions: Any):
-            assert method == "step"
-            batch = len(actions.values)
-            return [
-                (np.zeros(39, dtype=np.float32), 0.0, False, False, {"success": 0.0})
-                for _ in range(batch)
-            ]
-
-        def render(self):
-            nonlocal render_calls
-            render_calls += 1
-            return [
-                np.zeros((8, 8, 3), dtype=np.uint8),
-                np.zeros((8, 8, 3), dtype=np.uint8),
-            ]
-
-    env = object.__new__(MetaWorldEnv)
-    env.cfg = OmegaConf.create({"max_episode_steps": 50, "reward_coef": 1.0})
-    env.num_envs = 2
-    env.use_async_vector_env = False
-    env.auto_reset = False
-    env.ignore_terminations = False
-    env.use_rel_reward = False
-    env.prev_step_reward = np.zeros(2)
-    env.success_once = np.zeros(2, dtype=bool)
-    env.returns = np.zeros(2)
-    env._elapsed_steps = np.zeros(2, dtype=np.int32)
-    env.task_descriptions = ["reach", "reach"]
-    env.env = _FakeVecEnv()
-    env.skip_intermediate_renders = True
-
-    actions = np.zeros((2, 5, 4), dtype=np.float32)
-    obs_list, _, _, _, _ = env.chunk_step(actions)
-    assert render_calls == 1
-    assert obs_list[:4] == [None, None, None, None]
-    assert obs_list[-1] is not None and obs_list[-1]["main_images"].shape == (
-        2,
-        8,
-        8,
-        3,
-    )
-
-    render_calls = 0
-    env.skip_intermediate_renders = False
-    obs_list_full, _, _, _, _ = env.chunk_step(actions)
-    assert render_calls == 5
-    assert all(o is not None for o in obs_list_full)
-
-
-def test_maniskill_chunk_step_skip_intermediate_renders():
-    pytest.importorskip("mani_skill")
-    from mani_skill.envs.utils.observations import parse_obs_mode_to_struct
-
-    from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
-
-    seen_modes: list[tuple[str, bool]] = []
-
-    class _FakeBaseEnv:
-        def __init__(
-            self, obs_mode: str = "rgb+state", fail_at: int | None = None
-        ) -> None:
-            self._obs_mode = obs_mode
-            self.obs_mode_struct = parse_obs_mode_to_struct(obs_mode)
-            self.device = torch.device("cpu")
-            self.num_envs = 2
-            self.fail_at = fail_at
-            self.calls = 0
-
-        @property
-        def unwrapped(self):
-            return self
-
-        def step(self, _actions):
-            self.calls += 1
-            seen_modes.append((self._obs_mode, bool(self.obs_mode_struct.state)))
-            # Mirrors ManiSkill BaseEnv._flatten_raw_obs: when obs_mode == "none"
-            # returns {}, leaving obs_mode_struct.state=True raises KeyError("agent").
-            raw_obs = {} if self._obs_mode == "none" else {"agent": {}, "extra": {}}
-            if self.obs_mode_struct.state:
-                raw_obs.pop("agent")
-                raw_obs.pop("extra")
-            if self.fail_at is not None and self.calls == self.fail_at:
-                raise RuntimeError("step failed")
-            return (
-                None if self._obs_mode == "none" else {"rendered": True},
-                torch.zeros(2),
-                torch.zeros(2, dtype=torch.bool),
-                torch.zeros(2, dtype=torch.bool),
-                {},
-            )
-
-    ms_env = object.__new__(ManiskillEnv)
-    ms_env.env = _FakeBaseEnv("rgb+state")
-    orig_struct = ms_env.env.obs_mode_struct
-    ms_env.auto_reset = False
-    ms_env.ignore_terminations = False
-    ms_env.use_rel_reward = False
-    ms_env.record_metrics = False
-    ms_env.skip_intermediate_renders = True
-    ms_env._wrap_obs = lambda raw, infos=None: {"wrapped": raw["rendered"]}
-    ms_env._calc_step_reward = lambda reward, _infos: reward
-    ms_env._record_metrics = lambda _reward, infos: infos
-
-    actions = torch.zeros((2, 4, 7))
-    obs_list, _, _, _, _ = ms_env.chunk_step(actions)
-    assert seen_modes == [
-        ("none", False),
-        ("none", False),
-        ("none", False),
-        ("rgb+state", True),
-    ]
-    assert obs_list == [None, None, None, {"wrapped": True}]
-    assert ms_env.env._obs_mode == "rgb+state"
-    assert ms_env.env.obs_mode_struct == orig_struct
-
-    seen_modes.clear()
-    ms_env.env = _FakeBaseEnv("rgb+state", fail_at=2)
-    with pytest.raises(RuntimeError, match="step failed"):
-        ms_env.chunk_step(actions)
-    assert ms_env.env._obs_mode == "rgb+state"
-    assert ms_env.env.obs_mode_struct == orig_struct
 
 
 def test_robotwin_install_software_shader_fallback():
@@ -3520,65 +2857,76 @@ def test_local_worker_layout_stage_context_lp_recompute_and_numa_remainder(
     assert flat == list(range(43))
 
 
-def test_env_server_stage_context_and_concurrent_bootstrap_real_client(monkeypatch):
-    import threading
-    from types import SimpleNamespace
+def test_env_server_stage_context_and_concurrent_bootstrap_real_client(
+    _envs_probe_pool,
+):
+    cfg = OmegaConf.create(
+        {
+            "rollout": {"pipeline_stage_num": 2},
+            "env": {
+                "train": {
+                    "env_type": "libero",
+                    "auto_reset": False,
+                    "total_num_envs": 4,
+                }
+            },
+            "actor": {"model": {"num_action_chunks": 2}},
+        }
+    )
 
-    from rlinf.envs.process import ProcessConfig
-    from rlinf.envs.serving import EnvClient
-    from rlinf.workers.env.env_worker import EnvWorker
+    def _scenario(worker):
+        import threading
+        from unittest import mock
 
-    barrier = threading.Barrier(2)
-    seen_layouts: list[tuple[int, int]] = []
+        from rlinf.envs.process import ProcessConfig
+        from rlinf.envs.serving import EnvClient
 
-    class _RealStageEnv:
-        def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
-            self.seed_offset = seed_offset
-            seen_layouts.append(
-                ProcessConfig.local_worker_layout(
-                    num_envs,
-                    seed_offset=seed_offset,
-                    total_num_processes=total_num_processes,
-                    worker_info=None,
+        barrier = threading.Barrier(2)
+        seen_layouts: list[tuple[int, int]] = []
+
+        class _RealStageEnv:
+            def __init__(self, cfg, num_envs, seed_offset, total_num_processes):
+                self.seed_offset = seed_offset
+                seen_layouts.append(
+                    ProcessConfig.local_worker_layout(
+                        num_envs,
+                        seed_offset=seed_offset,
+                        total_num_processes=total_num_processes,
+                        worker_info=None,
+                    )
                 )
-            )
 
-        def update_reset_state_ids(self) -> None:
-            return None
+            def update_reset_state_ids(self) -> None:
+                return None
 
-        def reset(self):
-            barrier.wait(timeout=5.0)
-            return {"stage": torch.tensor([self.seed_offset])}, {}
+            def reset(self):
+                barrier.wait(timeout=5.0)
+                return {"stage": torch.tensor([self.seed_offset])}, {}
 
-        def close(self) -> None:
-            return None
+            def close(self) -> None:
+                return None
 
-    monkeypatch.setenv("NODE_LOCAL_WORLD_SIZE", "4")
-    monkeypatch.setenv("NODE_LOCAL_RANK", "1")
-    with EnvClient.launch(
-        _RealStageEnv,
-        num_envs=[2, 2],
-        batched=True,
-    ).sync() as root:
-        # Real EnvServer propagates stage_context (stage_id=0,1; stages_per_worker=2)
-        # even when worker_info=None and total_num_processes=1.
-        assert seen_layouts == [(4, 16), (6, 16)]
+        with mock.patch.dict(
+            os.environ, {"NODE_LOCAL_WORLD_SIZE": "4", "NODE_LOCAL_RANK": "1"}
+        ):
+            with EnvClient.launch(
+                _RealStageEnv,
+                num_envs=[2, 2],
+                batched=True,
+            ).sync() as root:
+                assert seen_layouts == [(4, 16), (6, 16)]
+                worker.env_list = [root[0], root[1]]
+                outputs = worker.bootstrap_step()
+                assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
 
-        worker = object.__new__(EnvWorker)
-        worker.stage_num = 2
-        worker.train_num_envs_per_stage = 2
-        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
-        worker.train_assignment = SimpleNamespace(
-            cfg=OmegaConf.create({"env_type": "libero", "auto_reset": False})
-        )
-        worker.env_list = [root[0], root[1]]
-        worker.enable_offload = False
-        worker.train_enable_offload = False
-        worker._accelerator_type = EnvWorker.accelerator_type
-        worker._timer_metrics = {}
-
-        outputs = EnvWorker.bootstrap_step.__wrapped__(worker)
-        assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+    _envs_probe_pool.run(
+        make_probe_env_worker_cls(),
+        (make_cpu_placement_cfg(),),
+        cfg,
+        _scenario,
+        rank=0,
+        world_size=1,
+    )
 
 
 @pytest.fixture
@@ -4397,348 +3745,898 @@ def test_apply_in_child_caps_mkl_via_c_abi(tmp_path):
         assert opened_libs == []
 
 
-def test_robotwin_chunk_rewards_and_dones_align_with_valid_action_mask(monkeypatch):
+@pytest.mark.cpu_only
+def test_policy_obs_spec_conformance_and_idempotence_property() -> None:
+    """Hypothesis property test: PolicyObsSpec projects keys, resizes images idempotently, and never mutates input."""
+    from hypothesis import HealthCheck, given, settings
+    from hypothesis import strategies as st
+
+    from rlinf.envs.policy_obs import PolicyObsSpec
+
+    @settings(
+        max_examples=80,
+        deadline=None,
+        suppress_health_check=[HealthCheck.too_slow],
+    )
+    @given(
+        selected_keys=st.one_of(
+            st.none(),
+            st.lists(
+                st.sampled_from(PolicyObsSpec.KEYS),
+                min_size=0,
+                max_size=len(PolicyObsSpec.KEYS),
+                unique=True,
+            ),
+        ),
+        target_hw=st.one_of(
+            st.none(),
+            st.tuples(
+                st.integers(min_value=2, max_value=12),
+                st.integers(min_value=2, max_value=12),
+            ),
+        ),
+        src_h=st.integers(min_value=2, max_value=10),
+        src_w=st.integers(min_value=2, max_value=10),
+        batch_size=st.integers(min_value=1, max_value=3),
+        use_uint8=st.booleans(),
+        const_val=st.integers(min_value=0, max_value=255),
+    )
+    def _check(
+        selected_keys: list[str] | None,
+        target_hw: tuple[int, int] | None,
+        src_h: int,
+        src_w: int,
+        batch_size: int,
+        use_uint8: bool,
+        const_val: int,
+    ) -> None:
+        dtype = torch.uint8 if use_uint8 else torch.float32
+        fill = const_val if use_uint8 else float(const_val) / 255.0
+        main_img = torch.full((batch_size, src_h, src_w, 3), fill, dtype=dtype)
+        wrist_img = torch.full((batch_size, 2, src_h, src_w, 3), fill, dtype=dtype)
+        states = torch.ones((batch_size, 7), dtype=torch.float32)
+        active_mask = torch.ones((batch_size,), dtype=torch.bool)
+        obs = {
+            "main_images": main_img,
+            "wrist_images": wrist_img,
+            "states": states,
+            "task_descriptions": [f"t-{i}" for i in range(batch_size)],
+            "active_mask": active_mask,
+            "history": {
+                "main_images": main_img.unsqueeze(1),
+                "states": states.unsqueeze(1),
+            },
+        }
+        spec = PolicyObsSpec(keys=selected_keys, image_size=target_hw)
+        out = spec.apply(obs)
+        out2 = spec.apply(out)
+
+        # Control keys always pass through unchanged.
+        assert torch.equal(out["active_mask"], active_mask)
+        assert obs["main_images"].shape == (batch_size, src_h, src_w, 3)
+
+        expected_hw = target_hw if target_hw is not None else (src_h, src_w)
+        if selected_keys is not None:
+            for k in PolicyObsSpec.KEYS:
+                if k not in selected_keys:
+                    assert out[k] is None and out2[k] is None
+
+        if selected_keys is None or "main_images" in selected_keys:
+            assert out["main_images"].shape == (batch_size, *expected_hw, 3)
+            assert out["main_images"].dtype == dtype
+            assert torch.allclose(
+                out["main_images"].float(),
+                torch.full_like(out["main_images"].float(), float(fill)),
+                atol=1e-4,
+            )
+            assert torch.equal(out2["main_images"], out["main_images"])
+            assert out["history"]["main_images"].shape == (
+                batch_size,
+                1,
+                *expected_hw,
+                3,
+            )
+            assert torch.equal(
+                out2["history"]["main_images"], out["history"]["main_images"]
+            )
+
+        if selected_keys is None or "wrist_images" in selected_keys:
+            assert out["wrist_images"].shape == (batch_size, 2, *expected_hw, 3)
+            assert torch.equal(out2["wrist_images"], out["wrist_images"])
+
+    _check()
+
+    with pytest.raises(ValueError, match="unknown keys"):
+        PolicyObsSpec(keys=["not_a_key"])
+    with pytest.raises(ValueError, match=r"\[height, width\]"):
+        PolicyObsSpec(image_size=[64])
+
+
+def test_batch_vector_env_differential_state_machine() -> None:
+    """Differential stateful model: BatchVectorEnv matches a reference list of single Envs."""
+    from hypothesis import settings
+    from hypothesis import strategies as st
+    from hypothesis.stateful import (
+        RuleBasedStateMachine,
+        invariant,
+        rule,
+        run_state_machine_as_test,
+    )
+
+    from rlinf.envs import BatchVectorEnv, Env
+
+    class _ProbeEnv(Env):
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.pos = 0
+            self.steps = 0
+
+        def reset(self, *, seed=None, options=None):
+            self.pos = int(seed or 0)
+            self.steps = 0
+            return (
+                {"pos": np.array([self.pos, self.idx], dtype=np.int64)},
+                {"reset_seed": self.pos},
+            )
+
+        def step(self, action):
+            delta = int(action)
+            self.pos += delta
+            self.steps += 1
+            terminated = self.steps >= 5
+            truncated = self.pos > 50
+            return (
+                {"pos": np.array([self.pos, self.idx], dtype=np.int64)},
+                float(delta),
+                terminated,
+                truncated,
+                {"steps": self.steps},
+            )
+
+        def read_state(self) -> tuple[int, int, int]:
+            return (self.idx, self.pos, self.steps)
+
+    class BatchVectorEnvStateMachine(RuleBasedStateMachine):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n = 4
+            self.refs = [_ProbeEnv(i) for i in range(self.n)]
+            self.vec = BatchVectorEnv(
+                [lambda i=i: _ProbeEnv(i) for i in range(self.n)],
+                in_process=True,
+            )
+            self.reset_all(seed=10)
+
+        def teardown(self) -> None:
+            self.vec.close()
+
+        @rule(seed=st.integers(min_value=0, max_value=20))
+        def reset_all(self, seed: int) -> None:
+            obs, _ = self.vec.reset(seed=seed)
+            ref_obs = [self.refs[i].reset(seed=seed + i)[0] for i in range(self.n)]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([o["pos"] for o in ref_obs], axis=0)
+            )
+
+        @rule(
+            subset=st.lists(
+                st.integers(min_value=0, max_value=3),
+                min_size=1,
+                max_size=4,
+                unique=True,
+            ),
+            base_seed=st.integers(min_value=0, max_value=20),
+        )
+        def reset_subset(self, subset: list[int], base_seed: int) -> None:
+            seeds = [base_seed + k for k in range(len(subset))]
+            obs, _ = self.vec.reset(seed=seeds, env_ids=subset)
+            ref_obs = [
+                self.refs[idx].reset(seed=s)[0]
+                for idx, s in zip(subset, seeds, strict=True)
+            ]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([o["pos"] for o in ref_obs], axis=0)
+            )
+
+        @rule(
+            actions=st.lists(
+                st.integers(min_value=-5, max_value=15), min_size=4, max_size=4
+            )
+        )
+        def step_all(self, actions: list[int]) -> None:
+            obs, rewards, terms, truncs, _ = self.vec.step(actions)
+            ref_res = [self.refs[i].step(actions[i]) for i in range(self.n)]
+            np.testing.assert_array_equal(
+                obs["pos"], np.stack([r[0]["pos"] for r in ref_res], axis=0)
+            )
+            assert list(rewards) == [r[1] for r in ref_res]
+            assert list(terms) == [r[2] for r in ref_res]
+            assert list(truncs) == [r[3] for r in ref_res]
+
+        @rule(
+            subset=st.lists(
+                st.integers(min_value=0, max_value=3),
+                min_size=1,
+                max_size=4,
+                unique=True,
+            )
+        )
+        def query_subset_and_index(self, subset: list[int]) -> None:
+            assert self.vec.on(subset).read_state() == [
+                self.refs[i].read_state() for i in subset
+            ]
+            first = subset[0]
+            assert self.vec[first].read_state() == self.refs[first].read_state()
+
+        @invariant()
+        def all_worker_states_match_reference(self) -> None:
+            assert self.vec.read_state() == [r.read_state() for r in self.refs]
+
+    run_state_machine_as_test(
+        BatchVectorEnvStateMachine,
+        settings=settings(max_examples=20, stateful_step_count=15, deadline=None),
+    )
+
+
+def test_embodied_runners_delegate_eval_finalization_to_env_hook():
     from types import SimpleNamespace
 
-    from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
+    from rlinf.runners.embodied_eval_runner import EmbodiedEvalRunner
+    from rlinf.runners.embodied_runner import EmbodiedRunner
 
-    monkeypatch.setattr(
-        RoboTwinEnv, "device", property(lambda self: torch.device("cpu"))
-    )
-    env = object.__new__(RoboTwinEnv)
-    env.num_envs = 2
-    env.auto_reset = True
-    env.ignore_terminations = False
-    env.use_custom_reward = True
-    env.use_rel_reward = False
-    env.record_metrics = True
-    env.skip_intermediate_renders = True
-    env.cfg = OmegaConf.create(
+    class _Handle:
+        def __init__(self, value):
+            self._value = value
+
+        def done(self):
+            return True
+
+        def wait(self):
+            return self._value
+
+    class _FakeEnv:
+        def __init__(self, finalized):
+            self._finalized = finalized
+            self.calls = []
+
+        def evaluate(self, **_kwargs):
+            return _Handle([{"success_once": torch.tensor([1.0, 0.0])}])
+
+        def execute_on(self, *ranks):
+            self._ranks = ranks
+            return self
+
+        def finalize_eval_results(self, env_results, step=None):
+            self.calls.append((self._ranks, len(env_results), step))
+            return _Handle([self._finalized])
+
+    class _FakeRollout:
+        def evaluate(self, **_kwargs):
+            return _Handle([None])
+
+    cfg = OmegaConf.create(
         {
-            "reward_coef": 2.0,
-            "max_episode_steps": 2,
-            "is_eval": False,
+            "cluster": {},
+            "rollout": {},
+            "env": {},
+            "runner": {
+                "enable_decoupled_mode": False,
+                "max_epochs": 1,
+                "weight_sync_interval": 1,
+            },
         }
     )
-    env.prev_step_reward = torch.zeros(2, dtype=torch.float32)
-    env._elapsed_steps = torch.zeros(2, dtype=torch.long)
-    env._init_metrics()
-    env._extract_obs_image = lambda raw_obs: {"states": torch.zeros(2, 1)}
-    env._handle_auto_reset = lambda dones, obs, infos: (
-        {"states": torch.ones(2, 1)},
-        {**infos, "final_observation": obs, "final_info": infos},
-    )
-    env.venv = SimpleNamespace(
-        step=lambda actions: (
-            [{} for _ in range(2)],
-            [np.array([0], dtype=np.float32), np.array([0], dtype=np.float32)],
-            [np.array([1], dtype=np.int32), np.array([0], dtype=np.int32)],
-            [np.array([0], dtype=np.int32), np.array([0], dtype=np.int32)],
-            [
-                {"success": True, "executed_action_count": 2},
-                {"success": False, "executed_action_count": 4},
-            ],
-        )
-    )
+    logged = []
+    fake_logger = SimpleNamespace(info=logged.append)
 
-    _, rewards, terminations, truncations, infos = env.chunk_step(
-        np.zeros((2, 4, 7), dtype=np.float32)
+    from testing_workers import build_local_embodied_runner
+
+    eval_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.85}, "/tmp/eval_out")),
+        logger=fake_logger,
     )
+    assert eval_runner.evaluate() == {"normalized_return": 0.85}
+    assert eval_runner.env.calls == [((0,), 1, None)]
+    assert any("/tmp/eval_out" in msg for msg in logged)
 
-    assert rewards.tolist() == [[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
-    assert terminations.tolist() == [
-        [False, True, False, False],
-        [False, False, False, False],
-    ]
-    # Natural termination on slot 0 at max_episode_steps must not also set truncation.
-    assert truncations.tolist() == [
-        [False, False, False, False],
-        [False, False, False, True],
-    ]
-    assert infos[-1]["final_info"]["episode"]["episode_len"].tolist() == [2, 4]
-    assert infos[-1]["valid_action_mask"].tolist() == [
-        [True, True, False, False],
-        [True, True, True, True],
-    ]
+    train_runner = build_local_embodied_runner(
+        EmbodiedRunner,
+        cfg,
+        actor=None,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(({"normalized_return": 0.80}, None)),
+        logger=fake_logger,
+    )
+    train_runner.global_step = 2000
+    assert train_runner.evaluate() == {"normalized_return": 0.80}
+    assert train_runner.env.calls == [((0,), 1, 2000)]
 
-    # use_custom_reward=False with NumPy step_reward and ignore_terminations=True with
-    # mid-chunk truncation must not crash and must retain truncated executed_action_count.
-    env_np = object.__new__(RoboTwinEnv)
-    env_np.num_envs = 2
-    env_np.auto_reset = False
-    env_np.ignore_terminations = True
-    env_np.use_custom_reward = False
-    env_np.use_rel_reward = False
-    env_np.record_metrics = True
-    env_np.skip_intermediate_renders = True
-    env_np.cfg = OmegaConf.create(
+    fallback_runner = build_local_embodied_runner(
+        EmbodiedEvalRunner,
+        cfg,
+        rollout=_FakeRollout(),
+        env=_FakeEnv(None),
+        logger=fake_logger,
+    )
+    assert fallback_runner.evaluate()["success_once"] == pytest.approx(0.5)
+
+
+class _ConstantWorldModelReward(torch.nn.Module):
+    def __init__(self, reward: float):
+        super().__init__()
+        self.reward = reward
+
+    def predict_rew(self, frames):
+        return torch.full((frames.shape[0],), self.reward, device=frames.device)
+
+
+class _ScriptedWorldModelReward(torch.nn.Module):
+    def __init__(self, scores: list[float]):
+        super().__init__()
+        self.scores = list(scores)
+        self.calls = 0
+
+    def predict_rew(self, frames):
+        self.calls += 1
+        return torch.full((frames.shape[0],), self.scores.pop(0), device=frames.device)
+
+
+class _BlankWorldModelBackend:
+    supports_kir = False
+    condition_frame_length = 2
+    image_size = (8, 8)
+
+    def __init__(self, cfg, device):
+        del device
+        self.chunk = cfg.chunk
+        self.last_seeds = None
+
+    @staticmethod
+    def load_reward_model(cfg):
+        return _ConstantWorldModelReward(cfg.unit_test_reward)
+
+    def reward_instructions(self, env):
+        del env
+        return None
+
+    def open_session(self, env_ids, init_frames, init_actions, seeds):
+        del env_ids, init_frames, init_actions
+        self.last_seeds = list(seeds)
+
+    def generate(self, env_ids, actions):
+        del actions
+        return torch.zeros(len(env_ids), 3, self.chunk, *self.image_size)
+
+    def close_session(self, env_ids):
+        del env_ids
+
+    def offload(self):
+        pass
+
+    def onload(self):
+        pass
+
+
+class _ScriptedWorldModelBackend(_BlankWorldModelBackend):
+    @staticmethod
+    def load_reward_model(cfg):
+        return _ScriptedWorldModelReward(cfg.unit_test_scores)
+
+
+def _make_blank_world_model_env(
+    tmp_path, *, backend_name: str, reward: float, **overrides
+):
+    from rlinf.envs.sim.world_model import registry
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+
+    if registry.get_backend_name("unit_test_blank") is None:
+        registry.register_backend("unit_test_blank")(_BlankWorldModelBackend)
+    if registry.get_backend_name("unit_test_scripted") is None:
+        registry.register_backend("unit_test_scripted")(_ScriptedWorldModelBackend)
+
+    frame = {
+        "image": np.zeros((8, 8, 3), dtype=np.uint8),
+        "task": "adjust the bottle",
+        "delta_action": np.zeros(14, dtype=np.float32),
+    }
+    for episode in range(2):
+        np.save(tmp_path / f"episode_{episode}.npy", np.array([frame, frame]))
+    cfg = OmegaConf.create(
         {
+            "backend": backend_name,
+            "wm_env_type": "robotwin",
+            "seed": 0,
+            "auto_reset": True,
+            "ignore_terminations": True,
+            "max_episode_steps": 4,
+            "chunk": 2,
+            "action_dim": 14,
             "reward_coef": 1.0,
-            "max_episode_steps": 10,
-            "is_eval": True,
+            "unit_test_reward": reward,
+            "initial_image_path": str(tmp_path),
+            "enable_kir": False,
+            "use_fixed_reset_state_ids": True,
+            "group_size": 1,
+            "video_cfg": {"save_video": False},
+            **overrides,
         }
     )
-    env_np.prev_step_reward = torch.zeros(2, dtype=torch.float32)
-    env_np._elapsed_steps = torch.zeros(2, dtype=torch.long)
-    env_np._init_metrics()
-    env_np._extract_obs_image = lambda raw_obs: {"states": torch.zeros(2, 1)}
-    env_np.venv = SimpleNamespace(
-        step=lambda actions: (
-            [{} for _ in range(2)],
-            np.array([1.5, 0.0], dtype=np.float32),
-            np.array([1, 0], dtype=np.int32),
-            np.array([1, 0], dtype=np.int32),
-            [
-                {"success": True, "executed_action_count": 2},
-                {"success": False, "executed_action_count": 4},
-            ],
-        )
-    )
-    _, np_rewards, np_terms, np_truncs, np_infos = env_np.chunk_step(
-        np.zeros((2, 4, 7), dtype=np.float32)
-    )
-    assert np_rewards.tolist() == [[0.0, 1.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
-    assert not np_terms.any()
-    assert np_truncs.tolist() == [
-        [False, True, False, False],
-        [False, False, False, False],
-    ]
-    assert env_np._elapsed_steps.tolist() == [2, 4]
-    assert np_infos[-1]["valid_action_mask"].tolist() == [
-        [True, True, False, False],
-        [True, True, True, True],
-    ]
+    env = WorldModelEnv(cfg, num_envs=2, seed_offset=0, total_num_processes=1)
+    env.reset()
+    return env
 
-    # scatter_at_last_valid_step branchless edge cases: zero counts and zero chunk_size.
+
+def test_world_model_env_episode_reward_pays_the_window_peak_at_the_limit(tmp_path):
+    """WorldModelEnv scores only post-warmup frames and resets window peak each episode."""
+    env = _make_blank_world_model_env(
+        tmp_path,
+        backend_name="unit_test_scripted",
+        reward=0.0,
+        unit_test_scores=[1.0, 0.5],
+        reward_mode="episode_window_max",
+        reward_first_frame=3,
+        terminate_at_max_episode_steps=True,
+    )
+    actions = torch.zeros(2, 2, 14)
+
+    rewards = [env.chunk_step(actions)[1] for _ in range(4)]
+
+    assert env.reward_model.calls == 2
+    assert not rewards[0].any()
+    assert rewards[1][:, -1].eq(1).all() and not rewards[1][:, :-1].any()
+    assert not rewards[2].any() and not rewards[3].any()
+
+
+def test_world_model_env_echoes_the_last_command_as_state(tmp_path):
+    """WorldModelEnv echoes the final chunk command as state and resets to rest_action."""
+    rest = [0.0] * 6 + [1.0] + [0.0] * 6 + [1.0]
+    env = _make_blank_world_model_env(
+        tmp_path,
+        backend_name="unit_test_blank",
+        reward=0.0,
+        seed=11,
+        state_from_last_action=True,
+        rest_action=rest,
+    )
+    assert env.backend.last_seeds == [11, 11]
+    rest_states = torch.tensor([rest, rest])
+    actions = torch.arange(2 * 2 * 14, dtype=torch.float32).reshape(2, 2, 14)
+
+    obs, _ = env.reset()
+    assert torch.equal(obs["states"].cpu(), rest_states)
+
+    obs_list, *_ = env.chunk_step(actions)
+    assert torch.equal(obs_list[0]["states"].cpu(), actions[:, -1])
+
+    obs_list, _, _, _, infos = env.chunk_step(actions + 1)
+    assert torch.equal(obs_list[0]["states"].cpu(), rest_states)
+    assert torch.equal(
+        infos[0]["final_observation"]["states"].cpu(), actions[:, -1] + 1
+    )
+
+
+def test_bwm_history_condition_noises_all_but_the_reset_frame():
+    """BWM history conditioning keeps frame 0 noiseless and deterministically noises history."""
+    from rlinf.envs.sim.world_model.backend import bwm
+
+    first = torch.ones(1, 2, 3, 2, 2)
+
+    def _condition(noise: bool, seed: int = 5):
+        latents = torch.zeros(1, 2, 5, 2, 2)
+        inputs = {"first_frame_latents": first, "latents": latents, "seed": seed}
+        cond, history_t = bwm._history_condition_latents(
+            None, inputs, use_history_condition_noise_in_inference=noise
+        )
+        assert history_t == 3
+        assert torch.equal(latents[:, :, :3], cond)
+        assert latents[:, :, 3:].eq(0).all()
+        return cond
+
+    assert torch.equal(_condition(noise=False), first)
+    noised = _condition(noise=True)
+    assert torch.equal(noised[:, :, 0], first[:, :, 0])
+    assert not torch.equal(noised[:, :, 1:], first[:, :, 1:])
+    assert torch.equal(noised, _condition(noise=True))
+    assert not torch.equal(noised, _condition(noise=True, seed=6))
+
+
+def test_bwm_backend_rolls_its_condition_window(monkeypatch):
+    """BwmBackend keeps frame 0 pinned and rolls generated frames and bridged poses."""
+    from rlinf.envs.sim.world_model.backend import bwm
+
+    class _RecordingPipeline:
+        torch_dtype = torch.float32
+
+        def __init__(self, image_size):
+            self.image_size = image_size
+            self.calls: list[dict[str, Any]] = []
+
+        def __call__(self, **kwargs):
+            self.calls.append(kwargs)
+            return torch.full((1, 3, 61, *self.image_size), float(len(self.calls)))
+
+    class _HalfActionBridge:
+        def __init__(self, **kwargs):
+            del kwargs
+
+        def __call__(self, joint14):
+            return np.asarray(joint14, dtype=np.float32) * 0.5
+
+    class _LocalPipelineBwmBackend(bwm.BwmBackend):
+        def __init__(self, cfg, device, pipe):
+            self._test_pipe = pipe
+            super().__init__(cfg, device)
+
+        def _build_pipeline(self):
+            return self._test_pipe
+
+    pipe = _RecordingPipeline((4, 6))
+    monkeypatch.setattr(bwm, "RobotwinActionBridge", _HalfActionBridge)
+    cfg = OmegaConf.create(
+        {
+            "chunk": 50,
+            "condition_frame_length": 9,
+            "image_size": [4, 6],
+            "num_inference_steps": 2,
+            "action_dim": 14,
+            "rest_action": [0.0] * 14,
+            "action_bridge": {
+                "urdf_path": "",
+                "srdf_path": "",
+                "stat_path": "",
+                "robot_pose": [0.0] * 7,
+            },
+        }
+    )
+    backend = _LocalPipelineBwmBackend(cfg, torch.device("cpu"), pipe)
+    reset_window = [torch.full((3, 1, 4, 6), -1.0)] * 9
+    backend.open_session([0], [reset_window], torch.zeros(1, 9, 14), seeds=[7])
+
+    frames = backend.generate([0], torch.ones(1, 50, 14))
+    backend.generate([0], torch.full((1, 50, 14), 2.0))
+
+    assert frames.shape == (1, 3, 50, 4, 6)
+    first, second = pipe.calls
+    assert (first["seed"], second["seed"]) == (7, 8)
+    assert first["action"][0, :9].eq(0.0).all()
+    assert first["action"][0, 9:].eq(0.5).all()
+    assert second["input_video"][0, :, 0].eq(-1.0).all()
+    assert second["input_video"][0, :, 1:].eq(1.0).all()
+    assert second["action"][0, 0].eq(0.0).all()
+    assert second["action"][0, 1:9].eq(0.5).all()
+    assert second["action"][0, 9:].eq(1.0).all()
+
+
+def test_art_cluster_features_measure_full_eef_and_object_rotations():
+    """ART cluster features map positions, SO(3) chordal rotations, gripper, and time."""
+    from rlinf.envs.sim.libero.art_state import (
+        ART_ANGLE_UNIT_RAD,
+        cluster_features,
+        object_state,
+    )
+
+    state = {
+        "object_position": np.zeros(3),
+        "goal_position": np.ones(3) * 0.01,
+        "object_quaternion": np.array([1.0, 0.0, 0.0, 0.0]),
+        "eef_position": np.ones(3) * 0.02,
+        "eef_rotation": np.eye(3),
+    }
+    baseline = cluster_features(state, np.array([0.01, -0.01]), 20)
+    assert baseline.shape == (26,)
+    np.testing.assert_allclose(baseline[:6], [2, 2, 2, -1, -1, -1])
+    np.testing.assert_allclose(baseline[-2:], [2, 1])
+    for angle in np.radians([10, 45, 60, 90, 180]):
+        c, s = np.cos(angle), np.sin(angle)
+        for axis in range(3):
+            rotation = np.eye(3)
+            i, j = (axis + 1) % 3, (axis + 2) % 3
+            rotation[i, i] = rotation[j, j] = c
+            rotation[i, j], rotation[j, i] = -s, s
+            quaternion = np.zeros(4)
+            quaternion[0], quaternion[axis + 1] = np.cos(angle / 2), np.sin(angle / 2)
+            expected = 2 * np.sin(angle / 2) / ART_ANGLE_UNIT_RAD
+            for key, value in (
+                ("eef_rotation", rotation),
+                ("object_quaternion", quaternion),
+            ):
+                feature = cluster_features(
+                    dict(state, **{key: value}), np.array([0.01, -0.01]), 20
+                )
+                np.testing.assert_allclose(np.linalg.norm(feature - baseline), expected)
+                if key == "object_quaternion":
+                    np.testing.assert_allclose(
+                        feature,
+                        cluster_features(
+                            dict(state, object_quaternion=-quaternion),
+                            np.array([0.01, -0.01]),
+                            20,
+                        ),
+                    )
+
+    # Verify object_state extracts free-joint pose, fixture goal, and contact phase.
+    def _make_sim_env(grasped: bool, contact: bool):
+        qpos = np.array([0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0])
+        sim_data = SimpleNamespace(
+            get_joint_qpos=lambda j: qpos if j == "mug_joint" else np.zeros(1),
+            body_xpos=np.array([[0.0, 0.0, 0.0], [0.4, 0.5, 0.6]]),
+            site_xpos=np.array([[0.7, 0.8, 0.9]]),
+            site_xmat=np.array([np.eye(3).ravel()]),
+        )
+        sim_model = SimpleNamespace(
+            body_name2id=lambda name: 1 if name == "plate_root" else 0
+        )
+        core = SimpleNamespace(
+            obj_of_interest=["mug", "plate"],
+            objects_dict={"mug": SimpleNamespace(joints=["mug_joint"])},
+            fixtures_dict={"plate": SimpleNamespace(root_body="plate_root")},
+            sim=SimpleNamespace(data=sim_data, model=sim_model),
+            robots=[SimpleNamespace(gripper="g0", eef_site_id=0)],
+            _check_grasp=lambda _g, _o: grasped,
+            check_contact=lambda _g, _o: contact,
+        )
+        return SimpleNamespace(env=core)
+
+    assert object_state(_make_sim_env(False, False))["phase"] == "free"
+    assert object_state(_make_sim_env(False, True))["phase"] == "contact"
+    grasped_state = object_state(_make_sim_env(True, True))
+    assert grasped_state["phase"] == "grasped"
+    np.testing.assert_allclose(grasped_state["goal_position"], [0.4, 0.5, 0.6])
+
+
+def test_scatter_at_last_valid_step_places_values_at_last_valid_index():
+    """scatter_at_last_valid_step writes values to each row's last executed slot."""
     from rlinf.envs.utils import scatter_at_last_valid_step
 
-    scattered = scatter_at_last_valid_step(
-        torch.tensor([5.0, 1.0, 3.0]), 4, counts=[0, 2, 4]
+    vals = torch.tensor([1.5, 2.5, 3.5, 4.5], dtype=torch.float32)
+    full = scatter_at_last_valid_step(vals, chunk_size=3, counts=None)
+    torch.testing.assert_close(
+        full,
+        torch.tensor(
+            [
+                [0.0, 0.0, 1.5],
+                [0.0, 0.0, 2.5],
+                [0.0, 0.0, 3.5],
+                [0.0, 0.0, 4.5],
+            ]
+        ),
     )
-    assert scattered.tolist() == [
-        [0.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 3.0],
+
+    partial = scatter_at_last_valid_step(vals, chunk_size=4, counts=[0, 1, 3, 9])
+    torch.testing.assert_close(
+        partial,
+        torch.tensor(
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [2.5, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 3.5, 0.0],
+                [0.0, 0.0, 0.0, 4.5],
+            ]
+        ),
+    )
+
+    flags = scatter_at_last_valid_step(
+        torch.tensor([True, True, False]), chunk_size=3, counts=torch.tensor([2, 0, 3])
+    )
+    assert flags.dtype == torch.bool
+    assert flags.tolist() == [
+        [False, True, False],
+        [False, False, False],
+        [False, False, False],
     ]
     assert scatter_at_last_valid_step(
-        torch.tensor([1.0, 2.0]), 0, counts=[0, 0]
+        vals, chunk_size=0, counts=[1, 1, 1, 1]
     ).shape == (
-        2,
+        4,
         0,
     )
 
 
-def test_dexjoco_chunk_dones_align_with_valid_action_mask(tmp_path):
-    import pickle
-    from types import SimpleNamespace
+def test_libero_shared_renderer_and_in_process_config_validation(monkeypatch):
+    """LiberoEnv._init_env rejects invalid use_subproc_vector_env and shared_rendering combinations."""
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
-    from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
-    from rlinf.envs.wrappers.collect_episode import CollectEpisode
+    class _ConfigOnlyLiberoEnv(LiberoEnv):
+        def __init__(self, cfg, *, is_libero_mem: bool = False):
+            self.cfg = cfg
+            self.is_libero_mem = is_libero_mem
 
-    env = object.__new__(DexJoCoEnv)
-    env.num_envs = 2
-    env.auto_reset = True
-    env.ignore_terminations = False
-    env.cfg = OmegaConf.create(
-        {"is_eval": False, "data_collection": {"enabled": False}}
+    base_cfg = OmegaConf.create(
+        {
+            "use_subproc_vector_env": False,
+            "shared_rendering": False,
+            "init_params": {"renderer": "mujoco", "camera_segmentations": None},
+        }
     )
-    env.video_cfg = OmegaConf.create({"save_video": False})
-    env.env = SimpleNamespace(
-        set_render_countdown=lambda *args, **kwargs: None,
-        is_closed=True,
-        close=lambda: None,
-    )
-    env._terminated = np.array([False, False], dtype=bool)
-    env._truncated = np.array([False, False], dtype=bool)
+    env = _ConfigOnlyLiberoEnv(OmegaConf.create(OmegaConf.to_container(base_cfg)))
+    env.cfg.use_subproc_vector_env = "false"
+    with pytest.raises(TypeError, match="use_subproc_vector_env"):
+        env._init_env()
 
-    step_idx = {"n": 0}
+    env.cfg.use_subproc_vector_env = False
+    for invalid in ("false", 1, None):
+        env.cfg.shared_rendering = invalid
+        with pytest.raises(TypeError, match="shared_rendering"):
+            env._init_env()
 
-    def fake_step(actions, auto_reset=False):
-        del actions, auto_reset
-        step_idx["n"] += 1
-        if step_idx["n"] == 2:
-            env._terminated[0] = True
-        reward = torch.tensor([1.0 if step_idx["n"] == 2 else 0.0, 0.0])
-        return (
-            {"states": torch.zeros(2, 1)},
-            reward,
-            torch.as_tensor(env._terminated.copy()),
-            torch.as_tensor(env._truncated.copy()),
-            {},
+    env.cfg.shared_rendering = True
+    with pytest.raises(ValueError, match="use_subproc_vector_env"):
+        env._init_env()
+
+    env.cfg.use_subproc_vector_env = True
+    for variant in ("pro", "plus"):
+        monkeypatch.setenv("LIBERO_TYPE", variant)
+        with pytest.raises(ValueError, match="standard LIBERO"):
+            env._init_env()
+    monkeypatch.setenv("LIBERO_TYPE", "standard")
+    env.is_libero_mem = True
+    with pytest.raises(ValueError, match="standard LIBERO"):
+        env._init_env()
+
+    env.is_libero_mem = False
+    for renderer in ("nvisii", None):
+        env.cfg.init_params.renderer = renderer
+        with pytest.raises(ValueError, match=r"init_params\.renderer"):
+            env._init_env()
+
+    env.cfg.init_params.renderer = "mujoco"
+    env.cfg.init_params.camera_segmentations = "instance"
+    with pytest.raises(ValueError, match="camera_segmentations"):
+        env._init_env()
+
+
+def test_libero_in_process_batch_vector_env_concurrency_and_rollback(tmp_path):
+    """In-process BatchVectorEnv stays in-process, rolls back init failures, and isolates reconfigures."""
+    import multiprocessing
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rlinf.envs import BatchVectorEnv
+    from rlinf.envs.process import per_env
+
+    closed_log = tmp_path / "closed.log"
+
+    class _LocalSimWorker:
+        def __init__(self, slot: int, *, fail_init: bool = False):
+            if fail_init:
+                raise ValueError("invalid simulator")
+            self.slot = slot
+            self.seed_val = slot
+            self.state = slot
+
+        def seed(self, value: int):
+            self.seed_val = value
+            return [value]
+
+        def reset(self):
+            self.state = self.seed_val * 10
+            return self.state
+
+        def get_sim_state(self):
+            return {"pid": os.getpid(), "slot": self.slot, "seed": self.seed_val}
+
+        def reconfigure(self, *, seed: int, fail: bool = False):
+            if fail:
+                raise ValueError("invalid simulator")
+            self.seed_val = seed
+
+        def close(self):
+            with closed_log.open("a", encoding="utf-8") as handle:
+                handle.write(f"{self.seed_val}\n")
+
+    before_children = {proc.pid for proc in multiprocessing.active_children()}
+    with pytest.raises(ValueError, match="invalid simulator"):
+        BatchVectorEnv(
+            [
+                lambda: _LocalSimWorker(0),
+                lambda: _LocalSimWorker(1, fail_init=True),
+            ],
+            in_process=True,
         )
+    assert closed_log.read_text(encoding="utf-8").splitlines() == ["0"]
+    assert {proc.pid for proc in multiprocessing.active_children()} == before_children
 
-    env.step = fake_step
-    env._handle_auto_reset = lambda dones, obs, infos: (obs, infos)
-
-    _, rewards, terminations, truncations, infos = env.chunk_step(
-        np.zeros((2, 4, 7), dtype=np.float32)
-    )
-
-    assert rewards.tolist() == [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
-    assert terminations.tolist() == [
-        [False, True, False, False],
-        [False, False, False, False],
-    ]
-    assert not truncations.any()
-    assert infos[-1]["valid_action_mask"].tolist() == [
-        [True, True, False, False],
-        [True, True, True, True],
-    ]
-
-    # Eval DexJoCo wrapped in CollectEpisode must emit valid_action_mask so mid-chunk
-    # auto-reset does not leak discarded tail actions into the next episode.
-    eval_env = object.__new__(DexJoCoEnv)
-    eval_env.num_envs = 1
-    eval_env.auto_reset = True
-    eval_env.ignore_terminations = False
-    eval_env.cfg = OmegaConf.create(
-        {"is_eval": True, "data_collection": {"enabled": True}}
-    )
-    eval_env.video_cfg = OmegaConf.create({"save_video": False})
-    eval_env.env = SimpleNamespace(
-        set_render_countdown=lambda *args, **kwargs: None,
-        is_closed=True,
-        close=lambda: None,
-    )
-    eval_env._terminated = np.array([False], dtype=bool)
-    eval_env._truncated = np.array([False], dtype=bool)
-    eval_state = {"chunk": 0, "step": 0}
-
-    def eval_reset():
-        eval_env._terminated[:] = False
-        eval_env._truncated[:] = False
-        return {"states": torch.tensor([[0.0]])}, {}
-
-    def eval_step(actions, auto_reset=False):
-        del actions, auto_reset
-        eval_state["step"] += 1
-        step_in_chunk = eval_state["step"]
-        if eval_state["chunk"] == 0:
-            if step_in_chunk == 2:
-                eval_env._terminated[0] = True
-            obs_val = float(min(step_in_chunk, 3))
-        else:
-            if step_in_chunk == 4:
-                eval_env._terminated[0] = True
-            obs_val = float(100 + step_in_chunk)
-        return (
-            {"states": torch.tensor([[obs_val]])},
-            torch.tensor([1.0 if eval_env._terminated[0] else 0.0]),
-            torch.as_tensor(eval_env._terminated.copy()),
-            torch.as_tensor(eval_env._truncated.copy()),
-            {},
+    closed_log.unlink()
+    batches = [
+        BatchVectorEnv(
+            [lambda: _LocalSimWorker(0), lambda: _LocalSimWorker(1)], in_process=True
         )
-
-    def eval_auto_reset(dones, obs, infos):
-        del dones, obs, infos
-        eval_env._terminated[:] = False
-        eval_env._truncated[:] = False
-        if eval_state["chunk"] == 0:
-            final_obs = {"states": torch.tensor([[2.0]])}
-            reset_obs = {"states": torch.tensor([[99.0]])}
-        else:
-            final_obs = {"states": torch.tensor([[104.0]])}
-            reset_obs = {"states": torch.tensor([[199.0]])}
-        eval_state["chunk"] += 1
-        eval_state["step"] = 0
-        return (
-            reset_obs,
-            {
-                "final_observation": final_obs,
-                "final_info": {"success": np.array([True])},
-            },
-        )
-
-    eval_env.reset = eval_reset
-    eval_env.step = eval_step
-    eval_env._handle_auto_reset = eval_auto_reset
-
-    collector = CollectEpisode(eval_env, str(tmp_path), num_envs=1)
-    collector.reset()
-    _, _, _, _, eval_infos0 = collector.chunk_step(
-        np.array([[[1.0], [2.0], [3.0], [4.0]]], dtype=np.float32)
-    )
-    assert eval_infos0[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
-    collector.chunk_step(np.array([[[11.0], [12.0], [13.0], [14.0]]], dtype=np.float32))
-    collector.close()
-
-    files = sorted(tmp_path.rglob("*_env_0_*.pkl"))
-    assert len(files) == 2
-    ep0 = pickle.loads(files[0].read_bytes())
-    ep1 = pickle.loads(files[1].read_bytes())
-    assert np.asarray(ep0["actions"]).ravel().tolist() == [1.0, 2.0]
-    assert [o["states"].item() for o in ep0["observations"]] == [0.0, 1.0, 2.0]
-    assert np.asarray(ep1["actions"]).ravel().tolist() == [11.0, 12.0, 13.0, 14.0]
-    assert [o["states"].item() for o in ep1["observations"]] == [
-        99.0,
-        101.0,
-        102.0,
-        103.0,
-        104.0,
+        for _ in range(3)
     ]
+    try:
+        assert all(b.in_process for b in batches)
+        assert {s["pid"] for b in batches for s in b.get_sim_state()} == {os.getpid()}
+        assert {
+            proc.pid for proc in multiprocessing.active_children()
+        } == before_children
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            list(executor.map(lambda b: b.reset(), batches))
+        batches[0].seed(per_env([11, 12]))
+        assert batches[0].on([1, 0]).reset() == [120, 110]
+        with pytest.raises(ValueError, match="invalid simulator"):
+            batches[0][0].reconfigure(seed=13, fail=True)
+        assert batches[0][1].get_sim_state()["seed"] == 12
+        batches[0].close()
+        batches[0].close()
+    finally:
+        for batch in batches:
+            batch.close()
 
 
-def test_simple_process_chunk_step_emits_aligned_valid_action_mask():
-    from types import SimpleNamespace
+def test_libero_shared_render_scenes_real_mujoco_and_readback_retry(monkeypatch):
+    """RenderScenes shares real MuJoCo offscreen contexts, resizes, and retries readback faults once."""
+    mujoco = pytest.importorskip("mujoco")
+    binding_utils = pytest.importorskip("robosuite.utils.binding_utils")
+    from rlinf.envs.sim.libero.rendering import RenderScenes, capture_visuals
 
-    from rlinf.envs.sim.simple.simple_env import SimpleProcess
-    from rlinf.envs.sim.simple.utils import (
-        SIMPLE_ACTION_CHUNK_SHAPE,
-        SIMPLE_ACTION_CHUNK_SIZE,
+    xml_a = (
+        "<mujoco><worldbody>"
+        '<light pos="0 0 3"/>'
+        '<camera name="agentview" pos="0 -1.5 1.2" xyaxes="1 0 0 0 0.6 0.8"/>'
+        '<camera name="wrist" pos="0 -0.8 0.6" xyaxes="1 0 0 0 0.6 0.8"/>'
+        '<site name="s0" pos="0 0 0.3" size="0.05" rgba="0.1 0.2 0.3 1"/>'
+        '<geom name="box" type="box" size="0.15 0.15 0.15" rgba="0.8 0.2 0.2 1"/>'
+        "</worldbody></mujoco>"
     )
+    xml_b = xml_a.replace("0.8 0.2 0.2 1", "0.2 0.8 0.2 1")
 
-    process_cls = SimpleProcess.__ray_metadata__.modified_class
-    proc = object.__new__(process_cls)
-    proc.auto_reset = False
-    proc.ignore_terminations = False
-    proc._elapsed_steps = 0
-    proc._return = 0.0
-    proc._frames = None
-    proc._terminal_episode = None
-    proc._last_observation = {"step": 0}
-    proc._native_env = SimpleNamespace(_success=True)
-    proc._controller = SimpleNamespace(
-        action=lambda obs, high_level: high_level,
-    )
-    proc._wrap_observation = lambda obs, *, reset: {
-        "states": torch.tensor([[float(obs["step"])]]),
-        "reset_mask": torch.tensor([reset], dtype=torch.bool),
-    }
+    source = binding_utils.MjSim.from_xml_string(xml_a)
+    source.forward()
+    source.data.cam_xpos[0] = [0.1, -1.4, 1.1]
+    source.model.site_rgba[0, 3] = 1.0
+    first = capture_visuals(source)
+    source.data.cam_xpos[0] = [0.4, -1.2, 0.9]
+    source.model.site_rgba[0, 3] = 0.0
+    second = capture_visuals(source)
 
-    calls = {"n": 0}
+    scenes = RenderScenes(-1, False, True)
+    try:
+        # Two slots sharing xml_a reuse one offscreen context with independent restored poses.
+        scenes.update({0: xml_a, 1: xml_a})
+        ctx_a = scenes.prepare(0, first)
+        np.testing.assert_allclose(ctx_a.sim.data.cam_xpos[0], [0.1, -1.4, 1.1])
+        assert ctx_a.sim.model.site_rgba[0, 3] == pytest.approx(1.0)
+        ctx_b = scenes.prepare(1, second)
+        assert ctx_b is ctx_a
+        np.testing.assert_allclose(ctx_b.sim.data.cam_xpos[0], [0.4, -1.2, 0.9])
+        assert ctx_b.sim.model.site_rgba[0, 3] == pytest.approx(0.0)
 
-    def fake_step(low_level_action):
-        del low_level_action
-        calls["n"] += 1
-        truncated = calls["n"] == 3
-        reward = 2.0 if truncated else 0.5
-        return {"step": calls["n"]}, reward, False, truncated, {"step": calls["n"]}
+        # RGB, depth, and offscreen framebuffer resize work against real MuJoCo.
+        rgb = scenes.render(0, first, "agentview", 32, 24, False)
+        assert rgb.shape == (24, 32, 3) and rgb.dtype == np.uint8
+        rgb_d, depth = scenes.render(1, second, "wrist", 40, 28, True)
+        assert rgb_d.shape == (28, 40, 3) and depth.shape == (28, 40)
 
-    proc._raw_env = SimpleNamespace(step=fake_step)
+        # Releasing the last slot for xml_a drops its cached context cleanly.
+        scenes.update({0: xml_b})
+        assert xml_a in scenes._contexts
+        scenes.update({1: xml_b})
+        assert xml_a not in scenes._contexts
 
-    actions = np.zeros((1, *SIMPLE_ACTION_CHUNK_SHAPE), dtype=np.float32)
-    obs_list, rewards, terminations, truncations, infos = proc.chunk_step(actions)
+        # Fault-inject unwritten EGL readback on real mujoco.mjr_readPixels: 1 failure recovers, 2 raise.
+        orig_read = mujoco.mjr_readPixels
+        failures_remaining = {"count": 1}
 
-    assert len(obs_list) == len(infos) == SIMPLE_ACTION_CHUNK_SIZE
-    assert calls["n"] == 3
-    expected_mask = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.bool)
-    expected_mask[0, :3] = True
-    assert torch.equal(infos[-1]["valid_action_mask"], expected_mask)
+        def _flaky_read(rgb_buf, depth_buf, viewport, con):
+            if failures_remaining["count"] > 0:
+                failures_remaining["count"] -= 1
+                rgb_buf[-1] = 0
+                return
+            orig_read(rgb_buf, depth_buf, viewport, con)
 
-    expected_rewards = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.float32)
-    expected_rewards[0, 0] = 0.5
-    expected_rewards[0, 1] = 0.5
-    expected_rewards[0, 2] = 2.0
-    assert torch.equal(rewards, expected_rewards)
-    assert not terminations.any()
-    expected_truncs = torch.zeros((1, SIMPLE_ACTION_CHUNK_SIZE), dtype=torch.bool)
-    expected_truncs[0, 2] = True
-    assert torch.equal(truncations, expected_truncs)
+        monkeypatch.setattr(mujoco, "mjr_readPixels", _flaky_read)
+        recovered = scenes.render(0, first, "agentview", 24, 18, False)
+        assert recovered.shape == (18, 24, 3) and failures_remaining["count"] == 0
 
-    # Subsequent padding chunk when auto_reset=False emits an all-False mask.
-    _, pad_rewards, pad_terms, pad_truncs, pad_infos = proc.chunk_step(actions)
-    assert not pad_infos[-1]["valid_action_mask"].any()
-    assert pad_infos[-1]["valid_action_mask"].shape == (1, SIMPLE_ACTION_CHUNK_SIZE)
-    assert not pad_rewards.any()
-    assert not pad_terms.any()
-    assert not pad_truncs.any()
+        failures_remaining["count"] = 2
+        with pytest.raises(
+            RuntimeError, match="agentview.*slot 0.*failed readback twice"
+        ):
+            scenes.render(0, first, "agentview", 24, 18, False)
+    finally:
+        scenes.close()
+        scenes.close()
+        source.free()

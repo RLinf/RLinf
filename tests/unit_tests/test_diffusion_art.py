@@ -43,7 +43,6 @@ from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
 from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
-from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 from rlinf.workers.actor.fsdp_art_policy_worker import (
     EmbodiedARTFSDPPolicy,
@@ -281,15 +280,17 @@ def test_art_loss_gradient_uses_only_executed_coordinates(loss_space):
 
 
 def _art_trajectory_worker():
-    worker = object.__new__(EmbodiedARTFSDPPolicy)
-    worker.cfg = OmegaConf.create(
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    worker = build_local_embodied_fsdp_actor(
+        EmbodiedARTFSDPPolicy,
         {
             "algorithm": {
                 "group_size": 2,
                 "art_updates_per_rollout": 2,
                 "art_timestep_fraction": 0.5,
             },
-        }
+        },
     )
     decisions, episodes, actions, dims, timesteps = 3, 4, 2, 2, 4
     endpoints = torch.arange(float(decisions * episodes * actions * dims)).reshape(
@@ -618,27 +619,20 @@ class _VelocityPolicy(torch.nn.Module):
 
 
 @pytest.fixture
-def cpu_art_backend(monkeypatch):
-    # Replace GPU/distributed boundaries only; execute the real worker kernels,
-    # loss, optimizer, scheduler, and reference construction below.
-    platform = SimpleNamespace(
-        current_device=lambda: torch.device("cpu"),
-        synchronize=lambda: None,
-        ipc_collect=lambda: None,
-        empty_cache=lambda: None,
-    )
-    monkeypatch.setattr(Worker, "torch_platform", platform)
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
-    return platform
+def cpu_art_backend():
+    # Use a real 1-rank CPU gloo process group; execute the real worker kernels,
+    # loss, optimizer, scheduler, collectives, and reference construction below.
+    from testing_workers import CpuTorchPlatform, local_cpu_fsdp_env
+
+    with local_cpu_fsdp_env(rank=0, world_size=1):
+        yield CpuTorchPlatform()
 
 
 def _cpu_art_actor(platform):
-    actor = object.__new__(EmbodiedARTFSDPPolicy)
-    actor._rank, actor._world_size, actor.version = 0, 1, 0
-    actor.device, actor.torch_platform = torch.device("cpu"), platform
-    actor.cfg = OmegaConf.create(
+    from testing_workers import build_local_embodied_fsdp_actor
+
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedARTFSDPPolicy,
         {
             "algorithm": {
                 "group_size": 2,
@@ -655,9 +649,20 @@ def _cpu_art_actor(platform):
                     "action_dim": 2,
                 },
             },
-            "env": {"train": {"max_episode_steps": 100}},
-        }
+            "env": {
+                "train": {
+                    "env_type": "maniskill",
+                    "total_num_envs": 1,
+                    "rollout_epoch": 1,
+                    "max_steps_per_rollout_epoch": 100,
+                    "max_episode_steps": 100,
+                    "auto_reset": False,
+                    "ignore_terminations": False,
+                }
+            },
+        },
     )
+    actor.torch_platform = platform
     actor.rollout_batch = _cpu_art_rollout()
     actor.model = _VelocityPolicy()
     actor.optimizer = torch.optim.AdamW(
@@ -708,7 +713,7 @@ def test_art_reference_is_frozen_and_scheduler_steps_once(cpu_art_backend):
         torch.testing.assert_close(inputs["art_old_velocity"], inputs["art_states"])
 
     actor.optimizer.register_step_post_hook(record_reference)
-    metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+    metrics = actor.run_training()
     assert actor.rollout_batch is None
     assert len(references) == 2
     torch.testing.assert_close(references[0], references[1])
@@ -774,12 +779,10 @@ def test_art_releases_received_and_prepared_batches_between_rounds(
         )
         del inputs, batch
 
-        rollout_metrics = inspect.unwrap(
-            EmbodiedARTFSDPPolicy.compute_advantages_and_returns
-        )(actor)
+        rollout_metrics = actor.compute_advantages_and_returns()
         assert rollout_metrics["group_mixed_fraction"] == float(not zero_guidance)
         assert actor.env_batches == {}
-        training_metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+        training_metrics = actor.run_training()
         assert training_metrics["actor/skipped_zero_guidance"] == float(zero_guidance)
         assert actor.rollout_batch is None
         assert all(reference() is None for reference in references)
@@ -977,7 +980,7 @@ def test_image_video_art_keep_full_latents_and_recompute_the_reference(
         references.append(selected["art_old_velocity"].clone())
 
     actor.optimizer.register_step_post_hook(record_reference)
-    metrics = inspect.unwrap(EmbodiedARTFSDPPolicy.run_training)(actor)
+    metrics = actor.run_training()
     assert actor.rollout_batch is None
     assert len(references) == 2
     torch.testing.assert_close(references[0], references[1])
@@ -1177,10 +1180,12 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
 
 
 def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
-    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
+    from testing_workers import build_local_hf_rollout_worker
 
-    worker = object.__new__(ARTMultiStepRolloutWorker)
-    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
+    worker = build_local_hf_rollout_worker(
+        {"actor": {"seed": 3, "model": {"model_type": "openpi"}}},
+        worker_cls=ARTMultiStepRolloutWorker,
+    )
     worker.version = 2
     calls = []
     worker.hf_model = SimpleNamespace(
@@ -1196,16 +1201,11 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
     worker.version = 3
     assert not torch.equal(reference, worker._art_anchor_noise())
 
-    worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
-    worker.algorithm_cfg = OmegaConf.create({})
-    worker.enable_dagger = False
     worker.expert_model = None
     worker.rlt_feature_model = None
     worker.prefix_runtime = None
     worker._train_sampling_params = {}
     worker._eval_sampling_params = {}
-    worker._timer_metrics = {}
-    worker._accelerator_type = AcceleratorType.NO_ACCEL
     policy_inputs = {"art_cluster_features": torch.ones(1, 26)}
     _, result = worker._predict_rollout_actions(
         PolicyInput(obs={"policy_inputs": policy_inputs}),
@@ -1238,15 +1238,18 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
+from testing_workers import build_local_embodied_fsdp_actor
 from rlinf.workers.actor.fsdp_art_policy_worker import EmbodiedARTFSDPPolicy
 
 
 def worker(rank, directory):
     dist.init_process_group("gloo", init_method="file://" + str(Path(directory, "store")), rank=rank, world_size=2, timeout=timedelta(seconds=30))
-    actor = object.__new__(EmbodiedARTFSDPPolicy)
-    actor._rank, actor._world_size = rank, 2
-    actor.device = torch.device("cpu")
-    actor.cfg = OmegaConf.create({"algorithm": {"group_size": 4, "art_cluster_radius": 1., "art_cluster_min_size": 4}})
+    actor = build_local_embodied_fsdp_actor(
+        EmbodiedARTFSDPPolicy,
+        {"algorithm": {"group_size": 4, "art_cluster_radius": 1.0, "art_cluster_min_size": 4}},
+        rank=rank,
+        world_size=2,
+    )
     endpoints = torch.tensor([0., 1., 0., 1.]).reshape(1,4,1,1).expand(2,-1,-1,-1).clone()
     returns = torch.tensor([[0., 1., 0., 1.], [0., 1., 0., 1.]])
     mask = torch.ones(2,4,1,dtype=torch.bool)

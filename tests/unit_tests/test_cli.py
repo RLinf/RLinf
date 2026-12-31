@@ -585,266 +585,238 @@ def test_execute_launch_plan_forwards_sigterm_to_child(tmp_path):
     assert marker.read_text(encoding="utf-8") == str(int(signal.SIGTERM))
 
 
-def test_e2e_configs_launch_directly_via_rlinf_cli(tmp_path):
-    # Verify representative e2e YAML configs across all families launch directly
-    # through the rlinf-cli entry point with no shell wrapper or manual venv activation.
+_E2E_CLI_LAUNCH_CASES = [
+    (
+        [
+            "train",
+            "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
+            "--dry-run",
+            "runner.max_epochs=1",
+        ],
+        {},
+        "train_embodied_agent.py",
+        "maniskill_sac_mlp",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml",
+            "--dry-run",
+        ],
+        {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"},
+        "MUJOCO_GL=osmesa",
+        "maniskill_async_ppo_openpi_pi05_musa",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
+            "--dry-run",
+        ],
+        {"RLINF_ROBOT_MOCKS": "1"},
+        "tests/robot_mocks",
+        "realworld_dual_franka_mock_sac_cnn",
+    ),
+    (
+        [
+            "collect",
+            "tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml",
+            "--dry-run",
+        ],
+        {"RLINF_ROBOT_MOCKS": "1"},
+        "realworld_collect_process_dataset.py",
+        "realworld_collect_dataset_mock",
+    ),
+    (
+        ["eval", "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml", "--dry-run"],
+        {},
+        "eval_embodied_agent.py",
+        "maniskill_sac_mlp",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml",
+            "--dry-run",
+        ],
+        {},
+        "train_value.py",
+        "recap_value_model_sft_libero",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml",
+            "--dry-run",
+        ],
+        {},
+        "train_steam.py",
+        "steam_value_model_sft_libero",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml",
+            "--dry-run",
+        ],
+        {},
+        "main_grpo.py",
+        "qwen2.5-1.5b-grpo-dynamic-mg-sgl",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml",
+            "--dry-run",
+        ],
+        {},
+        "main_coding_online_rl.py",
+        "qwen2.5-1.5b-ppo",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml",
+            "--dry-run",
+        ],
+        {},
+        "main_rstar2.py",
+        "qwen2.5-1.5b-megatron",
+    ),
+    (
+        ["train", "tests/e2e_tests/agent/wideseek/qwen3-train.yaml", "--dry-run"],
+        {},
+        "examples/agent/wideseek_r1/train.py",
+        "qwen3-train",
+    ),
+    (
+        ["eval", "tests/e2e_tests/agent/wideseek/qwen3-eval.yaml", "--dry-run"],
+        {},
+        "examples/agent/wideseek_r1/eval.py",
+        "qwen3-eval",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml",
+            "--dry-run",
+        ],
+        {},
+        "examples/agent/agentlightning/calc_x/main.py",
+        "qwen2.5-1.5b-multiturn",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml",
+            "--dry-run",
+        ],
+        {},
+        "train_async.py",
+        "maniskill_sac_mlp_async",
+    ),
+    (
+        ["train", "tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml", "--dry-run"],
+        {},
+        "train_offline_rl.py",
+        "d4rl_iql_mujoco",
+    ),
+    (
+        [
+            "eval",
+            "tests/e2e_tests/evaluations/maniskill_sac_mlp_async_decoupled_eval.yaml",
+            "--dry-run",
+        ],
+        {},
+        "eval_embodied_agent.py",
+        "maniskill_sac_mlp_async_decoupled_eval",
+    ),
+    (
+        ["train", "tests/e2e_tests/sft/maniskill_sft_openpi.yaml", "--dry-run"],
+        {},
+        "train_vla_sft.py",
+        "maniskill_sft_openpi",
+    ),
+    (
+        ["train", "tests/e2e_tests/sft/robo2vlm_sft_train.yaml", "--dry-run"],
+        {},
+        "train_vlm_sft.py",
+        "robo2vlm_sft_train",
+    ),
+    (
+        ["train", "tests/e2e_tests/sft/resnet_reward_training.yaml", "--dry-run"],
+        {},
+        "train_reward_model.py",
+        "resnet_reward_training",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml",
+            "--dry-run",
+        ],
+        {},
+        "train_cfg.py",
+        "recap_cfg_openpi_libero",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml",
+            "--dry-run",
+        ],
+        {},
+        "main_grpo.py",
+        "qwen2.5-1.5b-ppo-collocated-mg-sgl",
+    ),
+    (
+        [
+            "train",
+            "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml",
+            "--dry-run",
+        ],
+        {},
+        "examples/agent/searchr1/train.py",
+        "qwen2.5-1.5b-megatron",
+    ),
+    (
+        ["eval", "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml", "--dry-run"],
+        {},
+        "examples/agent/searchr1/eval.py",
+        "qwen2.5-1.5b-eval",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "extra_env", "expected_token", "expected_cfg"),
+    _E2E_CLI_LAUNCH_CASES,
+    ids=[case[3] for case in _E2E_CLI_LAUNCH_CASES],
+)
+def test_e2e_configs_launch_directly_via_rlinf_cli(
+    cli_args, extra_env, expected_token, expected_cfg
+):
     cli_launcher = [
         sys.executable,
         "-c",
         "import sys; sys.path.insert(0, 'cli'); from rlinf_cli import main; raise SystemExit(main())",
     ]
-
-    cases = [
-        (
-            [
-                "train",
-                "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
-                "--dry-run",
-                "runner.max_epochs=1",
-            ],
-            {},
-            "train_embodied_agent.py",
-            "maniskill_sac_mlp",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml",
-                "--dry-run",
-            ],
-            {"MUJOCO_GL": "osmesa", "PYOPENGL_PLATFORM": "osmesa"},
-            "MUJOCO_GL=osmesa",
-            "maniskill_async_ppo_openpi_pi05_musa",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",
-                "--dry-run",
-            ],
-            {"RLINF_ROBOT_MOCKS": "1"},
-            "tests/robot_mocks",
-            "realworld_dual_franka_mock_sac_cnn",
-        ),
-        (
-            [
-                "collect",
-                "tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml",
-                "--dry-run",
-            ],
-            {"RLINF_ROBOT_MOCKS": "1"},
-            "realworld_collect_process_dataset.py",
-            "realworld_collect_dataset_mock",
-        ),
-        (
-            [
-                "eval",
-                "tests/e2e_tests/embodied/maniskill_sac_mlp.yaml",
-                "--dry-run",
-            ],
-            {},
-            "eval_embodied_agent.py",
-            "maniskill_sac_mlp",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_value.py",
-            "recap_value_model_sft_libero",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_steam.py",
-            "steam_value_model_sft_libero",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml",
-                "--dry-run",
-            ],
-            {},
-            "main_grpo.py",
-            "qwen2.5-1.5b-grpo-dynamic-mg-sgl",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml",
-                "--dry-run",
-            ],
-            {},
-            "main_coding_online_rl.py",
-            "qwen2.5-1.5b-ppo",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml",
-                "--dry-run",
-            ],
-            {},
-            "main_rstar2.py",
-            "qwen2.5-1.5b-megatron",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/agent/wideseek/qwen3-train.yaml",
-                "--dry-run",
-            ],
-            {},
-            "examples/agent/wideseek_r1/train.py",
-            "qwen3-train",
-        ),
-        (
-            [
-                "eval",
-                "tests/e2e_tests/agent/wideseek/qwen3-eval.yaml",
-                "--dry-run",
-            ],
-            {},
-            "examples/agent/wideseek_r1/eval.py",
-            "qwen3-eval",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml",
-                "--dry-run",
-            ],
-            {},
-            "examples/agent/agentlightning/calc_x/main.py",
-            "qwen2.5-1.5b-multiturn",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_async.py",
-            "maniskill_sac_mlp_async",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_offline_rl.py",
-            "d4rl_iql_mujoco",
-        ),
-        (
-            [
-                "eval",
-                "tests/e2e_tests/evaluations/maniskill_sac_mlp_async_decoupled_eval.yaml",
-                "--dry-run",
-            ],
-            {},
-            "eval_embodied_agent.py",
-            "maniskill_sac_mlp_async_decoupled_eval",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/sft/maniskill_sft_openpi.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_vla_sft.py",
-            "maniskill_sft_openpi",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/sft/robo2vlm_sft_train.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_vlm_sft.py",
-            "robo2vlm_sft_train",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/sft/resnet_reward_training.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_reward_model.py",
-            "resnet_reward_training",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml",
-                "--dry-run",
-            ],
-            {},
-            "train_cfg.py",
-            "recap_cfg_openpi_libero",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml",
-                "--dry-run",
-            ],
-            {},
-            "main_grpo.py",
-            "qwen2.5-1.5b-ppo-collocated-mg-sgl",
-        ),
-        (
-            [
-                "train",
-                "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml",
-                "--dry-run",
-            ],
-            {},
-            "examples/agent/searchr1/train.py",
-            "qwen2.5-1.5b-megatron",
-        ),
-        (
-            [
-                "eval",
-                "tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml",
-                "--dry-run",
-            ],
-            {},
-            "examples/agent/searchr1/eval.py",
-            "qwen2.5-1.5b-eval",
-        ),
-    ]
-
-    for cli_args, extra_env, expected_token, expected_cfg in cases:
-        env = dict(os.environ)
-        env.pop("RLINF_ROBOT_MOCKS", None)
-        env.update(extra_env)
-        proc = subprocess.run(
-            [*cli_launcher, *cli_args],
-            cwd=REPO_ROOT,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"{cli_args} failed:\n{proc.stderr}"
-        assert expected_token in proc.stdout, (
-            f"Expected {expected_token!r} in output of {cli_args}:\n{proc.stdout}"
-        )
-        assert f"--config-name {expected_cfg}" in proc.stdout
+    env = dict(os.environ)
+    env.pop("RLINF_ROBOT_MOCKS", None)
+    env.update(extra_env)
+    proc = subprocess.run(
+        [*cli_launcher, *cli_args],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{cli_args} failed:\n{proc.stderr}"
+    assert expected_token in proc.stdout, (
+        f"Expected {expected_token!r} in output of {cli_args}:\n{proc.stdout}"
+    )
+    assert f"--config-name {expected_cfg}" in proc.stdout
 
 
 def test_load_activate_env_preserves_caller_pythonpath_precedence(tmp_path):

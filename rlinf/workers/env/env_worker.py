@@ -79,7 +79,7 @@ class EnvWorker(Worker):
     _root_env_clients: list[SyncEnvClient] | None = None
 
     def __init__(self, cfg: DictConfig):
-        Worker.__init__(self)
+        super().__init__()
 
         self.cfg = cfg
         self._session_proxy = None

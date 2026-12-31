@@ -19,15 +19,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import importlib
 import io
 import os
 import subprocess
 import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -504,8 +503,41 @@ def test_libero_process_sandbox_warm_reuse_and_on_release():
     asyncio.run(_run())
 
 
-def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
-    # LiberoEpisodeBackend enforces enable_zoom_crop=False at runtime.
+def _make_temp_libero_pkg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pkg_name: str,
+    offscreen_cls: type,
+):
+    """Create a real importable temporary LIBERO package under ``tmp_path``."""
+    pkg_dir = tmp_path / pkg_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "__init__.py").write_text(
+        "def get_libero_path(_key):\n    return '/tmp'\n", encoding="utf-8"
+    )
+    (pkg_dir / "envs.py").write_text("OffScreenRenderEnv = None\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    importlib.invalidate_caches()
+    envs_mod = importlib.import_module(f"{pkg_name}.envs")
+    monkeypatch.setattr(envs_mod, "OffScreenRenderEnv", offscreen_cls)
+    return envs_mod
+
+
+class _StaticObsLiberoBackend(LiberoEpisodeBackend):
+    """LiberoEpisodeBackend subclass with deterministic observations for lifecycle tests."""
+
+    def __init__(
+        self, *args: Any, static_obs: tuple[dict[str, Any], list[str]], **kwargs: Any
+    ):
+        super().__init__(*args, **kwargs)
+        self._static_obs = static_obs
+
+    def _capture_obs(self) -> tuple[dict[str, dict[str, float]], list[str]]:
+        return self._static_obs
+
+
+def test_enable_zoom_crop_false_disables_crop_query():
+    """LiberoEpisodeBackend enforces enable_zoom_crop=False at runtime."""
     backend = LiberoEpisodeBackend(
         {"task_suite_name": "libero_goal", "task_id": 0, "trial_id": 0},
         enable_zoom_crop=False,
@@ -517,22 +549,21 @@ def test_enable_zoom_crop_false_and_libero_nonfinite_validation(monkeypatch):
         {"tool": "zoom_crop", "camera": "agentview", "bbox": [0, 0, 500, 500]}
     ) == {"error": "zoom_crop_disabled"}
 
-    # LIBERO MotionController rejects NaN / Inf / bool coordinates.
-    fake_transform = types.ModuleType("robosuite.utils.transform_utils")
-    fake_transform.quat2mat = lambda _q: np.eye(3, dtype=np.float64)
-    fake_transform.mat2quat = lambda _m: np.array([0.0, 0.0, 0.0, 1.0])
-    fake_utils = types.ModuleType("robosuite.utils")
-    fake_utils.transform_utils = fake_transform
-    fake_rs = types.ModuleType("robosuite")
-    fake_rs.utils = fake_utils
-    monkeypatch.setitem(sys.modules, "robosuite", fake_rs)
-    monkeypatch.setitem(sys.modules, "robosuite.utils", fake_utils)
-    monkeypatch.setitem(sys.modules, "robosuite.utils.transform_utils", fake_transform)
 
-    fake_scene = MagicMock()
-    fake_scene.sim.model.body_name2id.return_value = 0
-    fake_scene.sim.data.body_xpos = np.zeros((1, 3), dtype=np.float64)
-    fake_scene.sim.data.body_xmat = np.eye(3, dtype=np.float64).reshape(1, 9)
+def test_libero_controller_rejects_invalid_commands():
+    """MotionController rejects NaN, Inf, bool, and malformed command payloads."""
+    pytest.importorskip("robosuite")
+
+    fake_scene = SimpleNamespace(
+        robots=[SimpleNamespace(gripper=SimpleNamespace(current_action=[0.0]))],
+        sim=SimpleNamespace(
+            model=SimpleNamespace(body_name2id=lambda _name: 0),
+            data=SimpleNamespace(
+                body_xpos=np.zeros((1, 3), dtype=np.float64),
+                body_xmat=np.eye(3, dtype=np.float64).reshape(1, 9),
+            ),
+        ),
+    )
     fake_obs = {
         "robot0_eef_pos": np.zeros(3, dtype=np.float64),
         "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64),
@@ -630,7 +661,9 @@ def test_libero_atomic_config_repoint_is_concurrent_safe(tmp_path: Path):
         )
 
 
-def test_libero_backend_open_rolls_back_on_partial_init_failure(monkeypatch):
+def test_libero_backend_open_rolls_back_on_partial_init_failure(
+    tmp_path: Path, monkeypatch
+):
     """If LiberoEpisodeBackend.open() fails after creating OffScreenRenderEnv, it closes cleanly."""
     from rlinf.envs.sim.libero import utils as libero_utils
 
@@ -663,12 +696,9 @@ def test_libero_backend_open_rolls_back_on_partial_init_failure(monkeypatch):
         def get_task_init_states(self, _task_id: int) -> list[Any]:
             return [object()]  # only trial_id=0 exists
 
-    fake_base = types.ModuleType("fake_libero_pkg")
-    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
-    fake_envs = types.ModuleType("fake_libero_pkg.envs")
-    fake_envs.OffScreenRenderEnv = _FakeOffScreenEnv  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fake_libero_pkg", fake_base)
-    monkeypatch.setitem(sys.modules, "fake_libero_pkg.envs", fake_envs)
+    fake_envs = _make_temp_libero_pkg(
+        tmp_path, monkeypatch, "temp_libero_rollback_pkg", _FakeOffScreenEnv
+    )
     monkeypatch.setattr(
         libero_utils, "ensure_libero_config_before_import", lambda: None
     )
@@ -692,7 +722,9 @@ def test_libero_backend_open_rolls_back_on_partial_init_failure(monkeypatch):
     }
 
 
-def test_libero_reset_gripper_open_false_does_not_report_holding_object(monkeypatch):
+def test_libero_reset_gripper_open_false_does_not_report_holding_object(
+    tmp_path: Path, monkeypatch
+):
     """reset_gripper_open=False sends neutral hold (0.0) and must not set _last_gripper_cmd='close'."""
     from rlinf.envs.sim.libero import utils as libero_utils
 
@@ -741,12 +773,9 @@ def test_libero_reset_gripper_open_false_does_not_report_holding_object(monkeypa
         def get_task_init_states(self, _task_id: int) -> list[Any]:
             return [object()]
 
-    fake_base = types.ModuleType("fake_libero_f21")
-    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
-    fake_envs = types.ModuleType("fake_libero_f21.envs")
-    fake_envs.OffScreenRenderEnv = _FakeOffScreenEnv  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fake_libero_f21", fake_base)
-    monkeypatch.setitem(sys.modules, "fake_libero_f21.envs", fake_envs)
+    fake_envs = _make_temp_libero_pkg(
+        tmp_path, monkeypatch, "temp_libero_gripper_pkg", _FakeOffScreenEnv
+    )
     monkeypatch.setattr(
         libero_utils, "ensure_libero_config_before_import", lambda: None
     )
@@ -754,16 +783,12 @@ def test_libero_reset_gripper_open_false_does_not_report_holding_object(monkeypa
     monkeypatch.setattr(libero_utils, "import_libero_module", lambda _name: fake_envs)
     monkeypatch.setattr(libero_utils, "get_benchmark_overridden", lambda _s: _FakeSuite)
 
-    backend = LiberoEpisodeBackend(
+    backend = _StaticObsLiberoBackend(
         {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
         reset_gripper_open=False,
         enable_depth_tools=False,
         num_steps_wait=2,
-    )
-    monkeypatch.setattr(
-        backend,
-        "_capture_obs",
-        lambda: (
+        static_obs=(
             {
                 "arm": {
                     "x": 0.0,
@@ -788,7 +813,9 @@ def test_libero_reset_gripper_open_false_does_not_report_holding_object(monkeypa
         backend.close()
 
 
-def test_libero_seeded_open_determinism_and_lazy_export_route(monkeypatch):
+def test_libero_seeded_open_determinism_and_lazy_export_route(
+    tmp_path: Path, monkeypatch
+):
     """open() seeds RNG before OffScreenRenderEnv(..., hard_reset=False); top-level export routes through loader."""
     import rlinf.envs.robot_use as ru
     from rlinf.envs.sim.libero import utils as libero_utils
@@ -840,12 +867,9 @@ def test_libero_seeded_open_determinism_and_lazy_export_route(monkeypatch):
         def get_task_init_states(self, _task_id: int) -> list[Any]:
             return [object()]
 
-    fake_base = types.ModuleType("fake_libero_seed")
-    fake_base.get_libero_path = lambda _key: "/tmp"  # type: ignore[attr-defined]
-    fake_envs = types.ModuleType("fake_libero_seed.envs")
-    fake_envs.OffScreenRenderEnv = _SeedProbeOffScreenEnv  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "fake_libero_seed", fake_base)
-    monkeypatch.setitem(sys.modules, "fake_libero_seed.envs", fake_envs)
+    fake_envs = _make_temp_libero_pkg(
+        tmp_path, monkeypatch, "temp_libero_seed_pkg", _SeedProbeOffScreenEnv
+    )
     monkeypatch.setattr(
         libero_utils, "ensure_libero_config_before_import", lambda: None
     )
@@ -857,16 +881,12 @@ def test_libero_seeded_open_determinism_and_lazy_export_route(monkeypatch):
         # Advance global Python & NumPy RNG differently before each episode open.
         _ = [random.random() for _ in range(13)]
         _ = np.random.rand(17)
-        backend = LiberoEpisodeBackend(
+        backend = _StaticObsLiberoBackend(
             {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
             seed=1234,
             enable_depth_tools=False,
             num_steps_wait=0,
-        )
-        monkeypatch.setattr(
-            backend,
-            "_capture_obs",
-            lambda: ({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["a", "b"]),
+            static_obs=({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["a", "b"]),
         )
         try:
             backend.open()
@@ -962,34 +982,10 @@ def test_libero_pixel_to_3d_roundtrip_and_query_validation():
     assert "error" in backend.query({"tool": "unknown_tool"})
 
 
-def test_libero_controller_closed_loop_and_backend_step(monkeypatch):
+def test_libero_controller_closed_loop_and_backend_step():
     """Exercise MotionController.move(), ActionProgress, execute_command(), and LiberoEpisodeBackend.step()."""
+    pytest.importorskip("robosuite")
     from scipy.spatial.transform import Rotation
-
-    fake_transform = types.ModuleType("robosuite.utils.transform_utils")
-    fake_transform.quat2mat = lambda q: Rotation.from_quat(q).as_matrix()
-    fake_transform.mat2quat = lambda m: Rotation.from_matrix(m).as_quat()
-    fake_transform.quat_inverse = lambda q: np.array([-q[0], -q[1], -q[2], q[3]])
-    fake_transform.quat_multiply = lambda q1, q2: (
-        Rotation.from_quat(q1) * Rotation.from_quat(q2)
-    ).as_quat()
-    fake_transform.quat2axisangle = lambda q: Rotation.from_quat(q).as_rotvec()
-    fake_control = types.ModuleType("robosuite.utils.control_utils")
-    fake_control.opspace_matrices = lambda *a: (
-        np.eye(6),
-        np.eye(3),
-        np.eye(3),
-        np.eye(6),
-    )
-    fake_utils = types.ModuleType("robosuite.utils")
-    fake_utils.transform_utils = fake_transform
-    fake_utils.control_utils = fake_control
-    fake_rs = types.ModuleType("robosuite")
-    fake_rs.utils = fake_utils
-    monkeypatch.setitem(sys.modules, "robosuite", fake_rs)
-    monkeypatch.setitem(sys.modules, "robosuite.utils", fake_utils)
-    monkeypatch.setitem(sys.modules, "robosuite.utils.transform_utils", fake_transform)
-    monkeypatch.setitem(sys.modules, "robosuite.utils.control_utils", fake_control)
 
     class _KinematicScene:
         def __init__(
@@ -1113,19 +1109,15 @@ def test_libero_controller_closed_loop_and_backend_step(monkeypatch):
     assert res_zero["done"] is True and res_zero["outcome"] == "budget"
 
     # 5. LiberoEpisodeBackend.step() decrements budget, drops images on done, and guards already_done.
-    backend = LiberoEpisodeBackend(
+    backend = _StaticObsLiberoBackend(
         {"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0},
         enable_depth_tools=False,
+        static_obs=({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["img0", "img1"]),
     )
     backend._env = _KinematicScene(succeed_on_step=2)
     backend._initial_native_budget = 20
     backend._remaining_native_budget = 20
     backend._done = False
-    monkeypatch.setattr(
-        backend,
-        "_capture_obs",
-        lambda: ({"arm": {"x": 0.0}, "gripper": {"width": 8.0}}, ["img0", "img1"]),
-    )
 
     step1 = backend.step({"tool": "move_delta", "dx": 10.0})
     assert step1["done"] is True and step1["success"] is True

@@ -17,14 +17,12 @@
 Covers `run_agentloop_rollout_continuously` (stop exit, error propagation,
 in-flight cancellation, metric records on the metric channel), the
 multi-turn rollout's per-turn version collection, the loop's idle-time
-accounting, and the runner's metric drain/aggregation. No Ray, sglang, or
-Megatron is launched; the tests importing the runner or the Megatron actor
-skip when those are absent.
+accounting, and the runner's metric drain/aggregation on real reused
+CPU Ray AgentLoopWorker and MultiAgentLoopWorker actors.
 """
 
 import asyncio
-import contextvars
-import weakref
+import uuid
 from types import SimpleNamespace
 from unittest import mock
 
@@ -32,6 +30,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from rlinf.data.schema import DiscardedGroup
+from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.workers.agent.agent_loop import (
     AgentLoopWorker,
     GroupDiscarded,
@@ -63,22 +62,165 @@ class _QueueChannel:
         return self._queue.get_nowait()
 
 
-def _make_worker() -> AgentLoopWorker:
-    """An AgentLoopWorker with the loop state but no Worker init."""
-    worker = AgentLoopWorker.__new__(AgentLoopWorker)
-    worker.session_proxy = None
-    worker.env_endpoint = None
-    worker._env_root_clients = weakref.WeakKeyDictionary()
-    worker._group_env_targets = {}
-    worker._group_id_binding = contextvars.ContextVar(
-        "rlinf_agent_group_id_test", default=None
+def _build_tiny_tokenizer_dir(base_dir) -> str:
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    tok = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, "hello": 2}, unk_token="<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="<unk>",
+        pad_token="<pad>",
+        eos_token="<pad>",
+    ).save_pretrained(str(base_dir))
+    return str(base_dir)
+
+
+def _agent_loop_cfg(model_path: str, *, return_logprobs: bool = False):
+    return OmegaConf.create(
+        {
+            "data": {
+                "rollout_batch_size": 4,
+                "shuffle": False,
+                "num_workers": 0,
+                "seed": 1,
+                "max_prompt_length": 8,
+            },
+            "runner": {"seq_length": 16, "task_type": "reasoning"},
+            "algorithm": {
+                "group_size": 2,
+                "max_num_gen_batches": 1,
+                "recompute_logprobs": not return_logprobs,
+            },
+            "rollout": {
+                "return_logprobs": return_logprobs,
+                "model": {"model_path": model_path, "trust_remote_code": False},
+            },
+            "agentloop": {"print_outputs": False},
+        }
     )
-    worker._agentloop_task = None
-    worker._agent_metric_channel = None
-    worker._producer_error = None
-    worker._inflight_groups = set()
-    worker.log_error = mock.MagicMock()
-    return worker
+
+
+class _ProbeAgentLoopWorker(AgentLoopWorker):
+    """Single reused real Ray AgentLoopWorker for unit tests."""
+
+    async def run_one_query(self, input_ids):
+        return await _single_query_output(input_ids)
+
+    async def run_scenario(self, fn, *, return_logprobs: bool = False):
+        import inspect
+
+        self.return_logprobs = return_logprobs
+        self._agentloop_task = None
+        self._agent_metric_channel = None
+        self._producer_error = None
+        self._inflight_groups = set()
+        self._idle_seconds = 0.0
+        self._idle_window_start = None
+        self._idle_since = None
+
+        orig_group = self.run_agentloop_rollout_group
+        orig_query = self.run_one_query
+        orig_log_error = self.log_error
+        orig_timer = self.worker_timer
+        try:
+            res = fn(self)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        finally:
+            self.run_agentloop_rollout_group = orig_group
+            self.run_one_query = orig_query
+            self.log_error = orig_log_error
+            self.worker_timer = orig_timer
+
+
+class _ProbeMultiAgentLoopWorker(MultiAgentLoopWorker):
+    """Single reused real Ray MultiAgentLoopWorker for unit tests."""
+
+    async def run_one_query(self, input_ids, answer=None):
+        return SimpleNamespace(
+            single_turn_outputs=[_single_turn_output(None, None)],
+            trace_prints=[],
+            extra_fields={},
+        )
+
+    async def run_scenario(self, fn, *, return_logprobs: bool = True):
+        import inspect
+
+        self.return_logprobs = return_logprobs
+        self.extra_keys_turn = None
+        self.extra_keys_traj = None
+        self.is_eval = False
+        self._agentloop_task = None
+        self._agent_metric_channel = None
+        self._producer_error = None
+        self._inflight_groups = set()
+        self._idle_seconds = 0.0
+        self._idle_window_start = None
+        self._idle_since = None
+
+        orig_group = self.run_agentloop_rollout_group
+        orig_query = self.run_one_query
+        orig_log_error = self.log_error
+        orig_timer = self.worker_timer
+        try:
+            res = fn(self)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        finally:
+            self.run_agentloop_rollout_group = orig_group
+            self.run_one_query = orig_query
+            self.log_error = orig_log_error
+            self.worker_timer = orig_timer
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    yield Cluster(num_nodes=1)
+
+
+@pytest.fixture(scope="module")
+def tiny_tokenizer_dir(tmp_path_factory):
+    return _build_tiny_tokenizer_dir(tmp_path_factory.mktemp("agent_loop_tok"))
+
+
+@pytest.fixture(scope="module")
+def probe_agent_worker(cluster, tiny_tokenizer_dir):
+    wg = _ProbeAgentLoopWorker.create_group(
+        _agent_loop_cfg(tiny_tokenizer_dir), None
+    ).launch(
+        cluster=cluster,
+        name=f"probe_agent_loop_{uuid.uuid4().hex[:8]}",
+        placement_strategy=NodePlacementStrategy([0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        yield wg
+    finally:
+        wg.shutdown()
+
+
+@pytest.fixture(scope="module")
+def probe_multi_agent_worker(cluster, tiny_tokenizer_dir):
+    wg = _ProbeMultiAgentLoopWorker.create_group(
+        _agent_loop_cfg(tiny_tokenizer_dir, return_logprobs=True), None
+    ).launch(
+        cluster=cluster,
+        name=f"probe_multi_agent_loop_{uuid.uuid4().hex[:8]}",
+        placement_strategy=NodePlacementStrategy([0]),
+        disable_distributed_log=True,
+        failover=False,
+    )
+    try:
+        yield wg
+    finally:
+        wg.shutdown()
 
 
 def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
@@ -93,34 +235,18 @@ def _request(n_groups=1, group_size=2, group_ids=None, task_names=None):
 
 
 def _make_group_worker(worker_cls=AgentLoopWorker):
-    """A group-method worker: enough state to build one group result."""
-    worker = worker_cls.__new__(worker_cls)
-    worker.session_proxy = None
-    worker.env_endpoint = None
-    worker._env_root_clients = weakref.WeakKeyDictionary()
-    worker._group_env_targets = {}
-    worker._agentloop_task = None
-    worker._group_id_binding = contextvars.ContextVar(
-        "rlinf_agent_group_id_test", default=None
-    )
-    worker.print_outputs = False
-    worker.return_logprobs = False
-    worker.cfg = OmegaConf.create(
-        {
-            "data": {
-                "rollout_batch_size": 4,
-                "shuffle": False,
-                "num_workers": 0,
-                "seed": 1,
-                "max_prompt_length": 8,
-            },
-            "runner": {"seq_length": 16},
-            "algorithm": {
-                "group_size": 2,
-                "max_num_gen_batches": 1,
-            },
-        }
-    )
+    """Construct a real local AgentLoopWorker or MultiAgentLoopWorker without Ray."""
+    from testing_workers import local_worker_env
+
+    import rlinf.workers.agent.agent_loop as agent_loop_mod
+
+    cfg = _agent_loop_cfg("/unused", return_logprobs=False)
+    with (
+        mock.patch.object(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None),
+        local_worker_env(group_name="AgentLoopGroup", rank=0),
+    ):
+        worker = worker_cls(cfg, SimpleNamespace())
+    worker._port_lock.close()
     return worker
 
 
@@ -152,10 +278,10 @@ class TestGetAgentMetrics:
 
     @staticmethod
     def _make_runner():
-        pytest.importorskip("megatron.core")
-        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        pytest.importorskip("pandas")
+        from testing_workers import build_local_async_agent_runner
 
-        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner = build_local_async_agent_runner()
         runner.agent_metric_channel = _QueueChannel()
         return runner
 
@@ -186,11 +312,10 @@ class TestGetAgentMetrics:
 class TestRunAgentloopRolloutContinuously:
     """The continuous agent loop: stop, errors, in-flight cancellation."""
 
-    def test_groups_run_and_metrics_reach_the_channel(self):
+    def test_groups_run_and_metrics_reach_the_channel(self, probe_agent_worker):
         """Groups run; each puts one {"bucket": None, "metrics": ...} record."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             out_channel = _QueueChannel()
             metric_channel = _QueueChannel()
@@ -218,7 +343,6 @@ class TestRunAgentloopRolloutContinuously:
             )
             while metric_channel._queue.qsize() < 2:
                 await asyncio.sleep(0.01)
-            # Drain the records; empty-metric groups put nothing.
             records = [metric_channel.get_nowait() for _ in range(2)]
             assert all(record["bucket"] is None for record in records)
             assert [record["metrics"] for record in records] == [
@@ -227,17 +351,14 @@ class TestRunAgentloopRolloutContinuously:
             ]
             worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
-
-            # Each group got its task name by index from the request.
             assert calls == [("a0", 3, "searchr1"), ("a1", 3, "searchr1")]
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_stop_returns_the_loop_even_when_blocked_on_get(self):
+    def test_stop_returns_the_loop_even_when_blocked_on_get(self, probe_agent_worker):
         """stop() cancels the loop also while it waits on the channel get."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             continuously = asyncio.create_task(
                 worker.run_agentloop_rollout_continuously(
@@ -249,15 +370,16 @@ class TestRunAgentloopRolloutContinuously:
             worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_group_failure_is_reraised_by_the_loop(self):
+    def test_group_failure_is_reraised_by_the_loop(self, probe_agent_worker):
         """A group failure logs and makes the loop raise the group's error."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             boom = RuntimeError("group exploded")
+            errors: list[str] = []
+            worker.log_error = lambda msg, *a, **kw: errors.append(str(msg))
 
             async def _group(
                 input_ids,
@@ -281,15 +403,14 @@ class TestRunAgentloopRolloutContinuously:
                 raise AssertionError("expected the continuous loop to raise")
             except RuntimeError as e:
                 assert e is boom
-            worker.log_error.assert_called_once()
+            assert len(errors) == 1
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_inflight_groups_cancelled_on_stop(self):
+    def test_inflight_groups_cancelled_on_stop(self, probe_agent_worker):
         """stop cancels in-flight groups instead of leaving them running."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             cancelled = asyncio.Event()
 
@@ -321,13 +442,12 @@ class TestRunAgentloopRolloutContinuously:
             await asyncio.wait_for(continuously, timeout=5)
             await asyncio.wait_for(cancelled.wait(), timeout=5)
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_empty_metrics_not_put(self):
+    def test_empty_metrics_not_put(self, probe_agent_worker):
         """A group returning None or {} puts no record on the channel."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             metric_channel = _QueueChannel()
 
@@ -353,13 +473,12 @@ class TestRunAgentloopRolloutContinuously:
             worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_group_ids_reach_the_group_tasks(self):
+    def test_group_ids_reach_the_group_tasks(self, probe_agent_worker):
         """Each (input_ids, answer) pair gets its request's group id."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             out_channel = _QueueChannel()
             seen = []
@@ -386,16 +505,14 @@ class TestRunAgentloopRolloutContinuously:
                 await asyncio.sleep(0.01)
             worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
-
             assert seen == [("a0", 7), ("a1", 3)]
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_requests_without_group_ids_pass_none(self):
+    def test_requests_without_group_ids_pass_none(self, probe_agent_worker):
         """Synchronous-style requests carry no group ids; groups get None."""
 
-        async def run():
-            worker = _make_worker()
+        async def run(worker):
             in_channel = _QueueChannel()
             seen = []
 
@@ -421,53 +538,20 @@ class TestRunAgentloopRolloutContinuously:
                 await asyncio.sleep(0.01)
             worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
-
             assert seen == [None, None]
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 class TestGroupDiscarded:
     """GroupDiscarded turns into a discard record; other errors stay fatal."""
 
-    @staticmethod
-    def _make_group_worker():
-        from rlinf.workers.agent.agent_loop import AgentLoopWorker
-
-        worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_proxy = None
-        worker.env_endpoint = None
-        worker._env_root_clients = weakref.WeakKeyDictionary()
-        worker._group_env_targets = {}
-        worker._agentloop_task = None
-        worker._group_id_binding = contextvars.ContextVar(
-            "rlinf_agent_group_id_test", default=None
-        )
-        worker.print_outputs = False
-        worker.return_logprobs = False
-        worker.cfg = OmegaConf.create(
-            {
-                "data": {
-                    "rollout_batch_size": 4,
-                    "shuffle": False,
-                    "num_workers": 0,
-                    "seed": 1,
-                    "max_prompt_length": 8,
-                },
-                "runner": {"seq_length": 16},
-                "algorithm": {
-                    "group_size": 2,
-                    "max_num_gen_batches": 1,
-                },
-            }
-        )
-        return worker
-
-    def test_discard_puts_a_record_and_the_group_ends_normally(self):
+    def test_discard_puts_a_record_and_the_group_ends_normally(
+        self, probe_agent_worker
+    ):
         """A GroupDiscarded with a group id yields a DiscardedGroup."""
 
-        async def run():
-            worker = self._make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
 
             async def _query(input_ids):
@@ -487,13 +571,12 @@ class TestGroupDiscarded:
             assert record.group_id == 9
             assert record.reason == "reward_rule_failed"
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_discard_cancels_the_siblings(self):
+    def test_discard_cancels_the_siblings(self, probe_agent_worker):
         """A discarded trajectory cancels the group's remaining ones."""
 
-        async def run():
-            worker = self._make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             cancelled = asyncio.Event()
             calls = 0
@@ -521,13 +604,12 @@ class TestGroupDiscarded:
             assert record.group_id == 4
             assert cancelled.is_set()
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_discard_without_group_id_is_fatal(self):
+    def test_discard_without_group_id_is_fatal(self, probe_agent_worker):
         """Synchronous callers get the exception, not a record."""
 
-        async def run():
-            worker = self._make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
 
             async def _query(input_ids):
@@ -546,13 +628,12 @@ class TestGroupDiscarded:
                 assert e.reason == "reward_rule_failed"
             assert out_channel._queue.empty()
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_other_errors_are_fatal(self):
+    def test_other_errors_are_fatal(self, probe_agent_worker):
         """A plain failure of one query ends the group with that error."""
 
-        async def run():
-            worker = self._make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             boom = RuntimeError("tool call failed")
 
@@ -573,7 +654,7 @@ class TestGroupDiscarded:
                 assert e is boom
             assert out_channel._queue.empty()
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 class TestRunnerConstruction:
@@ -611,10 +692,10 @@ class TestSyncWeightsInstanceSubset:
 
     def test_instance_subset_rejected(self):
         """Passing instance ids fails: the actor pushes to all instances."""
-        pytest.importorskip("megatron.core")
-        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+        pytest.importorskip("pandas")
+        from testing_workers import build_local_async_agent_runner
 
-        runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+        runner = build_local_async_agent_runner()
         try:
             runner._sync_weights_for_instances(version=0, instance_ids={0})
             raise AssertionError("expected the sync to fail")
@@ -639,132 +720,115 @@ def _single_turn_output(
     )
 
 
-def _make_multi_worker():
-    worker = MultiAgentLoopWorker.__new__(MultiAgentLoopWorker)
-    worker.session_proxy = None
-    worker.env_endpoint = None
-    worker._env_root_clients = weakref.WeakKeyDictionary()
-    worker._group_env_targets = {}
-    worker._agentloop_task = None
-    worker._group_id_binding = contextvars.ContextVar(
-        "rlinf_agent_group_id_test", default=None
-    )
-    worker.print_outputs = False
-    worker.return_logprobs = True
-    return worker
-
-
 class TestGetRolloutResultVersions:
     """MultiAgentLoopWorker.get_rollout_result collects per-turn versions."""
 
     @staticmethod
-    def _get_rollout_result(turns_per_task):
-        worker = _make_multi_worker()
-        task_results = [
-            SimpleNamespace(single_turn_outputs=turns, trace_prints=[])
-            for turns in turns_per_task
-        ]
-        return worker.get_rollout_result(
-            task_results, None, None, None, extra_fields_train={}
-        )
+    def _get_rollout_result(probe_multi_agent_worker, turns_per_task):
+        def run(worker):
+            task_results = [
+                SimpleNamespace(single_turn_outputs=turns, trace_prints=[])
+                for turns in turns_per_task
+            ]
+            return worker.get_rollout_result(
+                task_results, None, None, None, extra_fields_train={}
+            )
 
-    def test_versions_written_and_aligned(self):
+        return probe_multi_agent_worker.execute_on(0).run_scenario(run).wait()[0]
+
+    def test_versions_written_and_aligned(self, probe_multi_agent_worker):
         result = self._get_rollout_result(
+            probe_multi_agent_worker,
             [
                 [
                     _single_turn_output(5, 5),
                     _single_turn_output(5, 6),
                 ],
                 [_single_turn_output(6, 6)],
-            ]
+            ],
         )
         assert result.version_start == [5, 5, 6]
         assert result.version_end == [5, 6, 6]
         assert len(result.version_start) == result.num_sequence
 
-    def test_not_training_turns_skipped_stay_aligned(self):
+    def test_not_training_turns_skipped_stay_aligned(self, probe_multi_agent_worker):
         result = self._get_rollout_result(
+            probe_multi_agent_worker,
             [
                 [
                     _single_turn_output(5, 5),
                     _single_turn_output(None, None, not_training=True),
                     _single_turn_output(5, 6),
                 ],
-            ]
+            ],
         )
         assert result.version_start == [5, 5]
         assert result.version_end == [5, 6]
 
-    def test_no_versions_yields_none(self):
+    def test_no_versions_yields_none(self, probe_multi_agent_worker):
         result = self._get_rollout_result(
-            [[_single_turn_output(None, None), _single_turn_output(None, None)]]
+            probe_multi_agent_worker,
+            [[_single_turn_output(None, None), _single_turn_output(None, None)]],
         )
         assert result.version_start is None
         assert result.version_end is None
 
-    def test_mixed_versions_assert(self):
-        with pytest.raises(AssertionError, match="mix"):
-            self._get_rollout_result(
-                [[_single_turn_output(5, 5), _single_turn_output(None, None)]]
-            )
+    def test_mixed_versions_assert(self, probe_multi_agent_worker):
+        def run(worker):
+            task_results = [
+                SimpleNamespace(
+                    single_turn_outputs=[
+                        _single_turn_output(5, 5),
+                        _single_turn_output(None, None),
+                    ],
+                    trace_prints=[],
+                )
+            ]
+            with pytest.raises(AssertionError, match="mix"):
+                worker.get_rollout_result(
+                    task_results, None, None, None, extra_fields_train={}
+                )
+
+        probe_multi_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 class TestIdleStats:
     """The continuous agent loop's idle-time accounting."""
 
-    @staticmethod
-    def _make_worker():
-        worker = AgentLoopWorker.__new__(AgentLoopWorker)
-        worker.session_proxy = None
-        worker.env_endpoint = None
-        worker._env_root_clients = weakref.WeakKeyDictionary()
-        worker._group_env_targets = {}
-        worker._group_id_binding = contextvars.ContextVar(
-            "rlinf_agent_group_id_test", default=None
-        )
-        worker._agentloop_task = None
-        worker._agent_metric_channel = None
-        worker._producer_error = None
-        worker._inflight_groups = set()
-        worker.log_error = mock.MagicMock()
-        return worker
+    def test_idle_window_and_reset(self, probe_agent_worker):
+        def run(worker):
+            worker._idle_seconds = 0.0
+            worker._idle_window_start = 100.0
+            worker._idle_since = 100.0
+            with mock.patch(
+                "rlinf.workers.agent.agent_loop.time.monotonic",
+                side_effect=[104.0, 106.0],
+            ):
+                idle, window = worker.pop_idle_stats()
+                assert idle == 4.0
+                assert window == 4.0
+                idle, window = worker.pop_idle_stats()
+                assert idle == 2.0
+                assert window == 2.0
 
-    def test_idle_window_and_reset(self):
-        worker = self._make_worker()
-        worker._idle_seconds = 0.0
-        worker._idle_window_start = 100.0
-        worker._idle_since = 100.0
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-        with mock.patch(
-            "rlinf.workers.agent.agent_loop.time.monotonic",
-            side_effect=[104.0, 106.0],
-        ):
-            # pop_idle_stats reads the clock twice: once for the window end,
-            # once as the new window start.
-            idle, window = worker.pop_idle_stats()
-            assert idle == 4.0
-            assert window == 4.0
-            # A second pop on an ongoing idle segment counts up to the call.
-            idle, window = worker.pop_idle_stats()
-            assert idle == 2.0
-            assert window == 2.0
+    def test_busy_time_not_counted_as_idle(self, probe_agent_worker):
+        def run(worker):
+            worker._idle_seconds = 0.0
+            worker._idle_window_start = 100.0
+            worker._idle_since = None
+            with mock.patch(
+                "rlinf.workers.agent.agent_loop.time.monotonic", return_value=105.0
+            ):
+                idle, window = worker.pop_idle_stats()
+                assert idle == 0.0
+                assert window == 5.0
 
-    def test_busy_time_not_counted_as_idle(self):
-        worker = self._make_worker()
-        worker._idle_seconds = 0.0
-        worker._idle_window_start = 100.0
-        worker._idle_since = None
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-        with mock.patch(
-            "rlinf.workers.agent.agent_loop.time.monotonic", return_value=105.0
-        ):
-            idle, window = worker.pop_idle_stats()
-            assert idle == 0.0
-            assert window == 5.0
-
-    def test_transitions_accumulate_idle_between_groups(self):
-        async def run():
-            worker = self._make_worker()
+    def test_transitions_accumulate_idle_between_groups(self, probe_agent_worker):
+        async def run(worker):
             in_channel = _QueueChannel()
             started = asyncio.Event()
             release = asyncio.Event()
@@ -787,8 +851,6 @@ class TestIdleStats:
                     in_channel, _QueueChannel(), _QueueChannel()
                 )
             )
-            # The loop is idle from the method start until the request
-            # arrives and the group task is registered.
             in_channel.put(_request())
             await started.wait()
             with mock.patch(
@@ -797,19 +859,19 @@ class TestIdleStats:
                 idle, _ = worker.pop_idle_stats()
             assert idle > 0.0
             release.set()
+            worker.stop()
             await asyncio.wait_for(continuously, timeout=5)
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 class TestGroupIdPassthrough:
     """The group id stamped by the agent loop group methods."""
 
-    def test_group_id_written_onto_the_result(self):
+    def test_group_id_written_onto_the_result(self, probe_agent_worker):
         """run_agentloop_rollout_group stamps group_id on the result."""
 
-        async def run():
-            worker = _make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             worker.run_one_query = _single_query_output
             await worker.run_agentloop_rollout_group(
@@ -822,13 +884,12 @@ class TestGroupIdPassthrough:
             result = out_channel.get_nowait()
             assert result.group_id == 9
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_results_without_group_id_stay_none(self):
+    def test_results_without_group_id_stay_none(self, probe_agent_worker):
         """The synchronous path leaves group_id at its None default."""
 
-        async def run():
-            worker = _make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             worker.run_one_query = _single_query_output
             await worker.run_agentloop_rollout_group(
@@ -840,17 +901,16 @@ class TestGroupIdPassthrough:
             result = out_channel.get_nowait()
             assert result.group_id is None
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 class TestTaskNamePassthrough:
     """The task name stamped by the agent loop group methods."""
 
-    def test_task_name_written_onto_the_result(self):
+    def test_task_name_written_onto_the_result(self, probe_agent_worker):
         """run_agentloop_rollout_group stamps task_name on the result."""
 
-        async def run():
-            worker = _make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             worker.run_one_query = _single_query_output
             await worker.run_agentloop_rollout_group(
@@ -864,13 +924,12 @@ class TestTaskNamePassthrough:
             result = out_channel.get_nowait()
             assert result.task_name == "searchr1"
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_synchronous_path_leaves_task_name_none(self):
+    def test_synchronous_path_leaves_task_name_none(self, probe_agent_worker):
         """Without a group id the task name stays at its None default."""
 
-        async def run():
-            worker = _make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             worker.run_one_query = _single_query_output
             await worker.run_agentloop_rollout_group(
@@ -882,17 +941,12 @@ class TestTaskNamePassthrough:
             result = out_channel.get_nowait()
             assert result.task_name is None
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_multi_group_method_writes_task_name(self):
+    def test_multi_group_method_writes_task_name(self, probe_multi_agent_worker):
         """MultiAgentLoopWorker.run_agentloop_rollout_group stamps it too."""
 
-        async def run():
-            worker = _make_group_worker(MultiAgentLoopWorker)
-            worker.return_logprobs = True
-            worker.extra_keys_turn = None
-            worker.extra_keys_traj = None
-            worker.is_eval = False
+        async def run(worker):
             out_channel = _QueueChannel()
 
             async def _query(input_ids, answer=None):
@@ -914,16 +968,14 @@ class TestTaskNamePassthrough:
             result = out_channel.get_nowait()
             assert result.task_name == "searchr1"
 
-        asyncio.run(run())
+        probe_multi_agent_worker.execute_on(0).run_scenario(run).wait()
 
-    def test_synchronous_rollout_passes_no_task_name(self):
+    def test_synchronous_rollout_passes_no_task_name(self, probe_agent_worker):
         """run_agentloop_rollout calls groups without a task name."""
 
-        async def run():
-            worker = _make_group_worker()
+        async def run(worker):
             out_channel = _QueueChannel()
             request = _request(n_groups=2)
-            # The synchronous path reads the request from a plain get().
             in_channel = SimpleNamespace(get=lambda key=None, async_op=False: request)
             seen = []
 
@@ -943,7 +995,7 @@ class TestTaskNamePassthrough:
             await worker.run_agentloop_rollout(in_channel, out_channel)
             assert seen == [(None, None), (None, None)]
 
-        asyncio.run(run())
+        probe_agent_worker.execute_on(0).run_scenario(run).wait()
 
 
 def test_agent_http_clients_use_pooled_http_client(monkeypatch):
@@ -959,7 +1011,6 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
         AsyncSearchClient as WideSeekSearchClient,
     )
     from rlinf.agents.wideseek_r1.wideseek_r1 import WideSeekR1AgentLoopWorker
-    from rlinf.utils.http_client import InferenceHTTPClient
 
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -1015,8 +1066,28 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         port = runner.addresses[0][1]
 
+        from testing_workers import local_worker_env
+
+        import rlinf.workers.agent.agent_loop as agent_loop_mod
+
         cfg = OmegaConf.create(
             {
+                "runner": {"task_type": "agent", "seq_length": 128},
+                "data": {"max_prompt_length": 64},
+                "rollout": {
+                    "model": {"model_path": "unused", "trust_remote_code": False},
+                    "use_fixed_worker": False,
+                },
+                "algorithm": {"recompute_logprobs": False},
+                "agentloop": {
+                    "print_outputs": False,
+                    "toolcall_parser": "wideseek_r1-qwen",
+                    "use_llm_judge": True,
+                    "use_local_judge": False,
+                    "llm_ip": "127.0.0.1",
+                    "llm_port": port,
+                    "llm_type": "qwen3-judge",
+                },
                 "tools": {
                     "search": {"server_addr": f"127.0.0.1:{port}", "topk": 2},
                     "codejudge": {
@@ -1024,23 +1095,18 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
                         "host_port": port,
                         "concurrency_limit": 4,
                     },
-                }
+                },
             }
         )
         search_r1 = SearchR1Client(cfg)
         wideseek = WideSeekSearchClient(cfg)
-        http_worker = HttpToolWorker.__new__(HttpToolWorker)
-        http_worker._http_clients = {}
-        http_worker.concurrency_limit = 4
-        http_worker.active_tasks = set()
-        http_worker.request_processor_task = None
-        http_worker._logger = None
-        http_worker._stacklevel = 1
-        http_worker.is_running = False
-        ws_agent = WideSeekR1AgentLoopWorker.__new__(WideSeekR1AgentLoopWorker)
-        ws_agent._agentloop_task = None
-        ws_agent.llm_type = "qwen3-judge"
-        ws_agent.sgl_client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(agent_loop_mod, "hf_tokenizer", lambda *a, **kw: None)
+        with local_worker_env(group_name="HttpTool", rank=0):
+            http_worker = HttpToolWorker(cfg)
+        http_worker._port_lock.close()
+        with local_worker_env(group_name="WideSeek", rank=0):
+            ws_agent = WideSeekR1AgentLoopWorker(cfg, SimpleNamespace())
+        ws_agent._port_lock.close()
         try:
             r1 = await search_r1.query_async({"queries": ["q1"]})
             assert r1[0]["documents"] == ["doc for q1"]

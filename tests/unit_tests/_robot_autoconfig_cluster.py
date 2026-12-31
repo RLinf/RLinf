@@ -14,7 +14,7 @@
 
 """Cluster scenarios for environment-driven robot auto-configuration.
 
-``test_robot_autoconfig.py`` invokes one scenario per process so Ray inherits
+``test_robotics.py`` invokes one scenario per process so Ray inherits
 the intended environment before startup.
 
 Usage: ``python _robot_autoconfig_cluster.py <mode>``.

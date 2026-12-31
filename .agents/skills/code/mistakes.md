@@ -63,8 +63,11 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Mistake | Fix | Rule |
 |---|---|---|
 | A new test file named after a fix, model, or symptom | Add the cases to the component's file in `tests/unit_tests/` | patterns.md § Tests |
-| Tests that are mostly mock setup, or that only assert a mock was called | Use real objects; mock only vendor SDKs, hardware, and remote services | § Tests |
-| A test that passes without the change | Make it fail on `main` first, or delete it | § Tests |
+| Bypassing `__init__` or decorators (`object.__new__`, `Cls.__new__`, `inspect.unwrap`) or patching private `_` RLinf internals | Construct real objects (via `testing_workers.py` for workers/runners) and test through the public contract | AGENTS.md § Tests |
+| Injecting fake modules into `sys.modules` to avoid installing a package | Install lightweight deps in `.github/workflows/unit-tests.yml`, or run heavy-stack tests in the matching e2e workflow job with `pytest.importorskip` | AGENTS.md § Tests |
+| Tests that are mostly mock setup, or that only assert a mock was called (`assert_called*`) | Use real objects; mock only vendor SDKs, hardware, and remote services | patterns.md § Tests |
+| Stacking ad-hoc point-fix tests (`test_pr_*`, `test_round_*`, >120-line mega-tests, `time.sleep`) or duplicating E2E-covered flows with mocks | Extend the component's Hypothesis stateful/property model or table-driven contract tests, and skip mocked unit tests for E2E-covered integration flows | AGENTS.md § Tests |
+| A test that passes without the change | Make it fail on `main` first, or delete it | patterns.md § Tests |
 | Weakening an assertion, adding a skip, or editing the expected value so a failing test passes | Fix the code, or explain to the user why the expectation was wrong | AGENTS.md § Working with a human submitter |
 | A GPU requirement in a test that needs none | Keep it runnable on CPU | AGENTS.md § Accelerators |
 

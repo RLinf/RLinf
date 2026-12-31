@@ -50,7 +50,16 @@ It prints findings in the shared format of [README.md](../README.md#findings):
 | `code/signature-sniff` | minor | added `inspect.signature` parameter-name sniffing in `rlinf/` instead of OOP encapsulation (`metaclass.__call__`, `__new__`, subclassing) |
 | `code/cross-private-access` | minor | reaching into another class's `_` private member across modules (`OtherClass._attr`) |
 | `code/hardcoded-name-set` | minor | large hardcoded identifier/module lists (`>= 8` items) that mirror another class, dataclass, or package instead of deriving dynamically |
-| `code/test-layout` | minor | a new file in `tests/unit_tests/` |
+| `code/test-layout` | major or minor | a new file in `tests/unit_tests/` (`major` when named after a fix/bug/PR/issue, `minor` otherwise) |
+| `code/test-object-new` | major | added `object.__new__(...)`, `Cls.__new__(...)`, or `inspect.unwrap(...)` in tests bypassing `__init__` or decorators |
+| `code/test-adhoc-dump-name` | major | added grab-bag test named after a review round, PR, or phase (`test_review_*`, `test_round*`, `test_pr*`) |
+| `code/test-private-patch` | major | added `monkeypatch.setattr` / `mock.patch` / `setattr` targeting a private `_` member |
+| `code/test-sys-modules-fake` | major | injecting a non-`None` fake module into `sys.modules` in `tests/unit_tests/` instead of installing the real dependency in CI |
+| `code/test-mock-only-assertions` | major | a new test function whose only assertions are `assert_called*` mock checks with zero real state/behavior assertions |
+| `code/test-mock-heavy` | minor | a new test function constructing `>= 5` `Mock`/`MagicMock`/`AsyncMock` instances |
+| `code/test-internal-patch` | minor | added `patch("rlinf.<public>")` targeting an RLinf module symbol in `tests/unit_tests/` |
+| `code/test-mega-function` | minor | added test function over 120 lines (excluding Hypothesis `RuleBasedStateMachine` models) |
+| `code/test-sleep-sync` | minor | added `time.sleep(...)` in `tests/unit_tests/` instead of `Event`/`Barrier`/explicit timestamps |
 
 Then go through what a script cannot decide, for every changed function, compared with its version on `main`. [mistakes.md](mistakes.md) lists the concrete forms these take:
 
