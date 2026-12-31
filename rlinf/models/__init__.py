@@ -204,6 +204,30 @@ def validate_model_kl_cfg(
     validate_openpi_kl_cfg(cfg, kl_clip_target=kl_clip_target, kl_stop=kl_stop)
 
 
+def configure_model_kl_rollout(
+    cfg: DictConfig,
+    model: Any,
+    model_type: SupportedModel | str,
+    *,
+    only_eval: bool = False,
+) -> None:
+    """Enable rollout transition stats on ``model`` when ``kl_clip_target`` is set."""
+    if only_eval:
+        return
+    kl_clip_target, _ = parse_kl_control_cfg(cfg.get("algorithm") or {})
+    if kl_clip_target is None:
+        return
+    _require_kl_supported(
+        model_type,
+        kl_clip_target=kl_clip_target,
+        kl_stop_enabled=False,
+        exc_type=NotImplementedError,
+    )
+    from rlinf.models.embodiment.openpi.kl import enable_openpi_kl_rollout
+
+    enable_openpi_kl_rollout(model)
+
+
 def build_model_kl_controls(
     cfg: DictConfig,
     model: Any,

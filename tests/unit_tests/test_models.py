@@ -6101,7 +6101,6 @@ def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
         )
         worker.model_cfg = worker.cfg.rollout.model
         worker.only_eval = False
-        worker.algorithm_cfg = {}
         worker.enable_prefix = False
         worker.enable_opd = False
         worker.enable_cuda_graph = False
@@ -12364,40 +12363,30 @@ def test_openpi_kl_controls_hydra_config_integration(monkeypatch):
 def test_rollout_init_worker_enables_transition_stats_only_for_kl_clip_training(
     monkeypatch,
 ):
-    from rlinf.models.embodiment.base_policy import BasePolicy
     from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
 
-    class _UnsupportedPolicy(torch.nn.Module, BasePolicy):
-        def default_forward(self, **kwargs):
-            return None
-
-        def predict_action_batch(self, **kwargs):
-            return None, {}
-
-    class _TransitionStatsPolicy(_UnsupportedPolicy):
-        def __init__(self):
-            super().__init__()
-            self.enabled_calls = 0
-
-        def enable_transition_stats(self) -> None:
-            self.enabled_calls += 1
-
-    def _run_init(model, *, only_eval: bool, kl_clip_target: float | None):
+    def _run_init(
+        model,
+        *,
+        only_eval: bool,
+        kl_clip_target: float | None,
+        model_type: str = "openpi",
+    ):
         worker = object.__new__(hf_mod.MultiStepRolloutWorker)
         worker.cfg = OmegaConf.create(
             {
                 "runner": {"ckpt_path": None},
+                "algorithm": (
+                    {} if kl_clip_target is None else {"kl_clip_target": kl_clip_target}
+                ),
                 "rollout": {
-                    "model": {"model_type": "openpi", "precision": "fp32"},
+                    "model": {"model_type": model_type, "precision": "fp32"},
                     "rlt_feature_model": None,
                 },
             }
         )
         worker.model_cfg = worker.cfg.rollout.model
         worker.only_eval = only_eval
-        worker.algorithm_cfg = (
-            {} if kl_clip_target is None else {"kl_clip_target": kl_clip_target}
-        )
         worker.enable_prefix = False
         worker.enable_opd = False
         worker.enable_cuda_graph = False
@@ -12415,17 +12404,29 @@ def test_rollout_init_worker_enables_transition_stats_only_for_kl_clip_training(
         )
         worker.init_worker()
 
-    for only_eval, kl_clip_target, expected_calls in (
-        (False, 0.05, 1),
-        (False, None, 0),
-        (True, 0.05, 0),
+    for only_eval, kl_clip_target, expected_enabled in (
+        (False, 0.05, True),
+        (False, None, False),
+        (True, 0.05, False),
     ):
-        policy = _TransitionStatsPolicy()
-        _run_init(policy, only_eval=only_eval, kl_clip_target=kl_clip_target)
-        assert policy.enabled_calls == expected_calls
+        model, _ = _tiny_pi0_rl()
+        _run_init(model, only_eval=only_eval, kl_clip_target=kl_clip_target)
+        assert model.rl_cfg.collect_kl_stats is expected_enabled
 
-    with pytest.raises(NotImplementedError, match="rollout transition statistics"):
-        _run_init(_UnsupportedPolicy(), only_eval=False, kl_clip_target=0.05)
+    with pytest.raises(NotImplementedError, match="only supports openpi"):
+        _run_init(
+            torch.nn.Linear(1, 1),
+            only_eval=False,
+            kl_clip_target=0.05,
+            model_type="openvla",
+        )
+    with pytest.raises(NotImplementedError, match="requires Pi0RL"):
+        _run_init(
+            torch.nn.Linear(1, 1),
+            only_eval=False,
+            kl_clip_target=0.05,
+            model_type="openpi",
+        )
 
 
 def test_openpi_select_replay_cache_modes_and_rejections():

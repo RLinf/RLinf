@@ -59,7 +59,6 @@ class BasePolicy(ABC):
         - prepare_dagger_sft_batch
         - prepare_for_inference
         - prepare_nft_reference_model
-        - enable_transition_stats
 
     Per-env I/O for heterogeneous runs:
         Models that configure per-env I/O under ``model.envs.<name>`` register a
@@ -131,12 +130,6 @@ class BasePolicy(ABC):
 
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""
-
-    def enable_transition_stats(self) -> None:
-        """Enable rollout transition statistics required for KL clipping."""
-        raise NotImplementedError(
-            f"{self.__class__.__name__} does not support rollout transition statistics."
-        )
 
     @abstractmethod
     def default_forward(self, **kwargs): ...

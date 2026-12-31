@@ -613,6 +613,18 @@ class OpenPIKLClipper:
         }
 
 
+def enable_openpi_kl_rollout(model: Any) -> None:
+    """Enable rollout transition stats on a ``Pi0RL`` rollout model."""
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    if not isinstance(model, Pi0RL):
+        raise NotImplementedError(
+            "OpenPI KL clipping requires Pi0RL (rollout.model.openpi.task='rl'), "
+            f"got {type(model).__name__}."
+        )
+    model.enable_transition_stats()
+
+
 def build_openpi_kl_controls(
     model: Any,
     *,
