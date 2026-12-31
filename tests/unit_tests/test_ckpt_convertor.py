@@ -1255,16 +1255,20 @@ def test_convert_pt_to_hf_pipeline_handles_unregistered_and_omitted_model_type(
         assert list(out_dir.glob("*.safetensors"))
 
 
-def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path):
-    """F26 & F27: tied HF embeddings save/reload cleanly and mixed-dtype ckpts keep FP32 precision."""
+def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(
+    monkeypatch, tmp_path
+):
+    """F26 & F27: HF fallback keeps BF16 skeleton, preserves mixed dtypes, and leaves embodied path untouched."""
     import torch
     from omegaconf import OmegaConf
     from safetensors.torch import load_file
     from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
 
+    from rlinf.config import SupportedModel
+    from rlinf.utils.ckpt_convertor.fsdp_convertor import convert_pt_to_hf as conv_mod
     from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _build_model_for_conversion,
         _load_checkpoint_state_dict,
-        _load_model_for_conversion,
         _save_hf_checkpoint,
     )
 
@@ -1306,10 +1310,15 @@ def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path)
             tensors.update(load_file(str(sf)))
         return tensors
 
-    # 1. convertor.torch_dtype=None preserves mixed dtypes (BF16 weights + FP32 norm=1.0005)
+    # 1. convertor.torch_dtype=None keeps BF16 skeleton (no 2x FP32 RAM spike),
+    #    preserves mixed dtypes (BF16 weights + FP32 norm=1.0005) via assign=True,
     #    and saves/reloads tied embeddings without shared-memory errors.
-    model_null = _load_model_for_conversion(model_cfg)
-    missing, unexpected = _load_checkpoint_state_dict(model_null, raw_sd, strict=True)
+    model_null, used_fallback = _build_model_for_conversion(model_cfg)
+    assert used_fallback is True
+    assert model_null.model.embed_tokens.weight.dtype == torch.bfloat16
+    missing, unexpected = _load_checkpoint_state_dict(
+        model_null, raw_sd, strict=True, preserve_dtypes=used_fallback
+    )
     assert not missing and not unexpected
     assert (
         model_null.lm_head.weight.data_ptr()
@@ -1321,6 +1330,7 @@ def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path)
         model_cfg,
         OmegaConf.create({"convertor": {"torch_dtype": None}}),
         str(out_null),
+        use_hf_save_pretrained=used_fallback,
     )
     assert not (out_null / "model.safetensors.index.json").exists()
     null_tensors = _read_exported_tensors(out_null)
@@ -1344,14 +1354,18 @@ def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path)
 
     # 2. convertor.torch_dtype="fp32" exports exact FP32 norm=1.0005 (not rounded via BF16)
     #    and reloads tied embeddings cleanly.
-    model_fp32 = _load_model_for_conversion(model_cfg)
-    _load_checkpoint_state_dict(model_fp32, raw_sd, strict=True)
+    model_fp32, used_fallback_fp32 = _build_model_for_conversion(model_cfg)
+    assert used_fallback_fp32 is True
+    _load_checkpoint_state_dict(
+        model_fp32, raw_sd, strict=True, preserve_dtypes=used_fallback_fp32
+    )
     out_fp32 = tmp_path / "out_fp32"
     _save_hf_checkpoint(
         model_fp32,
         model_cfg,
         OmegaConf.create({"convertor": {"torch_dtype": "fp32"}}),
         str(out_fp32),
+        use_hf_save_pretrained=used_fallback_fp32,
     )
     fp32_tensors = _read_exported_tensors(out_fp32)
     assert fp32_tensors["model.norm.weight"].dtype == torch.float32
@@ -1372,3 +1386,43 @@ def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path)
         torch.full_like(reloaded_fp32.model.norm.weight, 1.0005),
         atol=1e-6,
     )
+
+    # 3. Registered embodied PreTrainedModel types (e.g. openvla) stay on the original
+    #    save_state_dict_sharded_safetensors path without calling model.save_pretrained().
+    untied_cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=False,
+    )
+    embodied_pretrained = Qwen2ForCausalLM(untied_cfg)
+    save_pretrained_called = False
+
+    def _forbid_save_pretrained(*_a, **_kw):
+        nonlocal save_pretrained_called
+        save_pretrained_called = True
+        raise AssertionError("registered embodied model must not use save_pretrained")
+
+    monkeypatch.setattr(embodied_pretrained, "save_pretrained", _forbid_save_pretrained)
+    monkeypatch.setattr(conv_mod, "get_model", lambda _cfg: embodied_pretrained)
+    embodied_model_cfg = OmegaConf.create(
+        {
+            "model_path": str(src_dir),
+            "model_type": SupportedModel.OPENVLA.value,
+            "precision": "bf16",
+        }
+    )
+    built, built_fallback = _build_model_for_conversion(embodied_model_cfg)
+    assert built is embodied_pretrained and built_fallback is False
+    out_embodied = tmp_path / "out_embodied"
+    _save_hf_checkpoint(
+        built,
+        embodied_model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": "bf16"}}),
+        str(out_embodied),
+    )
+    assert save_pretrained_called is False
+    assert (out_embodied / "model.safetensors.index.json").is_file()

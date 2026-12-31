@@ -290,16 +290,23 @@ def _is_hf_pretrained_model(model) -> bool:
     return isinstance(model, PreTrainedModel)
 
 
+def _is_registered_model_type(model_cfg: DictConfig) -> bool:
+    model_type = model_cfg.get("model_type", None)
+    return bool(model_type) and str(model_type) in SupportedModel.models
+
+
 def _load_checkpoint_state_dict(
     model,
     model_dict: Mapping,
     *,
     strict: bool = True,
+    preserve_dtypes: bool = False,
 ):
-    """Load checkpoint tensors into ``model``, preserving per-tensor dtypes for HF models."""
-    if _is_hf_pretrained_model(model):
+    """Load checkpoint tensors into ``model``, preserving per-tensor dtypes on HF fallback."""
+    if preserve_dtypes and _is_hf_pretrained_model(model):
         # Assign tensors directly so mixed-dtype checkpoints (e.g. BF16 weights
-        # alongside FP32 norms) keep their exact dtypes until export casting.
+        # alongside FP32 norms) keep their exact dtypes regardless of skeleton
+        # precision, then re-tie embeddings before export.
         missing_keys, unexpected_keys = model.load_state_dict(
             model_dict, strict=strict, assign=True
         )
@@ -314,6 +321,8 @@ def _save_hf_checkpoint(
     model_cfg: DictConfig,
     cfg: DictConfig,
     save_path: str,
+    *,
+    use_hf_save_pretrained: bool | None = None,
 ) -> None:
     save_dtype = resolve_save_torch_dtype(cfg.convertor.get("torch_dtype", None))
     if save_dtype is not None:
@@ -350,7 +359,16 @@ def _save_hf_checkpoint(
             model.save_pretrained(save_path, safe_serialization=True)
     else:
         copy_model_config_and_code(model_path=model_cfg.model_path, save_path=save_path)
-        if model_save_helper_func is None and _is_hf_pretrained_model(model):
+        should_use_hf_save = (
+            not _is_registered_model_type(model_cfg)
+            if use_hf_save_pretrained is None
+            else use_hf_save_pretrained
+        )
+        if (
+            should_use_hf_save
+            and model_save_helper_func is None
+            and _is_hf_pretrained_model(model)
+        ):
             # Remove any stale shard index copied from model_path before HF
             # save_pretrained writes either single-file or newly sharded weights,
             # and let save_pretrained deduplicate tied embeddings cleanly.
@@ -374,12 +392,12 @@ def _save_hf_checkpoint(
                 )
 
 
-def _load_model_for_conversion(model_cfg: DictConfig):
-    """Build the model skeleton for FSDP-to-HF conversion, falling back to HF AutoModel."""
+def _build_model_for_conversion(model_cfg: DictConfig) -> tuple[object, bool]:
+    """Build the model skeleton for FSDP-to-HF conversion and report HF fallback usage."""
     if model_cfg.get("model_type", None) is not None:
         model = get_model(model_cfg)
         if model is not None:
-            return model
+            return model, False
 
     from transformers import AutoConfig, AutoModelForCausalLM
 
@@ -410,13 +428,24 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     else:
         auto_model_cls = AutoModelForCausalLM
 
-    # Keep the fallback skeleton in default FP32 rather than actor.model.precision
-    # so loading mixed-dtype checkpoints never truncates FP32 weights to BF16
-    # before export casting.
-    return auto_model_cls.from_config(
-        hf_config,
-        trust_remote_code=trust_remote_code,
+    # Keep the skeleton lightweight in actor.model.precision; _load_checkpoint_state_dict
+    # uses assign=True on this fallback path so mixed-dtype checkpoint tensors keep
+    # their exact dtypes without doubling peak CPU RAM on large models.
+    dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
+    return (
+        auto_model_cls.from_config(
+            hf_config,
+            torch_dtype=dtype,
+            trust_remote_code=trust_remote_code,
+        ),
+        True,
     )
+
+
+def _load_model_for_conversion(model_cfg: DictConfig):
+    """Build the model skeleton for FSDP-to-HF conversion, falling back to HF AutoModel."""
+    model, _ = _build_model_for_conversion(model_cfg)
+    return model
 
 
 @hydra.main(
@@ -425,13 +454,16 @@ def _load_model_for_conversion(model_cfg: DictConfig):
 def main(cfg) -> None:
     load_user_extension_module()
     model_cfg = _prepare_model_cfg(_resolve_model_cfg(cfg))
-    model = _load_model_for_conversion(model_cfg)
+    model, used_hf_fallback = _build_model_for_conversion(model_cfg)
 
     checkpoint = torch.load(cfg.convertor.ckpt_path, map_location="cpu")
     model_dict = _normalize_state_dict_keys(_extract_state_dict(checkpoint))
     strict_load = cfg.convertor.get("strict_load", True)
     missing_keys, unexpected_keys = _load_checkpoint_state_dict(
-        model, model_dict, strict=strict_load
+        model,
+        model_dict,
+        strict=strict_load,
+        preserve_dtypes=used_hf_fallback,
     )
     if missing_keys or unexpected_keys:
         print(
@@ -445,7 +477,13 @@ def main(cfg) -> None:
 
     _verify_openpi_rlt_conversion(model, model_cfg, model_dict, missing_keys)
 
-    _save_hf_checkpoint(model, model_cfg, cfg, cfg.convertor.save_path)
+    _save_hf_checkpoint(
+        model,
+        model_cfg,
+        cfg,
+        cfg.convertor.save_path,
+        use_hf_save_pretrained=used_hf_fallback,
+    )
 
     print(f"Saved checkpoint to {cfg.convertor.save_path}")
 
