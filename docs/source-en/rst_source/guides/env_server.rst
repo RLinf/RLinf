@@ -219,37 +219,42 @@ RLinf includes a built-in tool-driven manipulation environment, ``robot_use_libe
 
    from rlinf.envs import EnvClient, EnvServer, ProcessSandbox
 
-   # LIBERO Robot-Use server with per-worker GPU/EGL isolation
-   libero_server = EnvServer.from_name(
-       "robot_use_libero",
-       num_envs=8,
-       device=["cuda:0", "cuda:1"],
-       sandbox=ProcessSandbox(isolate_device=True),
-       env_cfg={
-           "camera_height": 512,
-           "camera_width": 512,
-           "enable_depth_tools": True,
-           "enable_zoom_crop": True,
-       },
-   )
-   libero_server.start_background()
-   try:
-       # Drive one episode from EnvClient
-       with EnvClient(libero_server.url).sync() as client:
-           obs, info = client.reset(
-               options={"task_suite_name": "libero_spatial", "task_id": 0, "trial_id": 0}
-           )
-           pt_3d = client.query(
-               {
-                   "tool": "pixel_to_3d",
-                   "points": [{"camera": "agentview", "u": 500, "v": 500}],
-               }
-           )
-           obs, reward, terminated, truncated, info = client.step(
-               {"tool": "set_gripper", "state": "open"}
-           )
-   finally:
-       libero_server.stop_background()
+   if __name__ == "__main__":
+       # LIBERO Robot-Use server with per-worker GPU/EGL isolation
+       libero_server = EnvServer.from_name(
+           "robot_use_libero",
+           num_envs=8,
+           device=["cuda:0", "cuda:1"],
+           sandbox=ProcessSandbox(isolate_device=True),
+           env_cfg={
+               "camera_height": 512,
+               "camera_width": 512,
+               "enable_depth_tools": True,
+               "enable_zoom_crop": True,
+           },
+       )
+       libero_server.start_background()
+       try:
+           # Drive one episode from EnvClient
+           with EnvClient(libero_server.url).sync() as client:
+               obs, info = client.reset(
+                   options={
+                       "task_suite_name": "libero_spatial",
+                       "task_id": 0,
+                       "trial_id": 0,
+                   }
+               )
+               pt_3d = client.query(
+                   {
+                       "tool": "pixel_to_3d",
+                       "points": [{"camera": "agentview", "u": 500, "v": 500}],
+                   }
+               )
+               obs, reward, terminated, truncated, info = client.step(
+                   {"tool": "set_gripper", "state": "open"}
+               )
+       finally:
+           libero_server.stop_background()
 
 Configuration keys for ``robot_use_libero``:
 
