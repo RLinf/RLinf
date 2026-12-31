@@ -76,6 +76,11 @@ from rlinf.utils.utils import (
 )
 
 
+def _logprob_action_dim(model: DictConfig) -> int:
+    """Return the number of scored coordinates before robot control conversion."""
+    return model.get("decoded_action_dim", model.get("action_dim", 7))
+
+
 def _reshape_recompute_logprob_gap(
     logprob_gap: torch.Tensor, cfg: DictConfig
 ) -> torch.Tensor:
@@ -90,7 +95,7 @@ def _reshape_recompute_logprob_gap(
         SupportedModel.OPENVLA_OFT,
         SupportedModel.LINGBOTVLAV2,
     ):
-        action_dim = cfg.actor.model.get("action_dim", 7)
+        action_dim = _logprob_action_dim(cfg.actor.model)
         return logprob_gap.reshape(*logprob_gap.shape[:-1], -1, action_dim)
     return logprob_gap
 
@@ -1374,7 +1379,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             fast_path_zero_loss_mask=False,
             logprob_type=self.cfg.algorithm.logprob_type,
             reward_type=self.cfg.algorithm.reward_type,
-            single_action_dim=self.cfg.actor.model.get("action_dim", 7),
+            single_action_dim=_logprob_action_dim(self.cfg.actor.model),
             values=output_dict.get("values", None),
             returns=returns,
             prev_values=prev_values,
@@ -1414,7 +1419,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     entropy,
                     entropy_type=self.cfg.algorithm.entropy_type,
                     loss_mask=entropy_mask,
-                    action_dim=self.cfg.actor.model.get("action_dim", 7),
+                    action_dim=_logprob_action_dim(self.cfg.actor.model),
                     batch_size=output_dict["logprobs"].shape[0],
                     valid_action_mask=(
                         None if logprob_mask is not None else valid_action_mask

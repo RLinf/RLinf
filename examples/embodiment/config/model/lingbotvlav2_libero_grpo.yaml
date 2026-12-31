@@ -1,0 +1,30 @@
+# LingBot-VLA v2 6B LIBERO-10 GRPO with 7D relative actions.
+model_type: lingbotvlav2
+model_path: ./lingbot-vla-v2-6b-libero
+tokenizer_path: ./Qwen3-VL-4B-Instruct
+# Storage dtype of the trainable weights. Rollout and eval use bf16; the PPO
+# actor overrides this to fp32. Compute is bf16 in both.
+precision: bf16
+num_action_chunks: 50
+action_dim: 7
+decoded_action_dim: 7
+is_lora: false
+num_steps: 10
+# Keep the MoE/GEMM batch shape identical in rollout and actor likelihood replay.
+forward_micro_batch_size: 1
+noise_level: 0.3
+add_value_head: true
+value_type: chunk_level
+value_head:
+  hidden_sizes: [512, 128]
+  activation: relu
+lingbotvlav2:
+  attention_implementation: eager
+  data_type: libero
+  training_config_path: ./lingbot-vla-v2-6b-libero/training/libero_full.yaml
+  robot_config_path: ./examples/embodiment/config/model/lingbotvlav2_libero_rawdelta.yaml
+  stats_path: ./lingbot-vla-v2-6b-libero/training/norm_stats.json
+  libero_action_mode: raw_delta
+  # Scale factors for absolute-pose checkpoints only.
+  k_pos: 0.011617654003202915
+  k_rot: 0.10788147150821356

@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.nn as nn
 from omegaconf import DictConfig, OmegaConf
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
@@ -26,6 +25,7 @@ from torch.utils._pytree import tree_map
 
 from rlinf.hybrid_engines.fsdp import FSDPModule
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.models.embodiment.lingbotvlav2.fp8 import LingbotFP8Model
 from rlinf.models.embodiment.lingbotvlav2.utils import (
     build_moe_lr_multipliers,
     build_vla_policy,
@@ -139,7 +139,7 @@ class AlignmentTeachers:
         return batch
 
 
-class LingbotVLAV2SftModel(nn.Module, BasePolicy):
+class LingbotVLAV2SftModel(LingbotFP8Model, BasePolicy):
     """Adapt the LingBot-VLA 2.0 policy to RLinf FSDP2 SFT."""
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):

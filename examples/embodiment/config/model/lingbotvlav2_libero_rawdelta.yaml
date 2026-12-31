@@ -1,0 +1,24 @@
+# FeatureTransform reads this file directly. RLinf supplies the checkpoint's
+# normalization statistics separately through lingbotvlav2.stats_path.
+norm_stats: null
+states:
+  - observation.state.end.position:
+      origin_keys:
+        - observation.state: {start: 0, end: 6}
+  - observation.state.effector.position:
+      origin_keys:
+        - observation.state: {start: 6, end: 8}
+actions:
+  - action.end.position:
+      origin_keys:
+        - action: {start: 0, end: 6}
+      subtract_state: false
+  - action.effector.position:
+      origin_keys:
+        - action: {start: 6, end: 7}
+      subtract_state: false
+images:
+  - observation.images.camera_top:
+      origin_keys: image
+  - observation.images.camera_wrist:
+      origin_keys: wrist_image

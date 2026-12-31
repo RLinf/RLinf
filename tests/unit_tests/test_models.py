@@ -8304,6 +8304,64 @@ def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
 
 
 @pytest.mark.parametrize("sharded", [False, True])
+def test_lingbotvlav2_libero_fused_checkpoint(tmp_path, sharded):
+    pytest.importorskip("lingbotvla")
+    from safetensors.torch import save_file
+    from torch import nn
+
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_vla_checkpoint
+
+    # Use the checkpoint's exact projection layout without importing NPU kernels.
+    mlp = nn.Module()
+    mlp.gate = nn.Linear(4, 2, bias=False)
+    mlp.experts = nn.ModuleList(
+        [
+            nn.ModuleDict(
+                {
+                    "gate_proj": nn.Linear(4, 3, bias=False),
+                    "up_proj": nn.Linear(4, 3, bias=False),
+                    "down_proj": nn.Linear(3, 4, bias=False),
+                }
+            )
+            for _ in range(2)
+        ]
+    )
+    target = nn.ModuleDict({"layer": nn.ModuleDict({"mlp": mlp})})
+    state = {
+        "layer.mlp.gate.weight": torch.randn(2, 4),
+        "layer.mlp.experts.gate_proj": torch.randn(2, 3, 4),
+        "layer.mlp.experts.up_proj": torch.randn(2, 3, 4),
+        "layer.mlp.experts.down_proj": torch.randn(2, 4, 3),
+    }
+    if sharded:
+        weight_map = {}
+        for i in range(2):
+            shard = f"model-{i}.safetensors"
+            tensors = dict(list(state.items())[i::2])
+            save_file(tensors, tmp_path / shard)
+            weight_map.update(dict.fromkeys(tensors, shard))
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+    else:
+        save_file(state, tmp_path / "model.safetensors")
+
+    files = set(tmp_path.iterdir())
+    load_vla_checkpoint(target, tmp_path, split_fused_experts=True)
+    assert set(tmp_path.iterdir()) == files
+    torch.testing.assert_close(mlp.gate.weight, state["layer.mlp.gate.weight"])
+    for idx, expert in enumerate(mlp.experts):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            torch.testing.assert_close(
+                expert[proj].weight, state[f"layer.mlp.experts.{proj}"][idx]
+            )
+
+    mlp.experts.append(nn.ModuleDict({"gate_proj": nn.Linear(4, 3, bias=False)}))
+    with pytest.raises(RuntimeError, match="missing required.*experts.2.gate_proj"):
+        load_vla_checkpoint(target, tmp_path, split_fused_experts=True)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
 def test_lingbotvlav2_load_vla_checkpoint_handles_disabled_alignment_heads(
     tmp_path, sharded
 ):
@@ -8454,6 +8512,94 @@ def test_lingbotvlav2_eval_rejects_fp32_rollout_weights():
         }
     )
     with pytest.raises(ValueError, match="rollout.model.precision=bf16"):
+        validate_embodied_cfg(cfg)
+
+
+@pytest.mark.parametrize("mode,width", [("raw_delta", 7), ("abs_pose", 8)])
+def test_lingbotvlav2_libero_replay_and_loss(monkeypatch, mode, width):
+    from hydra import compose, initialize_config_dir
+    from omegaconf import open_dict
+
+    from rlinf.algorithms.registry import policy_loss
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        decoded_action_dim,
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import (
+        _logprob_action_dim,
+        _reshape_recompute_logprob_gap,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base=None
+    ):
+        cfg = compose(config_name="libero_10_grpo_lingbotvlav2_fp8")
+    OmegaConf.resolve(cfg)
+    model = cfg.actor.model
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, 2, "env.train"),
+        rollout_world_size=2,
+        actor_world_size=2,
+        stage_num=1,
+    )
+    assert (root / model.lingbotvlav2.robot_config_path).is_file()
+    assert decoded_action_dim(model) == model.action_dim == 7
+    assert cfg.rollout.model.precision == "bf16"
+    assert cfg.algorithm.max_recompute_logprob_gap == 100
+    model.lingbotvlav2.libero_action_mode = mode
+    with open_dict(model):
+        del model.decoded_action_dim
+        model.decoded_action_dim = decoded_action_dim(model)
+    assert model.decoded_action_dim == width
+
+    scores = torch.randn(2, model.num_action_chunks * width, requires_grad=True)
+    valid = torch.arange(50).expand(2, -1) < 30
+    gap = _reshape_recompute_logprob_gap(scores, cfg)
+    assert gap.shape == (2, 50, width)
+    loss, metrics = policy_loss(
+        task_type=cfg.runner.task_type,
+        loss_type=cfg.algorithm.loss_type,
+        clip_ratio_low=cfg.algorithm.clip_ratio_low,
+        clip_ratio_high=cfg.algorithm.clip_ratio_high,
+        logprobs=scores,
+        old_logprobs=scores.detach(),
+        advantages=torch.ones(2),
+        logprob_type=cfg.algorithm.logprob_type,
+        single_action_dim=_logprob_action_dim(model),
+        reward_type=cfg.algorithm.reward_type,
+        valid_action_mask=valid,
+    )
+    # Token-level loss sums coordinates per executed step. Ratio averages them.
+    torch.testing.assert_close(loss, torch.tensor(-float(width)))
+    assert metrics["actor/ratio"] == pytest.approx(1.0)
+    loss.backward()
+    expected = valid.unsqueeze(-1).expand_as(gap)
+    torch.testing.assert_close(
+        scores.grad.reshape_as(gap), -expected.float() / valid.sum()
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,width", [("raw_delta", 8), ("abs_pose", 7), ("unknown", 7)]
+)
+def test_lingbotvlav2_rejects_invalid_libero_layout(mode, width):
+    from rlinf.config import validate_embodied_cfg
+
+    cfg = _lingbotvlav2_ppo_cfg(
+        {
+            "actor.model.action_dim": 7,
+            "actor.model.decoded_action_dim": width,
+            "actor.model.lingbotvlav2.data_type": "libero",
+            "actor.model.lingbotvlav2.libero_action_mode": mode,
+        }
+    )
+    with pytest.raises(ValueError, match="decoded_action_dim|raw_delta or abs_pose"):
         validate_embodied_cfg(cfg)
 
 

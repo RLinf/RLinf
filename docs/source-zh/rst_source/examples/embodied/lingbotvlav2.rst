@@ -222,3 +222,51 @@ Checkpoint 评测
 官方权重在默认的 0.01 m 相机近裁剪面下达到 100.00%（64/64）。将 ``env.eval.camera_near`` 设为 0.1 时，同一权重的成功率为 78.13%（50/64）：腕部视角看不到夹爪手指，分数差异来自相机设置。
 
 比较 checkpoint 时，保持环境种子、worker placement、batch size 和 ``rollout.model.eval_seed`` 一致。评测的初始噪声由 ``eval_seed`` 决定，不受模型初始化影响。
+
+在 LIBERO 上用 FP8 训练
+--------------------------
+
+默认关闭 FP8。下面的 LIBERO 示例在 actor 配置中显式开启 FP8，rollout 仍使用 BF16。
+
+这个示例使用两张昇腾 950 卡，在 LIBERO-10 的任务 0 上训练。actor 对稠密投影和分组计算的路由专家使用逐行 FP8 量化，rollout 保持 BF16。请在 RLinf 仓库根目录执行以下命令，主机上的 CANN 需与 PyTorch 和 torch-npu 2.11.0 兼容。
+
+.. tab-set::
+
+   .. tab-item:: LIBERO
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         git clone -b rlinf https://github.com/RLinf/lingbot-vla-v2.git
+         export LINGBOT_VLA_V2_PATH="$PWD/lingbot-vla-v2"
+         git -C "$LINGBOT_VLA_V2_PATH" checkout c1a56c5968d3d7e3856ec081ff6f16c506c3f430
+         rlinf install --platform ascend --torch 2.11.0 embodied --model lingbotvlav2 --env libero
+         uv pip install --python .venv/bin/python torchao==0.18.0 \
+           'torchao-ascend @ git+https://gitcode.com/Ascend/torchao-ascend.git@bd6ae003c35c1c7f2aa429129796dc6e222b0a49'
+         .venv/bin/python -c "import torch_npu, torchao_ascend"
+
+      下载策略权重、训练配置、归一化统计量和 Qwen 处理器文件。
+
+      .. code-block:: bash
+
+         hf download Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000 \
+           --revision 71fa33f3ddd5789ec271df24f9fa8509276eb7b5 --local-dir ./lingbot-vla-v2-6b-libero
+         hf download Qwen/Qwen3-VL-4B-Instruct \
+           --revision ebb281ec70b05090aa6165b016eac8ec08e71b17 --exclude '*.safetensors*' \
+           --local-dir ./Qwen3-VL-4B-Instruct
+
+加载器在内存中逐个读取权重分片，拆出各个专家的参数。示例使用仓库中配套的机器人映射，输出 7 维相对动作（``raw_delta``）。每个动作块包含 50 步，共 350 个对数概率。
+
+使用绝对位姿权重时，将 ``actor.model.lingbotvlav2.libero_action_mode`` 设为 ``abs_pose``，将 ``actor.model.decoded_action_dim`` 设为 8，并换用该权重配套的训练配置、机器人映射和归一化统计量。策略每步对包含四元数的 8 个分量计算对数概率，再转换为 7 维控制量发给 LIBERO。
+
+固定初始权重和随机种子，分别用 BF16 和 FP8 训练两步。示例已开启路由专家分组计算（``actor.fp8.moe.enable=true``），此时量化方式须为 ``rowwise``。
+
+.. code-block:: bash
+
+   export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
+   config=examples/embodiment/config/libero_10_grpo_lingbotvlav2_fp8.yaml
+   rlinf train "$config" --check
+   rlinf train "$config" actor.fp8.enable=false runner.max_steps=2 runner.logger.experiment_name=libero_bf16
+   rlinf train "$config" actor.fp8.enable=true runner.max_steps=2 runner.logger.experiment_name=libero_fp8
+
+检查损失和梯度范数是否为有限值。观察 rollout 与 actor 重算的对数概率平均绝对差（``actor/rollout_train_logprob_gap``）和联合对数概率的最大绝对差（``actor/rollout_train_joint_logprob_gap_max``）。后者超过 100 时，示例会中止训练。评估训练效果时，去掉两步限制，比较奖励和成功率曲线。

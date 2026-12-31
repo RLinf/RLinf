@@ -15,10 +15,31 @@
 import math
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.layout import EnvLayout
 from rlinf.utils.precision import torch_dtype_from_precision
+
+
+def decoded_action_dim(model: DictConfig) -> int:
+    """Validate the robot controls and return the number of scored coordinates."""
+    dataset = OmegaConf.select(model, "lingbotvlav2.data_type", default="robotwin")
+    if dataset == "libero":
+        mode = model.lingbotvlav2.get("libero_action_mode", "abs_pose")
+        if mode not in ("raw_delta", "abs_pose"):
+            raise ValueError(f"Expected raw_delta or abs_pose for LIBERO, got {mode!r}")
+        controls = 7
+        # Absolute poses use a quaternion before conversion to axis-angle controls.
+        width = 7 if mode == "raw_delta" else 8
+    else:
+        controls = width = 14
+    declared = model.get("decoded_action_dim", width)
+    if model.action_dim != controls or declared != width:
+        raise ValueError(
+            f"Expected {dataset} action_dim={controls} and decoded_action_dim={width}, "
+            f"got {model.action_dim} and {declared}."
+        )
+    return width
 
 
 def _chunk_rows(rows: int, max_chunk: int) -> list[int]:

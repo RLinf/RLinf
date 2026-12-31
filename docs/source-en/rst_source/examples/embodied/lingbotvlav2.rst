@@ -242,3 +242,51 @@ The released checkpoint reaches 100.00% (64/64) with the default 0.01 m camera n
 To compare checkpoints, keep environment seeds, worker placement, batch sizes, and
 ``rollout.model.eval_seed`` identical. ``eval_seed`` sets the initial evaluation
 noise independently of model initialization.
+
+Train on LIBERO with FP8
+---------------------------
+
+FP8 is off unless enabled in the actor configuration. The LIBERO example enables it explicitly.
+
+Run LIBERO-10 task 0 on two Ascend 950 devices. The actor uses rowwise FP8 for dense projections and grouped routed experts. Rollout runs in BF16. Start in the RLinf repository root on a host with CANN compatible with PyTorch and torch-npu 2.11.0.
+
+.. tab-set::
+
+   .. tab-item:: LIBERO
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         git clone -b rlinf https://github.com/RLinf/lingbot-vla-v2.git
+         export LINGBOT_VLA_V2_PATH="$PWD/lingbot-vla-v2"
+         git -C "$LINGBOT_VLA_V2_PATH" checkout c1a56c5968d3d7e3856ec081ff6f16c506c3f430
+         rlinf install --platform ascend --torch 2.11.0 embodied --model lingbotvlav2 --env libero
+         uv pip install --python .venv/bin/python torchao==0.18.0 \
+           'torchao-ascend @ git+https://gitcode.com/Ascend/torchao-ascend.git@bd6ae003c35c1c7f2aa429129796dc6e222b0a49'
+         .venv/bin/python -c "import torch_npu, torchao_ascend"
+
+      Download the policy, its training configuration and statistics, and the Qwen processor files.
+
+      .. code-block:: bash
+
+         hf download Fisher-Wang/lingbot-vla-v2-6b-libero-full-step6000 \
+           --revision 71fa33f3ddd5789ec271df24f9fa8509276eb7b5 --local-dir ./lingbot-vla-v2-6b-libero
+         hf download Qwen/Qwen3-VL-4B-Instruct \
+           --revision ebb281ec70b05090aa6165b016eac8ec08e71b17 --exclude '*.safetensors*' \
+           --local-dir ./Qwen3-VL-4B-Instruct
+
+The loader unpacks the fused experts one shard at a time in memory. The example uses the supplied robot mapping for seven relative controls (``raw_delta``). Each 50-step chunk has 350 log probabilities.
+
+For an absolute-pose checkpoint, set ``actor.model.lingbotvlav2.libero_action_mode=abs_pose`` and ``actor.model.decoded_action_dim=8``. Use that checkpoint's training configuration, robot mapping and statistics. The policy scores eight coordinates per step, including the quaternion, then sends seven controls to LIBERO.
+
+Compare two training steps with the same checkpoint and seed. The FP8 run enables grouped experts with ``actor.fp8.moe.enable=true``, which requires the ``rowwise`` recipe.
+
+.. code-block:: bash
+
+   export MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa
+   config=examples/embodiment/config/libero_10_grpo_lingbotvlav2_fp8.yaml
+   rlinf train "$config" --check
+   rlinf train "$config" actor.fp8.enable=false runner.max_steps=2 runner.logger.experiment_name=libero_bf16
+   rlinf train "$config" actor.fp8.enable=true runner.max_steps=2 runner.logger.experiment_name=libero_fp8
+
+Check for finite loss and gradient norms. Monitor the mean absolute difference in log probabilities (``actor/rollout_train_logprob_gap``) and the largest absolute joint difference (``actor/rollout_train_joint_logprob_gap_max``). The example stops if the latter exceeds 100. To assess training quality, remove the two-step limit and compare the reward and success-rate curves.
