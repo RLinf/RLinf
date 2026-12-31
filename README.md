@@ -6,7 +6,7 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-RUA-R1 is a single policy trained across **heterogeneous simulators** with **pure online RL**.<br>
+RUA-R1 is a single policy trained across heterogeneous simulators with pure online RL.<br>
 We start from Qwen3.8-27B with no robot demonstrations or task-specific SFT.
 
 [Train with RLinf](#quick-start) &emsp; [Paper](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.md) &emsp; [简体中文](README.zh-CN.md)
@@ -27,11 +27,11 @@ Training spans 13,890 scenarios across five simulators in Stage 1 and seven in S
 
 RUA-R1 averaged **57.3** across nine simulation benchmarks, **37.6 points** above the base model with the same perception and control interface.
 
-| [Model](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Training | LIBERO | LIBERO-PRO | RoboUniverse | 9-bench avg. |
+| [Model](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | Training | LIBERO | LIBERO-PRO | RoboUniverse | 9-benchmark avg. |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | Base | 13.0% | 15.0% | 10.5% | 19.7 |
-| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · step&nbsp;65](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
-| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · step&nbsp;200](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
+| [RUA-R1](https://huggingface.co/RLinf/RUA-R1-Stage1 "RLinf/RUA-R1-Stage1") | Stage&nbsp;1 · step&nbsp;65 | 78.5% | 73.2% | 24.0% | 52.2 |
+| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1 "RLinf/RUA-R1") | Stage&nbsp;2 · step&nbsp;200 | **89.0%** | **83.8%** | **26.5%** | **57.3** |
 
 > [LIBERO / LIBERO-PRO evaluation budget](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#evaluation-budget) · Up to **100 model turns** and **25,000 simulator steps** per episode.
 
@@ -60,19 +60,18 @@ Episode counts include only LIBERO rollouts that contributed to training after f
 
 ## Quick Start
 
-Use the `reproduce/rua-r1` branch of both [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) and [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1).
+Use `reproduce/rua-r1` for [RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) and [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1).
 
 | Goal | Guide |
 | --- | --- |
-| Train Stage 1 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
-| Continue to Stage 2 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
-| Try RUA-R1 | [Run 2 LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start) |
-| Evaluate a checkpoint | [4 benchmarks · 1,469 valid episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation) |
-
-[RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/) · [WeChat](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
+| Train Stage&nbsp;1 | [5 simulators · steps 1–65](examples/agent/rpent/README.md) |
+| Train Stage&nbsp;2 | [7 simulators · steps 66–200](examples/agent/rpent/README.md#stage-2) |
+| Evaluation | [LIBERO trial](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start "Run 2 LIBERO episodes") · [4&nbsp;benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation "4 benchmarks, 1,469 valid episodes") |
 
 <details>
-<summary>Cite RUA-R1 and the underlying frameworks</summary>
+<summary>Documentation and citations</summary>
+
+[RLinf docs](https://rlinf.readthedocs.io/en/latest/) · [RPent docs](https://rpent.readthedocs.io/en/latest/)
 
 ```bibtex
 @article{xu2026ruar1,

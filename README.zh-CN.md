@@ -6,8 +6,8 @@
 
 **Scaling Reinforcement Learning across Heterogeneous Simulators for Robot-Use Agents**
 
-RUA-R1 从 Qwen3.8-27B 出发，在**多个异构仿真器**中联合训练同一个 policy。<br>
-训练采用**纯在线强化学习**，不使用机器人示范数据，也不针对具体任务做监督微调（SFT）。
+RUA-R1 从 Qwen3.8-27B 出发，在多个异构仿真器中联合训练同一策略。<br>
+训练采用纯在线强化学习，不使用机器人示范数据，也不针对具体任务做监督微调（SFT）。
 
 [用 RLinf 训练](#快速开始) &emsp; [论文](https://arxiv.org/abs/2612.41437) &emsp; [RPent](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/README.zh-CN.md) &emsp; [English](README.md)
 
@@ -30,8 +30,8 @@ Stage 1 使用 5 个仿真器，Stage 2 扩展到 7 个，共覆盖 13,890 个�
 | [模型](https://huggingface.co/collections/RLinf/rua-r1-6b2cfa2f56c128bcc099da37) | 训练阶段 | LIBERO | LIBERO-PRO | RoboUniverse | 九项均分 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | 基座模型 | 13.0% | 15.0% | 10.5% | 19.7 |
-| [RUA-R1-Stage1](https://huggingface.co/RLinf/RUA-R1-Stage1) | [Stage 1 · 第&nbsp;65&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml) | 78.5% | 73.2% | 24.0% | 52.2 |
-| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1) | [Stage 2 · 第&nbsp;200&nbsp;步](examples/agent/rpent/config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) | **89.0%** | **83.8%** | **26.5%** | **57.3** |
+| [RUA-R1](https://huggingface.co/RLinf/RUA-R1-Stage1 "RLinf/RUA-R1-Stage1") | Stage&nbsp;1 · 第&nbsp;65&nbsp;步 | 78.5% | 73.2% | 24.0% | 52.2 |
+| [**RUA-R1**](https://huggingface.co/RLinf/RUA-R1 "RLinf/RUA-R1") | Stage&nbsp;2 · 第&nbsp;200&nbsp;步 | **89.0%** | **83.8%** | **26.5%** | **57.3** |
 
 > [LIBERO / LIBERO-PRO 评测预算](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#评测预算) · 每回合模型最多回复 **100 次**，仿真器最多执行 **25,000 步**。
 
@@ -60,19 +60,18 @@ Stage 1 使用 5 个仿真器，Stage 2 扩展到 7 个，共覆盖 13,890 个�
 
 ## 快速开始
 
-[RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) 和 [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) 均使用 `reproduce/rua-r1` 分支。
+[RLinf](https://github.com/RLinf/RLinf/tree/reproduce/rua-r1) 和 [RPent](https://github.com/RLinf/RPent/tree/reproduce/rua-r1) 都用 `reproduce/rua-r1` 分支。
 
 | 目标 | 操作指南 |
 | --- | --- |
-| 训练 Stage 1 | [5 个仿真器 · 第 1–65 步](examples/agent/rpent/README.zh-CN.md) |
-| 续训 Stage 2 | [7 个仿真器 · 第 66–200 步](examples/agent/rpent/README.zh-CN.md#stage-2) |
-| 试用 RUA-R1 | [在 LIBERO 上运行 2 个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始) |
-| 评测模型 | [4 项基准 · 1,469 个有效回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测) |
-
-[RLinf 文档](https://rlinf.readthedocs.io/zh-cn/latest/) · [RPent 文档](https://rpent.readthedocs.io/zh-cn/latest/) · [微信](https://github.com/RLinf/misc/blob/main/pic/wechat.jpg?raw=true) · [Slack](https://github.com/RLinf/misc/blob/main/pic/slack.jpg?raw=true) · [Discord](https://github.com/RLinf/misc/blob/main/pic/discord.jpg?raw=true)
+| Stage&nbsp;1&nbsp;训练 | [5 个仿真器 · 第 1–65 步](examples/agent/rpent/README.zh-CN.md) |
+| Stage&nbsp;2&nbsp;续训 | [7 个仿真器 · 第 66–200 步](examples/agent/rpent/README.zh-CN.md#stage-2) |
+| 仿真评测 | [LIBERO 试跑](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始 "在 LIBERO 上试跑 2 个回合") · [四项基准评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测 "4 项基准，共 1,469 个有效回合") |
 
 <details>
-<summary>引用 RUA-R1 和相关框架</summary>
+<summary>文档与引用</summary>
+
+[RLinf 文档](https://rlinf.readthedocs.io/zh-cn/latest/) · [RPent 文档](https://rpent.readthedocs.io/zh-cn/latest/)
 
 ```bibtex
 @article{xu2026ruar1,
