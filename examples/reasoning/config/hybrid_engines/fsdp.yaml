@@ -36,3 +36,14 @@ amp_autocast:                       # Do not enable `amp_autocast` with FSDP `mi
 
 grad_scaler:
   enabled: False               # if True, GradScaler will be used for AMP training to prevent underflow.
+
+# Optional FP8 projection compute on Ascend 950. Parameters, gradients,
+# optimizer state, checkpoints, and rollout weight sync stay in BF16/FP32.
+low_precision:
+  enabled: False
+  backend: torchao_ascend
+  recipe: mxfp8                  # mxfp8 | mxfp8_hybrid | hifp8
+  include: []                    # fnmatch FQN patterns; empty keeps all eligible projections
+  exclude: []                    # additional fnmatch FQN patterns to skip
+  module_preset: null            # null keeps the general selector; cosmos3_generation* narrows Cosmos3
+  apply_to_nft_reference_model: true  # also convert the cached NFT reference model

@@ -21,8 +21,10 @@ import os
 import socket
 import sys
 import time
+import types
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -38,8 +40,13 @@ from torch.distributed.fsdp import (
 )
 from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 
-from rlinf.config import validate_fsdp_cfg
+from rlinf.config import validate_fsdp_cfg, validate_reasoning_cfg
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
+from rlinf.hybrid_engines.fsdp.low_precision import (
+    LowPrecisionSpec,
+    apply_low_precision,
+    select_projection_modules,
+)
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
@@ -52,6 +59,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
+from rlinf.scheduler.hardware.accelerators.ascend_fp8 import require_supported_device
 
 # The timeout a bare init_process_group() installs is backend-specific -- 30
 # minutes for NCCL and Gloo, 3636 seconds for HCCL on Ascend -- so no test here
@@ -9728,3 +9736,1540 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
     )
+
+
+class _FakeLowPrecisionBackend:
+    """Backend stand-in that records recipes and functional projections."""
+
+    def __init__(self) -> None:
+        self.recipes: list[str] = []
+        self.projections: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
+        ] = []
+
+    def build_projector(self, recipe):
+        self.recipes.append(recipe)
+
+        def project(input, weight, bias):
+            self.projections.append((input, weight, bias))
+            return torch.nn.functional.linear(input, weight, bias)
+
+        return project
+
+
+class _LoraInjectedLinear(nn.Linear):
+    """Minimal upstream Cosmos LoraInjectedLinear contract for CPU tests."""
+
+    def __init__(self, base: nn.Linear, rank: int, alpha: int) -> None:
+        super().__init__(
+            base.in_features, base.out_features, bias=base.bias is not None
+        )
+        self.weight = base.weight
+        if base.bias is not None:
+            self.bias = base.bias
+        self.lora_A = nn.Linear(base.in_features, rank, bias=False)
+        self.lora_B = nn.Linear(rank, base.out_features, bias=False)
+        self._lora_rank = int(rank)
+        self._lora_alpha = float(alpha)
+
+    @property
+    def _lora_scale(self) -> float:
+        return self._lora_alpha / self._lora_rank
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base = torch.nn.functional.linear(x, self.weight, self.bias)
+        lora = self.lora_B(self.lora_A(x))
+        return base + self._lora_scale * lora
+
+
+def _install_fake_cosmos_lora(monkeypatch) -> None:
+    for name in (
+        "cosmos_framework",
+        "cosmos_framework.utils",
+        "cosmos_framework.utils.generator",
+    ):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    lora = types.ModuleType("cosmos_framework.utils.generator.lora")
+    lora.LoraInjectedLinear = _LoraInjectedLinear
+    monkeypatch.setitem(sys.modules, "cosmos_framework.utils.generator.lora", lora)
+
+
+class _ProjectionBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attn = nn.Linear(64, 128)
+        self.small = nn.Linear(64, 32)
+        self.lm_head = nn.Linear(64, 64)
+        self.router = nn.Linear(64, 64)
+        self.gate_proj = nn.Linear(64, 64)
+        self.gate = nn.Linear(64, 64)
+        self.norm = nn.LayerNorm(64)
+        self.embed = nn.Embedding(4, 64)
+        self.lora = nn.Linear(64, 64)
+        self.lora.lora_A = nn.Linear(64, 4, bias=False)
+        self.lora.lora_B = nn.Linear(4, 64, bias=False)
+
+
+class _Cosmos3GenerationBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.self_attn = nn.Module()
+        for name in (
+            "q_proj_moe_gen",
+            "k_proj_moe_gen",
+            "v_proj_moe_gen",
+            "o_proj_moe_gen",
+        ):
+            setattr(self.self_attn, name, nn.Linear(64, 64))
+        self.self_attn.q_proj = nn.Linear(64, 64)
+        self.mlp_moe_gen = nn.Module()
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            setattr(self.mlp_moe_gen, name, nn.Linear(64, 64))
+        self.mlp = nn.Module()
+        self.mlp.down_proj = nn.Linear(64, 64)
+
+
+def _low_precision_actor(**overrides):
+    """Build a valid FSDP2 actor config with low-precision enabled."""
+    base = OmegaConf.create(
+        {
+            "model": {"precision": "bf16", "is_lora": False},
+            "optim": {
+                "optimizer": "adamw",
+                "use_fp32_master_params": True,
+                "streamed_adamw": False,
+            },
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": "full_shard",
+                "mixed_precision": {
+                    "param_dtype": "bf16",
+                    "reduce_dtype": "fp32",
+                    "buffer_dtype": "bf16",
+                },
+                "amp_autocast": {"enabled": False, "precision": "bf16"},
+                "grad_scaler": {"enabled": False},
+                "wrappers": {},
+                "mixed_precision_policies": {},
+                "mixed_precision_rules": {},
+                "cpu_offload": False,
+                "use_liger_kernel": False,
+                "low_precision": {
+                    "enabled": True,
+                    "backend": "torchao_ascend",
+                    "recipe": "mxfp8",
+                    "include": [],
+                    "exclude": [],
+                },
+            },
+        }
+    )
+    if overrides:
+        base = OmegaConf.merge(base, OmegaConf.create(overrides))
+    return base
+
+
+def test_fsdp_config_without_low_precision_defaults_to_disabled():
+    actor = _low_precision_actor()
+    del actor.fsdp_config.low_precision
+    validate_fsdp_cfg(actor)
+    assert OmegaConf.to_container(actor.fsdp_config.low_precision) == {
+        "enabled": False,
+        "backend": "torchao_ascend",
+        "recipe": "mxfp8",
+        "include": [],
+        "exclude": [],
+        "module_preset": None,
+        "apply_to_nft_reference_model": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"model": {"precision": "fp32"}, "optim": {"use_fp32_master_params": False}},
+        {
+            "optim": {"use_fp32_master_params": False, "streamed_adamw": True},
+        },
+        {"fsdp_config": {"mixed_precision": {"param_dtype": None}}},
+        {
+            "model": {"precision": "fp32"},
+            "optim": {"use_fp32_master_params": False},
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "use_orig_params": True,
+                "mixed_precision": {"buffer_dtype": "fp32"},
+            },
+        },
+        {
+            "fsdp_config": {
+                "mixed_precision": {"buffer_dtype": None},
+                "low_precision": {"recipe": "hifp8", "include": ["block.attn"]},
+            }
+        },
+    ],
+)
+def test_low_precision_accepts_supported_combinations(overrides):
+    actor = _low_precision_actor(**overrides)
+    validate_fsdp_cfg(actor)
+    assert actor.fsdp_config.low_precision.enabled is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {
+                "fsdp_config": {"strategy": "fsdp"},
+                "optim": {"use_fp32_master_params": False},
+            },
+            "use_orig_params=true",
+        ),
+        ({"model": {"precision": "fp16"}}, "BF16 compute"),
+        (
+            {
+                "model": {"precision": "fp32"},
+                "optim": {"use_fp32_master_params": False},
+                "fsdp_config": {"mixed_precision": {"param_dtype": None}},
+            },
+            "param_dtype='bf16'",
+        ),
+        (
+            {
+                "fsdp_config": {
+                    "mixed_precision": {"param_dtype": "fp16"},
+                }
+            },
+            "param_dtype must be null or 'bf16'",
+        ),
+        (
+            {"fsdp_config": {"mixed_precision": {"reduce_dtype": None}}},
+            "reduce_dtype='fp32'",
+        ),
+        (
+            {"fsdp_config": {"mixed_precision": {"buffer_dtype": "fp32"}}},
+            "buffer_dtype to be null or 'bf16'",
+        ),
+        (
+            {"fsdp_config": {"grad_scaler": {"enabled": True}}},
+            "grad_scaler.enabled=false",
+        ),
+        ({"optim": {"use_fp32_master_params": False}}, "FP32 optimizer state"),
+        (
+            {
+                "model": {"precision": "fp32"},
+                "optim": {"optimizer": "muon", "use_fp32_master_params": False},
+            },
+            "optim.optimizer",
+        ),
+        ({"model": {"is_lora": True}}, "is_lora=true"),
+        ({"fsdp_config": {"cpu_offload": True}}, "cpu_offload=false"),
+        ({"fsdp_config": {"use_liger_kernel": True}}, "use_liger_kernel=false"),
+        (
+            {"fsdp_config": {"low_precision": {"backend": "other"}}},
+            "backend must be one of",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"recipe": "fp8"}}},
+            "recipe must be one of",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"include": "block.*"}}},
+            "must be a list",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"include": [""]}}},
+            "non-empty strings",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"enabled": "yes"}}},
+            "must be a bool",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"apply_to_nft_reference_model": "yes"}}},
+            "apply_to_nft_reference_model must be a bool",
+        ),
+        (
+            {"fsdp_config": {"low_precision": "yes"}},
+            "must be a mapping",
+        ),
+    ],
+)
+def test_low_precision_rejects_invalid_config(overrides, message):
+    actor = _low_precision_actor(**overrides)
+    with pytest.raises(ValueError, match=message):
+        validate_fsdp_cfg(actor)
+
+
+def test_low_precision_nft_reference_flag_defaults_true_and_can_be_disabled():
+    actor = _low_precision_actor()
+    validate_fsdp_cfg(actor)
+    assert actor.fsdp_config.low_precision.apply_to_nft_reference_model is True
+    spec = LowPrecisionSpec.from_config(actor.fsdp_config)
+    assert spec is not None
+    assert spec.apply_to_nft_reference_model is True
+
+    actor = _low_precision_actor(
+        fsdp_config={"low_precision": {"apply_to_nft_reference_model": False}}
+    )
+    validate_fsdp_cfg(actor)
+    assert actor.fsdp_config.low_precision.apply_to_nft_reference_model is False
+    spec = LowPrecisionSpec.from_config(actor.fsdp_config)
+    assert spec is not None
+    assert spec.apply_to_nft_reference_model is False
+
+
+@pytest.mark.parametrize(
+    ("device_type", "device_name", "message"),
+    [
+        ("cpu", "Ascend950DT", "requires an Ascend NPU device"),
+        ("npu", "Ascend910B", "requires an Ascend 950 NPU"),
+        ("npu", None, "requires an Ascend 950 NPU"),
+    ],
+)
+def test_require_supported_device_rejects_unsupported_devices(
+    device_type, device_name, message
+):
+    with pytest.raises(RuntimeError, match=message):
+        require_supported_device(device_type, device_name)
+
+
+@pytest.mark.parametrize("device_name", ["Ascend950DT_9582", "Ascend910_95"])
+def test_require_supported_device_accepts_verified_ascend_devices(device_name):
+    require_supported_device("npu", device_name)
+
+
+def test_low_precision_missing_torchao_ascend_reports_dependency(monkeypatch):
+    model = nn.Sequential(nn.Linear(64, 64))
+    fsdp_config = OmegaConf.create(
+        {
+            "low_precision": {
+                "enabled": True,
+                "backend": "torchao_ascend",
+                "recipe": "mxfp8",
+            }
+        }
+    )
+    real_import = __import__
+
+    def fail_torchao_import(name, *args, **kwargs):
+        if name.startswith("torchao"):
+            raise ImportError("missing torchao stack")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "rlinf.scheduler.hardware.accelerators.ascend_fp8.importlib.import_module",
+        fail_torchao_import,
+    )
+    with pytest.raises(RuntimeError, match="requires the torchao and torchao-ascend"):
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+        )
+
+
+def test_low_precision_cosmos3_generation_preset_selection():
+    model = nn.Module()
+    model.net = _Cosmos3GenerationBlock()
+    model.net_ema = _Cosmos3GenerationBlock()
+
+    selected, _ = select_projection_modules(
+        model, LowPrecisionSpec(module_preset="cosmos3_generation")
+    )
+    assert selected == (
+        "net.self_attn.q_proj_moe_gen",
+        "net.self_attn.k_proj_moe_gen",
+        "net.self_attn.v_proj_moe_gen",
+        "net.self_attn.o_proj_moe_gen",
+        "net.mlp_moe_gen.gate_proj",
+        "net.mlp_moe_gen.up_proj",
+        "net.mlp_moe_gen.down_proj",
+    )
+
+    selected_attention, _ = select_projection_modules(
+        model, LowPrecisionSpec(module_preset="cosmos3_generation_attention")
+    )
+    assert selected_attention == (
+        "net.self_attn.q_proj_moe_gen",
+        "net.self_attn.k_proj_moe_gen",
+        "net.self_attn.v_proj_moe_gen",
+        "net.self_attn.o_proj_moe_gen",
+    )
+
+    selected_excluded, _ = select_projection_modules(
+        model,
+        LowPrecisionSpec(
+            module_preset="cosmos3_generation", exclude=("*mlp_moe_gen.*",)
+        ),
+    )
+    assert selected_excluded == selected_attention
+
+
+def test_low_precision_cosmos3_preset_strips_wrapper_segments():
+    wrapped = nn.Module()
+    wrapped.self_attn = nn.Module()
+    wrapped.self_attn.q_proj_moe_gen = nn.Linear(64, 64)
+    model = nn.Module()
+    model.net = nn.Module()
+    model.net._checkpoint_wrapped_module = wrapped
+    selected, _ = select_projection_modules(
+        model, LowPrecisionSpec(module_preset="cosmos3_generation_attention")
+    )
+    assert selected == ("net._checkpoint_wrapped_module.self_attn.q_proj_moe_gen",)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"model": {"model_type": "cosmos3", "model_variant": "nano"}},
+            "Cosmos3 low_precision requires",
+        ),
+        (
+            {"fsdp_config": {"low_precision": {"module_preset": "cosmos3_generation"}}},
+            "supported only for model_type='cosmos3'",
+        ),
+        (
+            {
+                "model": {
+                    "model_type": "cosmos3",
+                    "model_variant": "nano",
+                    "sft_context_parallel_size": 2,
+                },
+                "fsdp_config": {
+                    "low_precision": {"module_preset": "cosmos3_generation"}
+                },
+            },
+            "sft_context_parallel_size=1",
+        ),
+        (
+            {
+                "model": {
+                    "model_type": "cosmos3",
+                    "model_variant": "unknown",
+                    "sft_context_parallel_size": 1,
+                },
+                "fsdp_config": {
+                    "low_precision": {"module_preset": "cosmos3_generation"}
+                },
+            },
+            "Expected Cosmos3 model_variant",
+        ),
+        (
+            {
+                "model": {
+                    "model_type": "cosmos3",
+                    "model_variant": "nano",
+                    "sft_context_parallel_size": 1,
+                },
+                "fsdp_config": {"low_precision": {"module_preset": "unknown"}},
+            },
+            "module_preset must be null or one of",
+        ),
+    ],
+)
+def test_low_precision_cosmos3_preset_rejects_invalid_scope(overrides, message):
+    actor = _low_precision_actor(**overrides)
+    with pytest.raises(ValueError, match=message):
+        validate_fsdp_cfg(actor)
+
+
+def test_low_precision_accepts_cosmos3_native_lora_for_nano_edge():
+    for variant in ("nano", "edge"):
+        actor = _low_precision_actor(
+            model={
+                "model_type": "cosmos3",
+                "model_variant": variant,
+                "sft_context_parallel_size": 1,
+                "lora_enabled": True,
+            },
+            fsdp_config={"low_precision": {"module_preset": "cosmos3_generation"}},
+        )
+        validate_fsdp_cfg(actor)
+
+
+def test_low_precision_openpi_example_config_validates(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base=None
+    ):
+        cfg = compose(config_name="libero_v21_sft_openpi_pi05_low_precision")
+
+    validate_fsdp_cfg(cfg.actor)
+    assert cfg.actor.fsdp_config.strategy == "fsdp"
+    assert cfg.actor.fsdp_config.use_orig_params is True
+    assert cfg.actor.fsdp_config.low_precision.enabled is True
+    assert cfg.actor.fsdp_config.low_precision.backend == "torchao_ascend"
+    assert cfg.actor.fsdp_config.low_precision.recipe == "mxfp8"
+    assert cfg.actor.model.openpi.config_name == "pi05_libero_mem"
+    assert cfg.actor.model.openpi.torch_compile is False
+
+
+def test_low_precision_accepts_cosmos3_generation_attention_preset():
+    actor = _low_precision_actor(
+        model={
+            "model_type": "cosmos3",
+            "model_variant": "edge",
+            "sft_context_parallel_size": 1,
+        },
+        fsdp_config={
+            "low_precision": {"module_preset": "cosmos3_generation_attention"}
+        },
+    )
+    validate_fsdp_cfg(actor)
+    assert (
+        actor.fsdp_config.low_precision.module_preset == "cosmos3_generation_attention"
+    )
+
+
+def test_low_precision_selects_only_generation_projections():
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+    assert selected == ("block.attn", "block.gate_proj")
+    assert skipped == {"name": 3, "dimension": 1, "lora": 3}
+
+
+def test_low_precision_skips_moe_experts():
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.experts = nn.ModuleList([nn.Linear(64, 64), nn.Linear(64, 64)])
+    model.mlp.shared_expert = nn.Linear(64, 64)
+    model.mlp.gate_proj = nn.Linear(64, 64)
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+    assert selected == ("mlp.gate_proj",)
+    assert skipped["name"] == 3
+
+
+@pytest.mark.parametrize(
+    "segment", ["visual", "vision", "vision_tower", "vision_model", "vision_encoder"]
+)
+def test_low_precision_skips_vision_tower_projections(segment):
+    model = nn.Module()
+    tower = nn.Module()
+    tower.q_proj = nn.Linear(64, 64)
+    setattr(model, segment, tower)
+    model.language_model = nn.Module()
+    model.language_model.q_proj = nn.Linear(64, 64)
+
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+
+    assert selected == ("language_model.q_proj",)
+    assert skipped == {"name": 1}
+
+
+def test_low_precision_skips_ema_action_time_and_vae_projections():
+    model = nn.Module()
+    model.net_ema = nn.Module()
+    model.net_ema.q_proj = nn.Linear(64, 64)
+    model.action2llm = nn.Linear(64, 64)
+    model.time_embedder = nn.Sequential(nn.Linear(64, 64))
+    model.vae = nn.Module()
+    model.vae.q_proj = nn.Linear(64, 64)
+    model.language_model = nn.Module()
+    model.language_model.q_proj = nn.Linear(64, 64)
+
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+
+    assert selected == ("language_model.q_proj",)
+    assert skipped == {"name": 4}
+
+
+def test_low_precision_skips_action_and_time_prefixed_modules():
+    model = nn.Module()
+    model.action_in_proj = nn.Linear(64, 64)
+    model.action_out_proj = nn.Linear(64, 64)
+    model.time_mlp_in = nn.Linear(64, 64)
+    model.timestep_mlp = nn.Linear(64, 64)
+    model.language_model = nn.Module()
+    model.language_model.q_proj = nn.Linear(64, 64)
+
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+
+    assert selected == ("language_model.q_proj",)
+    assert skipped == {"name": 4}
+
+
+def test_low_precision_default_exclusions_cannot_be_included():
+    model = nn.Module()
+    model.net_ema = nn.Module()
+    model.net_ema.q_proj = nn.Linear(64, 64)
+    model.action2llm = nn.Linear(64, 64)
+    model.time_embedder = nn.Sequential(nn.Linear(64, 64))
+    model.vae = nn.Module()
+    model.vae.q_proj = nn.Linear(64, 64)
+    model.language_model = nn.Module()
+    model.language_model.q_proj = nn.Linear(64, 64)
+
+    selected, skipped = select_projection_modules(
+        model,
+        LowPrecisionSpec(
+            include=(
+                "net_ema.*",
+                "action2llm",
+                "time_embedder.*",
+                "vae.*",
+                "language_model.*",
+            )
+        ),
+    )
+
+    assert selected == ("language_model.q_proj",)
+    assert skipped == {"name": 4}
+
+
+def test_low_precision_vision_tower_cannot_be_included():
+    model = nn.Module()
+    model.visual = nn.Module()
+    model.visual.q_proj = nn.Linear(64, 64)
+
+    selected, skipped = select_projection_modules(
+        model, LowPrecisionSpec(include=("visual.*",))
+    )
+
+    assert selected == ()
+    assert skipped == {"name": 1}
+
+
+def test_low_precision_npu_linear_forward_backward():
+    pytest.importorskip(
+        "torch_npu", reason="Ascend 950 NPU stack is required for this test"
+    )
+    if not Worker.torch_platform.is_available():
+        pytest.skip("Ascend NPU is not available")
+    device_name = Worker.torch_platform.get_device_name(0)
+    if "Ascend950" not in device_name and "Ascend910_95" not in device_name:
+        pytest.skip(f"Ascend 950 NPU is required, got {device_name}")
+
+    Worker.torch_platform.set_device(0)
+    model = nn.Sequential(nn.Linear(128, 128)).to(device="npu", dtype=torch.bfloat16)
+    before = {
+        name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+        for name, tensor in model.state_dict().items()
+    }
+    count = apply_low_precision(
+        model,
+        OmegaConf.create({"low_precision": {"enabled": True, "recipe": "mxfp8"}}),
+        device_type="npu",
+        device_name=device_name,
+        logger=logging.getLogger("test_low_precision_npu"),
+    )
+    assert count == 1
+
+    inputs = torch.randn(2, 128, device="npu", dtype=torch.bfloat16)
+    output = model(inputs)
+    assert output.shape == (2, 128)
+    assert output.dtype == torch.bfloat16
+    assert torch.isfinite(output).all()
+    output.float().square().mean().backward()
+    assert model[0].weight.grad is not None
+    assert torch.isfinite(model[0].weight.grad).all()
+    assert model(torch.empty(0, 128, device="npu", dtype=torch.bfloat16)).shape == (
+        0,
+        128,
+    )
+
+    after = {
+        name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+        for name, tensor in model.state_dict().items()
+    }
+    assert before == after
+
+
+def test_low_precision_wraps_cosmos_lora_base_gemm(monkeypatch):
+    _install_fake_cosmos_lora(monkeypatch)
+    base = nn.Linear(64, 64)
+    layer = _LoraInjectedLinear(base, rank=4, alpha=8)
+    with torch.no_grad():
+        layer.lora_A.weight.normal_(0.0, 0.05)
+        layer.lora_B.weight.normal_(0.0, 0.05)
+    model = nn.Module()
+    model.net = nn.Module()
+    model.net.self_attn = nn.Module()
+    model.net.self_attn.q_proj_moe_gen = layer
+
+    selected, skipped = select_projection_modules(
+        model,
+        LowPrecisionSpec(module_preset="cosmos3_generation_attention"),
+    )
+    assert selected == ("net.self_attn.q_proj_moe_gen",)
+    assert skipped == {"lora": 2}
+
+    before = {
+        name: (tuple(param.shape), param.dtype, param.requires_grad)
+        for name, param in model.named_parameters()
+    }
+    inputs = torch.randn(3, 64)
+    expected = layer(inputs)
+    backend = _FakeLowPrecisionBackend()
+    count = apply_low_precision(
+        model,
+        OmegaConf.create(
+            {
+                "low_precision": {
+                    "enabled": True,
+                    "module_preset": "cosmos3_generation_attention",
+                }
+            }
+        ),
+        device_type="npu",
+        device_name="Ascend950DT",
+        logger=logging.getLogger("test_low_precision"),
+        backend=backend,
+    )
+
+    assert count == 1
+    assert model.net.self_attn.q_proj_moe_gen is layer
+    after = {
+        name: (tuple(param.shape), param.dtype, param.requires_grad)
+        for name, param in model.named_parameters()
+    }
+    assert after == before
+    torch.testing.assert_close(layer(inputs), expected)
+    assert len(backend.projections) == 1
+    projected_input, projected_weight, projected_bias = backend.projections[0]
+    assert projected_input is inputs
+    assert projected_weight is layer.weight
+    assert projected_bias is layer.bias
+
+    layer.zero_grad()
+    layer(inputs).float().square().mean().backward()
+    assert layer.weight.grad is not None
+    assert layer.lora_A.weight.grad is not None
+    assert layer.lora_B.weight.grad is not None
+
+    calls = len(backend.projections)
+    layer.zero_grad()
+    empty = layer(torch.empty(0, 64))
+    assert empty.shape == (0, 64)
+    empty.float().sum().backward()
+    assert layer.lora_A.weight.grad is not None
+    assert len(backend.projections) == calls
+
+
+def test_low_precision_skips_linear_subclasses():
+    class _CustomLinear(nn.Linear):
+        pass
+
+    model = nn.Module()
+    model.custom = _CustomLinear(64, 64)
+    model.plain = nn.Linear(64, 64)
+    selected, skipped = select_projection_modules(model, LowPrecisionSpec())
+    assert selected == ("plain",)
+    assert skipped["type"] == 1
+
+
+def test_low_precision_include_and_exclude_patterns():
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    selected, skipped = select_projection_modules(
+        model, LowPrecisionSpec(include=("block.attn", "block.norm"))
+    )
+    assert selected == ("block.attn",)
+    assert skipped["type"] == 1
+    assert skipped["name"] == 5
+    assert skipped["lora"] == 3
+    selected, _ = select_projection_modules(
+        model,
+        LowPrecisionSpec(
+            include=("block.attn", "block.gate_proj"), exclude=("block.gate*",)
+        ),
+    )
+    assert selected == ("block.attn",)
+
+
+def test_low_precision_applies_recipe_and_guards_empty_input():
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    backend = _FakeLowPrecisionBackend()
+    fsdp_config = OmegaConf.create(
+        {
+            "low_precision": {
+                "enabled": True,
+                "include": ["block.attn", "block.gate_proj"],
+            }
+        }
+    )
+    before = {
+        name: (tuple(param.shape), param.dtype, param.requires_grad)
+        for name, param in model.named_parameters()
+    }
+    buffers_before = {
+        name: (tuple(buffer.shape), buffer.dtype)
+        for name, buffer in model.named_buffers()
+    }
+    attn = model.block.attn
+    gate_proj = model.block.gate_proj
+
+    count = apply_low_precision(
+        model,
+        fsdp_config,
+        device_type="npu",
+        device_name="Ascend950DT",
+        logger=logging.getLogger("test_low_precision"),
+        backend=backend,
+    )
+
+    assert count == 2
+    assert backend.recipes == ["mxfp8"]
+    assert model.block.attn is attn
+    assert model.block.gate_proj is gate_proj
+    assert type(model.block.attn) is nn.Linear
+    after = {
+        name: (tuple(param.shape), param.dtype, param.requires_grad)
+        for name, param in model.named_parameters()
+    }
+    assert after == before
+    buffers_after = {
+        name: (tuple(buffer.shape), buffer.dtype)
+        for name, buffer in model.named_buffers()
+    }
+    assert buffers_after == buffers_before
+    inputs = torch.randn(3, 64)
+    torch.testing.assert_close(
+        model.block.attn(inputs),
+        torch.nn.functional.linear(
+            inputs, model.block.attn.weight, model.block.attn.bias
+        ),
+    )
+    assert len(backend.projections) == 1
+    model.block.attn.zero_grad()
+    empty = model.block.attn(torch.empty(0, 64))
+    assert empty.shape == (0, 128)
+    empty.float().sum().backward()
+    assert model.block.attn.weight.grad is not None
+    assert model.block.attn.weight.grad.shape == model.block.attn.weight.shape
+    assert len(backend.projections) == 1
+
+
+def test_low_precision_apply_reads_cosmos3_module_preset():
+    model = nn.Module()
+    model.net = _Cosmos3GenerationBlock()
+    model.net_ema = _Cosmos3GenerationBlock()
+    backend = _FakeLowPrecisionBackend()
+    selected_paths = {
+        "net.self_attn.q_proj_moe_gen",
+        "net.self_attn.k_proj_moe_gen",
+        "net.self_attn.v_proj_moe_gen",
+        "net.self_attn.o_proj_moe_gen",
+        "net.mlp_moe_gen.gate_proj",
+        "net.mlp_moe_gen.up_proj",
+        "net.mlp_moe_gen.down_proj",
+    }
+    unselected_paths = (
+        "net.self_attn.q_proj",
+        "net.mlp.down_proj",
+        "net_ema.self_attn.q_proj_moe_gen",
+    )
+    originals = {
+        path: model.get_submodule(path)
+        for path in selected_paths.union(unselected_paths)
+    }
+    fsdp_config = OmegaConf.create(
+        {
+            "low_precision": {
+                "enabled": True,
+                "module_preset": "cosmos3_generation",
+            }
+        }
+    )
+    count = apply_low_precision(
+        model,
+        fsdp_config,
+        device_type="npu",
+        device_name="Ascend950DT",
+        logger=logging.getLogger("test_low_precision"),
+        backend=backend,
+    )
+
+    assert count == 7
+    assert backend.recipes == ["mxfp8"]
+    for path, module in originals.items():
+        assert model.get_submodule(path) is module
+    inputs = torch.randn(2, 64)
+    for path in selected_paths:
+        model.get_submodule(path)(inputs)
+    assert {id(weight) for _, weight, _ in backend.projections} == {
+        id(model.get_submodule(path).weight) for path in selected_paths
+    }
+    for path in unselected_paths:
+        model.get_submodule(path)(inputs)
+    assert len(backend.projections) == 7
+
+
+def test_low_precision_rejects_state_contract_change(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import low_precision as low_precision_module
+
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create({"low_precision": {"enabled": True}})
+    original_wrap = low_precision_module._wrap_projection_forwards
+
+    def wrap_and_corrupt(model, selected, projector):
+        original_wrap(model, selected, projector)
+        model.block.attn.register_buffer("scale", torch.ones(1))
+
+    monkeypatch.setattr(
+        low_precision_module, "_wrap_projection_forwards", wrap_and_corrupt
+    )
+    with pytest.raises(RuntimeError, match="parameter/buffer contract") as error:
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+            backend=_FakeLowPrecisionBackend(),
+        )
+    assert "buffers added ['block.attn.scale']" in str(error.value)
+
+
+def test_low_precision_requires_a_selected_projection():
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create(
+        {"low_precision": {"enabled": True, "include": ["block.norm"]}}
+    )
+    with pytest.raises(RuntimeError, match="matched no nn.Linear"):
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+            backend=_FakeLowPrecisionBackend(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("device_type", "device_name", "message"),
+    [
+        ("cuda", "Ascend950DT", "Ascend NPU"),
+        ("npu", "Ascend910B", "Ascend 950"),
+        ("npu", None, "Ascend 950"),
+    ],
+)
+def test_low_precision_requires_ascend_950(device_type, device_name, message):
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create({"low_precision": {"enabled": True}})
+    with pytest.raises(RuntimeError, match=message):
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type=device_type,
+            device_name=device_name,
+            logger=logging.getLogger("test_low_precision"),
+            backend=_FakeLowPrecisionBackend(),
+        )
+
+
+def test_low_precision_disabled_is_a_no_op():
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create({"low_precision": {"enabled": False}})
+    backend = _FakeLowPrecisionBackend()
+    attn = model.block.attn
+    assert (
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="cpu",
+            device_name=None,
+            logger=logging.getLogger("test_low_precision"),
+            backend=backend,
+        )
+        is None
+    )
+    assert model.block.attn is attn
+    assert backend.recipes == []
+    model.block.attn(torch.randn(2, 64))
+    assert backend.projections == []
+
+
+class _LowPrecisionBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attn = nn.Linear(64, 64)
+        self.gate_proj = nn.Linear(64, 64)
+        self.lm_head = nn.Linear(64, 16)
+
+    def forward(self, x):
+        return self.lm_head(self.gate_proj(self.attn(x)))
+
+
+class _LowPrecisionPolicy(nn.Module):
+    _no_split_modules = ["_LowPrecisionBlock"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.block = _LowPrecisionBlock()
+
+    def forward(self, x):
+        return self.block(x)
+
+
+def _npu_fsdp2_low_precision_rank(rank, world_size, path):
+    import torch_npu  # noqa: F401
+    from torch.distributed.checkpoint import load, save
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+    Worker.torch_platform.set_device(rank)
+    Worker.torch_device_type = "npu"
+    dist.init_process_group(
+        "hccl",
+        init_method=f"file://{path}/rendezvous",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        policy = _LowPrecisionPolicy().to(device="npu", dtype=torch.bfloat16)
+        before = {
+            name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+            for name, tensor in policy.state_dict().items()
+        }
+        assert (
+            apply_low_precision(
+                policy,
+                OmegaConf.create(
+                    {
+                        "low_precision": {
+                            "enabled": True,
+                            "include": ["block.attn", "block.gate_proj"],
+                        }
+                    }
+                ),
+                device_type="npu",
+                device_name=Worker.torch_platform.get_device_name(rank),
+                logger=logging.getLogger("test_low_precision_npu_fsdp2"),
+            )
+            == 2
+        )
+        policy = apply_fsdp2_to_model(
+            policy,
+            {},
+            create_device_mesh(world_size),
+            MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=torch.float32
+            ),
+            OffloadPolicy(),
+            reshard_after_forward=True,
+        )
+        state = get_model_state_dict(policy)
+        after = {
+            name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+            for name, tensor in state.items()
+        }
+        assert after == before
+
+        optimizer = torch.optim.AdamW(policy.parameters(), lr=1e-3)
+        inputs = torch.randn(4, 64, device="npu", dtype=torch.bfloat16)
+        loss = policy(inputs).float().square().mean()
+        optimizer.zero_grad()
+        loss.backward()
+        assert torch.isfinite(loss)
+        assert all(
+            parameter.grad is None or torch.isfinite(parameter.grad).all()
+            for parameter in policy.parameters()
+        )
+        optimizer.step()
+
+        state = get_model_state_dict(policy)
+        checkpoint_id = f"{path}/checkpoint"
+        save({"model": state}, checkpoint_id=checkpoint_id)
+        loaded = {name: torch.empty_like(tensor) for name, tensor in state.items()}
+        load({"model": loaded}, checkpoint_id=checkpoint_id)
+        assert set(loaded) == set(state)
+        for name, tensor in state.items():
+            assert torch.equal(tensor, loaded[name]), name
+    finally:
+        dist.destroy_process_group()
+
+
+def _npu_fsdp1_low_precision_rank(rank, world_size, path):
+    import torch_npu  # noqa: F401
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import MixedPrecision
+
+    Worker.torch_platform.set_device(rank)
+    Worker.torch_device_type = "npu"
+    dist.init_process_group(
+        "hccl",
+        init_method=f"file://{path}/rendezvous",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        policy = _LowPrecisionPolicy().to(device="npu", dtype=torch.bfloat16)
+        before = {
+            name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+            for name, tensor in policy.state_dict().items()
+        }
+        assert (
+            apply_low_precision(
+                policy,
+                OmegaConf.create(
+                    {
+                        "low_precision": {
+                            "enabled": True,
+                            "include": ["block.attn", "block.gate_proj"],
+                        }
+                    }
+                ),
+                device_type="npu",
+                device_name=Worker.torch_platform.get_device_name(rank),
+                logger=logging.getLogger("test_low_precision_npu_fsdp1"),
+            )
+            == 2
+        )
+        policy = FSDP(
+            policy,
+            use_orig_params=True,
+            mixed_precision=MixedPrecision(
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                buffer_dtype=torch.float32,
+            ),
+            device_id=torch.device("npu", rank),
+            sync_module_states=True,
+        )
+        after = {
+            name: (tuple(tensor.shape), tensor.dtype, tensor.requires_grad)
+            for name, tensor in policy.state_dict().items()
+        }
+        assert after == before
+
+        optimizer = torch.optim.AdamW(policy.parameters(), lr=1e-3)
+        inputs = torch.randn(4, 64, device="npu", dtype=torch.bfloat16)
+        loss = policy(inputs).float().square().mean()
+        optimizer.zero_grad()
+        loss.backward()
+        assert torch.isfinite(loss)
+        assert all(
+            parameter.grad is None or torch.isfinite(parameter.grad).all()
+            for parameter in policy.parameters()
+        )
+        optimizer.step()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_low_precision_npu_fsdp1_forward_backward(tmp_path):
+    pytest.importorskip(
+        "torch_npu", reason="Ascend 950 NPU stack is required for this test"
+    )
+    if not Worker.torch_platform.is_available():
+        pytest.skip("Ascend NPU is not available")
+    if Worker.torch_platform.device_count() < 2:
+        pytest.skip("Two Ascend NPUs are required for this test")
+    device_name = Worker.torch_platform.get_device_name(0)
+    if "Ascend950" not in device_name and "Ascend910_95" not in device_name:
+        pytest.skip(f"Ascend 950 NPU is required, got {device_name}")
+
+    _spawn_with_timeout(
+        _npu_fsdp1_low_precision_rank,
+        args=(2, str(tmp_path)),
+        nprocs=2,
+        timeout_s=300.0,
+    )
+
+
+def test_low_precision_npu_fsdp2_optimizer_and_checkpoint(tmp_path):
+    pytest.importorskip(
+        "torch_npu", reason="Ascend 950 NPU stack is required for this test"
+    )
+    if not Worker.torch_platform.is_available():
+        pytest.skip("Ascend NPU is not available")
+    if Worker.torch_platform.device_count() < 2:
+        pytest.skip("Two Ascend NPUs are required for this test")
+    device_name = Worker.torch_platform.get_device_name(0)
+    if "Ascend950" not in device_name and "Ascend910_95" not in device_name:
+        pytest.skip(f"Ascend 950 NPU is required, got {device_name}")
+
+    _spawn_with_timeout(
+        _npu_fsdp2_low_precision_rank,
+        args=(2, str(tmp_path)),
+        nprocs=2,
+        timeout_s=300.0,
+    )
+
+
+def test_low_precision_fsdp2_keeps_checkpoint_keys_and_runs(single_rank_env):
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+    policy = _LowPrecisionPolicy()
+    before = {
+        name: (tuple(param.shape), param.dtype)
+        for name, param in policy.named_parameters()
+    }
+    fsdp_config = OmegaConf.create(
+        {
+            "low_precision": {
+                "enabled": True,
+                "include": ["block.attn", "block.gate_proj"],
+            }
+        }
+    )
+    assert (
+        apply_low_precision(
+            policy,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+            backend=_FakeLowPrecisionBackend(),
+        )
+        == 2
+    )
+    policy = apply_fsdp2_to_model(
+        policy,
+        {},
+        create_device_mesh(1),
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+
+    state = get_model_state_dict(policy)
+    assert {
+        name: (tuple(tensor.shape), tensor.dtype) for name, tensor in state.items()
+    } == before
+
+    output = policy(torch.randn(4, 64))
+    assert output.dtype == torch.bfloat16
+    output.float().square().mean().backward()
+    assert policy.block.attn.weight.grad.dtype == torch.float32
+    assert policy(torch.empty(0, 64)).shape == (0, 16)
+
+
+def test_low_precision_fsdp2_keeps_cosmos_lora_keys(single_rank_env, monkeypatch):
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+    _install_fake_cosmos_lora(monkeypatch)
+    policy = _LowPrecisionPolicy()
+    layer = _LoraInjectedLinear(nn.Linear(64, 64), rank=4, alpha=8)
+    with torch.no_grad():
+        layer.lora_A.weight.normal_(0.0, 0.05)
+        layer.lora_B.weight.normal_(0.0, 0.05)
+    policy.block.attn = layer
+    before = {
+        name: (tuple(param.shape), param.dtype)
+        for name, param in policy.named_parameters()
+    }
+    fsdp_config = OmegaConf.create(
+        {
+            "low_precision": {
+                "enabled": True,
+                "include": ["block.attn"],
+            }
+        }
+    )
+    assert (
+        apply_low_precision(
+            policy,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+            backend=_FakeLowPrecisionBackend(),
+        )
+        == 1
+    )
+    policy = apply_fsdp2_to_model(
+        policy,
+        {},
+        create_device_mesh(1),
+        MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+
+    state = get_model_state_dict(policy)
+    assert {
+        name: (tuple(tensor.shape), tensor.dtype) for name, tensor in state.items()
+    } == before
+
+    output = policy(torch.randn(4, 64))
+    assert output.dtype == torch.bfloat16
+    output.float().square().mean().backward()
+    assert policy.block.attn.weight.grad is not None
+    assert policy.block.attn.lora_A.weight.grad is not None
+    assert policy.block.attn.lora_B.weight.grad is not None
+    assert policy(torch.empty(0, 64)).shape == (0, 16)
+
+
+def test_low_precision_uses_torchao_ascend_recipe_api(monkeypatch):
+    calls = {"configs": [], "mx_mm": [], "hifp8": [], "hifp8_configs": []}
+
+    class _MXFP8LinearConfig:
+        block_size = 32
+
+        def __init__(self, quant_format, block_size, quant_mode):
+            self.quant_mode = quant_mode
+            calls["configs"].append(
+                {
+                    "quant_format": quant_format,
+                    "block_size": block_size,
+                    "quant_mode": quant_mode,
+                }
+            )
+
+        def get_key_dtype(self, name):
+            return f"{name}-dtype"
+
+    mxfp8 = types.ModuleType("torchao_ascend.mxfp8")
+    mxfp8.MXFP8LinearConfig = _MXFP8LinearConfig
+    torchao = types.ModuleType("torchao")
+    torchao.__path__ = []
+    prototype = types.ModuleType("torchao.prototype")
+    prototype.__path__ = []
+    moe_training = types.ModuleType("torchao.prototype.moe_training")
+    moe_training.__path__ = []
+    mxfp8_linear = types.ModuleType("torchao.prototype.moe_training.mxfp8_linear")
+
+    def mx_mm_apply(*args):
+        calls["mx_mm"].append(args)
+        input, weight = args[0], args[1]
+        return torch.nn.functional.linear(input, weight)
+
+    mxfp8_linear.mx_mm = types.SimpleNamespace(apply=mx_mm_apply)
+    mx_formats = types.ModuleType("torchao.prototype.mx_formats")
+    mx_formats.__path__ = []
+    mx_formats_config = types.ModuleType("torchao.prototype.mx_formats.config")
+    mx_formats_config.ScaleCalculationMode = types.SimpleNamespace(FLOOR="floor")
+    quantization = types.ModuleType("torchao.quantization")
+    quantization.__path__ = []
+    quantize_ = types.ModuleType("torchao.quantization.quantize_")
+    quantize_.__path__ = []
+    quantize_common = types.ModuleType("torchao.quantization.quantize_.common")
+    quantize_common.KernelPreference = types.SimpleNamespace(AUTO="auto")
+    torchao.quantization = quantization
+    quantization.quantize_ = quantize_
+    quantize_.common = quantize_common
+    torchao.prototype = prototype
+    prototype.moe_training = moe_training
+    prototype.mx_formats = mx_formats
+    moe_training.mxfp8_linear = mxfp8_linear
+    mx_formats.config = mx_formats_config
+
+    class _HiFloat8LinearConfig:
+        def __init__(
+            self,
+            input_dst_type_max,
+            weight_dst_type_max,
+            grad_dst_type_max,
+            compute_dtype=None,
+        ):
+            self.input_dst_type_max = input_dst_type_max
+            self.weight_dst_type_max = weight_dst_type_max
+            self.grad_dst_type_max = grad_dst_type_max
+            self.compute_dtype = compute_dtype
+            calls["hifp8_configs"].append(
+                {
+                    "input_dst_type_max": input_dst_type_max,
+                    "weight_dst_type_max": weight_dst_type_max,
+                    "grad_dst_type_max": grad_dst_type_max,
+                    "compute_dtype": compute_dtype,
+                }
+            )
+
+    def hif8_linear(input, weight, bias, config):
+        calls["hifp8"].append((input, weight, bias, config))
+        return torch.nn.functional.linear(input, weight, bias)
+
+    torchao_ascend = types.ModuleType("torchao_ascend")
+    torchao_ascend.mxfp8 = mxfp8
+    torchao_ascend.hifloat8 = types.SimpleNamespace(
+        HiFloat8LinearConfig=_HiFloat8LinearConfig,
+        hifloat8_linear=hif8_linear,
+    )
+
+    for name, module in {
+        "torchao": torchao,
+        "torchao.prototype": prototype,
+        "torchao.prototype.moe_training": moe_training,
+        "torchao.prototype.moe_training.mxfp8_linear": mxfp8_linear,
+        "torchao.prototype.mx_formats": mx_formats,
+        "torchao.prototype.mx_formats.config": mx_formats_config,
+        "torchao.quantization": quantization,
+        "torchao.quantization.quantize_": quantize_,
+        "torchao.quantization.quantize_.common": quantize_common,
+        "torchao_ascend": torchao_ascend,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    inputs = torch.randn(3, 64)
+    models = []
+    for recipe in ("mxfp8", "mxfp8_hybrid"):
+        model = nn.Module()
+        model.block = _ProjectionBlock()
+        models.append((recipe, model))
+        apply_low_precision(
+            model,
+            OmegaConf.create(
+                {
+                    "low_precision": {
+                        "enabled": True,
+                        "recipe": recipe,
+                        "include": ["block.attn"],
+                    }
+                }
+            ),
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+        )
+        torch.testing.assert_close(
+            model.block.attn(inputs),
+            torch.nn.functional.linear(
+                inputs, model.block.attn.weight, model.block.attn.bias
+            ),
+        )
+
+    assert calls["configs"] == [
+        {"quant_format": "E4M3", "block_size": 32, "quant_mode": "jit_quant"},
+        {"quant_format": "HYBRID", "block_size": 32, "quant_mode": "jit_quant"},
+    ]
+    assert len(calls["mx_mm"]) == 2
+    for (recipe, model), args in zip(models, calls["mx_mm"], strict=True):
+        assert args[0] is inputs
+        assert args[1] is model.block.attn.weight
+        assert args[2:5] == ("inputs-dtype", "weight-dtype", "grads-dtype")
+        assert args[5] == 32
+        assert args[6] == "auto"
+        assert args[7:9] == (None, None)
+        assert args[9] == "floor"
+        assert args[10] is False
+        assert args[11] is None
+        assert args[12] == "jit_quant"
+
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    apply_low_precision(
+        model,
+        OmegaConf.create(
+            {
+                "low_precision": {
+                    "enabled": True,
+                    "recipe": "hifp8",
+                    "include": ["block.attn"],
+                }
+            }
+        ),
+        device_type="npu",
+        device_name="Ascend950DT",
+        logger=logging.getLogger("test_low_precision"),
+    )
+    torch.testing.assert_close(
+        model.block.attn(inputs),
+        torch.nn.functional.linear(
+            inputs, model.block.attn.weight, model.block.attn.bias
+        ),
+    )
+    assert calls["hifp8_configs"] == [
+        {
+            "input_dst_type_max": 15.0,
+            "weight_dst_type_max": 15.0,
+            "grad_dst_type_max": 224.0,
+            "compute_dtype": torch.bfloat16,
+        }
+    ]
+    assert len(calls["hifp8"]) == 1
+    assert calls["hifp8"][0][0] is inputs
+    assert calls["hifp8"][0][1] is model.block.attn.weight
+    assert calls["hifp8"][0][2] is model.block.attn.bias
+    assert calls["hifp8"][0][3].input_dst_type_max == 15.0
+
+
+def test_low_precision_reports_missing_torchao_dependency(monkeypatch):
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create({"low_precision": {"enabled": True}})
+    monkeypatch.setitem(sys.modules, "torchao_ascend", None)
+    monkeypatch.setitem(sys.modules, "torchao", None)
+    with pytest.raises(RuntimeError, match="requires the torchao and torchao-ascend"):
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+        )
+
+
+def test_low_precision_reports_torchao_import_failure(monkeypatch):
+    model = nn.Module()
+    model.block = _ProjectionBlock()
+    fsdp_config = OmegaConf.create({"low_precision": {"enabled": True}})
+
+    def fail_import(name):
+        if name == "torchao_ascend":
+            raise RuntimeError("Failed to load the backend extension: torch_npu")
+        return __import__(name)
+
+    monkeypatch.setattr(
+        "rlinf.scheduler.hardware.accelerators.ascend_fp8.importlib.import_module",
+        fail_import,
+    )
+    with pytest.raises(RuntimeError, match="importing them failed"):
+        apply_low_precision(
+            model,
+            fsdp_config,
+            device_type="npu",
+            device_name="Ascend950DT",
+            logger=logging.getLogger("test_low_precision"),
+        )
+
+
+def test_low_precision_vlm_sft_example_configs_validate():
+    config_dir = Path(__file__).resolve().parents[2] / "examples/sft/config"
+
+    default_actor = OmegaConf.load(config_dir / "qwen2_5_vl_sft_vlm.yaml").actor
+    validate_fsdp_cfg(default_actor)
+    assert default_actor.fsdp_config.strategy == "fsdp"
+    assert default_actor.fsdp_config.low_precision.enabled is False
+
+    opt_in_actor = OmegaConf.load(
+        config_dir / "qwen2_5_vl_sft_vlm_low_precision.yaml"
+    ).actor
+    validate_fsdp_cfg(opt_in_actor)
+    assert opt_in_actor.fsdp_config.strategy == "fsdp2"
+    assert opt_in_actor.fsdp_config.low_precision.enabled is True
+    assert opt_in_actor.fsdp_config.low_precision.backend == "torchao_ascend"
+    assert opt_in_actor.fsdp_config.low_precision.recipe == "mxfp8"
+
+
+def test_low_precision_reasoning_grpo_example_configs_validate():
+    config_dir = Path(__file__).resolve().parents[2] / "examples/reasoning/config/vqa"
+
+    default_cfg = OmegaConf.load(config_dir / "qwen3-vl-2b-grpo-fsdp-geo3k.yaml")
+    validate_fsdp_cfg(default_cfg.actor)
+    validate_reasoning_cfg(default_cfg)
+    assert default_cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert default_cfg.actor.fsdp_config.low_precision.enabled is False
+
+    opt_in_cfg = OmegaConf.load(
+        config_dir / "qwen3-vl-2b-grpo-fsdp-geo3k-low-precision.yaml"
+    )
+    validate_fsdp_cfg(opt_in_cfg.actor)
+    validate_reasoning_cfg(opt_in_cfg)
+    assert opt_in_cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert opt_in_cfg.actor.fsdp_config.low_precision.enabled is True
+    assert opt_in_cfg.actor.fsdp_config.low_precision.backend == "torchao_ascend"
+    assert opt_in_cfg.actor.fsdp_config.low_precision.recipe == "mxfp8"
+    assert opt_in_cfg.actor.model.precision == "fp32"
+    assert opt_in_cfg.rollout.model.precision == "bf16"
+    assert opt_in_cfg.algorithm.recompute_logprobs is True
+    assert opt_in_cfg.rollout.return_logprobs is True
+    assert opt_in_cfg.algorithm.kl_beta > 0
+    assert opt_in_cfg.actor.enable_offload is False

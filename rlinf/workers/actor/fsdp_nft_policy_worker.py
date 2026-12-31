@@ -28,7 +28,12 @@ from rlinf.algorithms.diffusion.nft import (
     update_nft_ema,
 )
 from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
+from rlinf.hybrid_engines.fsdp.low_precision import (
+    LowPrecisionSpec,
+    apply_low_precision,
+)
 from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
 from rlinf.utils.metric_utils import append_to_dict
@@ -40,6 +45,13 @@ from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_low_precision(actor_cfg) -> bool:
+    """Return whether the cached NFT reference model uses the actor's low precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    spec = LowPrecisionSpec.from_config(fsdp_cfg)
+    return spec is not None and spec.apply_to_nft_reference_model
 
 
 def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
@@ -403,6 +415,18 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                     ref_config.compile_transformer_forward = False
                 if _should_apply_ref_mixed_precision(self.cfg.actor):
                     fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
+                if _should_apply_ref_low_precision(self.cfg.actor):
+                    # Match the actor's projection quantization so equal weights
+                    # produce equal velocities at step 0.
+                    apply_low_precision(
+                        ref_model,
+                        self.cfg.actor.fsdp_config,
+                        device_type=self.torch_device_type,
+                        device_name=AcceleratorUtil.get_accelerator_model(
+                            self.accelerator_type
+                        ),
+                        logger=self._logger,
+                    )
                 ref_model.requires_grad_(False)
                 ref_model.eval()
                 prepare_reference = getattr(
