@@ -110,4 +110,5 @@ def vlm_extract_answer(text: str, model_type) -> str:
 
 
 def vlm_normalize_text(s: str) -> str:
-    return " ".join(str(s).strip().lower().split())
+    cleaned = str(s).strip().strip("`").strip().rstrip(".").rstrip("/")
+    return " ".join(cleaned.lower().split())

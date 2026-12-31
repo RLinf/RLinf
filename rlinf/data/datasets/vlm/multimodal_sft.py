@@ -25,6 +25,7 @@ import ast
 import base64
 import os
 import re
+from collections.abc import Mapping
 from io import BytesIO
 from typing import Any, Optional, Union
 
@@ -259,7 +260,7 @@ def _format_assistant_message(
 
 
 def _extract_token_ids(val: Any) -> list[int]:
-    if isinstance(val, dict) or hasattr(val, "keys"):
+    if isinstance(val, Mapping):
         val = val["input_ids"]
     return [int(x) for x in torch.as_tensor(val).reshape(-1).tolist()]
 
@@ -707,7 +708,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 return_tensors="pt",
                 **template_kwargs,
             )
-            if (isinstance(out, dict) or hasattr(out, "keys")) and (
+            if isinstance(out, Mapping) and (
                 not images or "pixel_values" in out or "pixel_values_videos" in out
             ):
                 return dict(out)
@@ -782,7 +783,7 @@ class MultimodalSFTDataset(VLMBaseDataset):
                 return_assistant_tokens_mask=True,
                 **template_kwargs,
             )
-            if isinstance(tok_out, dict) or hasattr(tok_out, "keys"):
+            if isinstance(tok_out, Mapping):
                 if tok_out.get("input_ids") is not None:
                     raw_ids = _extract_token_ids(tok_out["input_ids"])
                 mask_val = tok_out.get("assistant_masks")

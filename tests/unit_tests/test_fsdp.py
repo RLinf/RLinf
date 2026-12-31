@@ -9858,7 +9858,7 @@ def test_fp32_head_logprobs_multichunk_and_edge_cases(monkeypatch):
         assert torch.allclose(h_chunk.grad, h_ref.grad, atol=atol, rtol=rtol)
         assert torch.allclose(w_chunk.grad, w_ref.grad, atol=atol, rtol=rtol)
 
-    # 1b. FP16 underflow (large-vocab small grad) & GradScaler overflow (scale=65536, N=1).
+    # 1b. FP16 underflow (large-vocab small grad) & GradScaler overflow (scale=131072 > 65504, N=1).
     h_small = torch.randn(2, hidden_dim, dtype=torch.float16, requires_grad=True)
     w_small = torch.randn(4096, hidden_dim, dtype=torch.float16, requires_grad=True)
     h_small_ref = h_small.detach().clone().requires_grad_(True)
@@ -9875,12 +9875,26 @@ def test_fp32_head_logprobs_multichunk_and_edge_cases(monkeypatch):
     assert torch.allclose(h_small.grad, h_small_ref.grad, atol=1e-5, rtol=2e-2)
     assert torch.allclose(w_small.grad, w_small_ref.grad, atol=1e-5, rtol=2e-2)
 
-    h_scaled = torch.randn(1, hidden_dim, dtype=torch.float16, requires_grad=True)
-    w_scaled = torch.randn(vocab, hidden_dim, dtype=torch.float16, requires_grad=True)
+    h_scaled = (0.05 * torch.randn(1, hidden_dim, dtype=torch.float16)).requires_grad_(
+        True
+    )
+    w_scaled = (
+        0.05 * torch.randn(vocab, hidden_dim, dtype=torch.float16)
+    ).requires_grad_(True)
+    h_scaled_ref = h_scaled.detach().clone().float().requires_grad_(True)
+    w_scaled_ref = w_scaled.detach().clone().float().requires_grad_(True)
+    lp_scaled_ref = (
+        torch.log_softmax(h_scaled_ref @ w_scaled_ref.t(), dim=-1)
+        .gather(1, target_ids[:1, None])
+        .squeeze(1)
+    )
+    (-lp_scaled_ref.mean() * 131072.0).backward()
     lp_scaled = Fp32HeadLogProbs.apply(h_scaled, w_scaled, target_ids[:1])
-    (-lp_scaled.mean() * 65536.0).backward()
+    (-lp_scaled.mean() * 131072.0).backward()
     assert torch.isfinite(h_scaled.grad).all()
     assert torch.isfinite(w_scaled.grad).all()
+    assert torch.allclose(h_scaled.grad.float(), h_scaled_ref.grad, atol=5.0, rtol=1e-2)
+    assert torch.allclose(w_scaled.grad.float(), w_scaled_ref.grad, atol=5.0, rtol=1e-2)
 
     # 1c. Accelerator out_dtype=fp32 parity when hardware is available.
     if _has_test_accelerator():
@@ -10074,6 +10088,16 @@ def test_chunked_fp32_head_sft_loss_peft_all_masked_and_guards(monkeypatch):
     assert fp16_model.lm_head.weight.grad is not None
     assert torch.isfinite(fp16_model.lm_head.weight.grad).all()
     assert torch.count_nonzero(fp16_model.lm_head.weight.grad) == 0
+
+    full_logit_masked_model = _VlmSftMiniLM(vocab, hidden)
+    loss_full_masked, _ = _make_vlm_sft_worker(
+        full_logit_masked_model, use_fp32_head=False
+    ).get_train_model_output(all_masked_batch)
+    assert torch.isfinite(loss_full_masked) and float(loss_full_masked.item()) == 0.0
+    loss_full_masked.backward()
+    assert full_logit_masked_model.lm_head.weight.grad is not None
+    assert torch.isfinite(full_logit_masked_model.lm_head.weight.grad).all()
+    assert torch.count_nonzero(full_logit_masked_model.lm_head.weight.grad) == 0
 
     # 3. PeftModel wrapper (plain lm_head), FSDP2 hook ordering, and input= kwarg path.
     class _FakePeftWrapper(nn.Module):
@@ -10345,6 +10369,7 @@ def test_fsdp_vlm_sft_worker_validation_offload_pool_and_eval_loss(monkeypatch):
     import rlinf.hybrid_engines.fsdp.fsdp_model_manager as mgr_mod
     from rlinf.hybrid_engines.fsdp.activation_offload import PinnedActivationPool
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
     from rlinf.workers.sft import fsdp_sft_worker, fsdp_vlm_sft_worker
     from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
 
@@ -10355,6 +10380,7 @@ def test_fsdp_vlm_sft_worker_validation_offload_pool_and_eval_loss(monkeypatch):
             cfg.actor.get("fsdp_config", {}).get("activation_cpu_offload", False)
         )
         self._activation_offload_pool = None
+        self._checkpoint_task = FSDPCheckpointTask(pin_memory=False)
 
     monkeypatch.setattr(fsdp_sft_worker.FSDPSftWorker, "__init__", _fake_super_init)
 

@@ -82,10 +82,13 @@ class FSDPVlmSftWorker(FSDPSftWorker):
         with open(os.path.join(save_path, "data_state.json"), "w") as f:
             json.dump(state, f)
 
-    def save_checkpoint(self, save_path: str, step: int = 0):
-        super().save_checkpoint(save_path, step)
-        if self._rank == 0:
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        pending = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
+        if self._rank == 0 and not is_temporary:
             self._save_data_state(save_path)
+        return pending
 
     def _load_data_state(self, load_path: str):
         path = os.path.join(load_path, "data_state.json")
@@ -276,7 +279,9 @@ class FSDPVlmSftWorker(FSDPSftWorker):
             )
             gold_text = answers[i]
 
-            if vlm_normalize_text(pred_text) == vlm_normalize_text(gold_text):
+            if gold_text is not None and (
+                vlm_normalize_text(pred_text) == vlm_normalize_text(gold_text)
+            ):
                 correct += 1
 
         # eval model return the correct number of answers
@@ -320,6 +325,14 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                     attention_mask=attention_mask,
                     **multi_modal_inputs,
                 )
+            elif valid_tokens == 0:
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    use_cache=False,
+                    **multi_modal_inputs,
+                )
+                loss = outputs.logits.reshape(-1)[:1].float().sum() * 0.0
             else:
                 outputs = self.model(
                     input_ids=input_ids,

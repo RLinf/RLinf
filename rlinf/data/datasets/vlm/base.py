@@ -58,7 +58,7 @@ class VLMBaseDataset(Dataset):
         self.system_prompt = config.data.get("system_prompt", None)
         self.use_chat_template = bool(config.data.use_chat_template)
         self.image_keys = list(config.data.image_keys or [])
-        self.prompt_key = config.data.prompt_key
+        self.prompt_key = config.data.get("prompt_key", "prompt")
         self.choice_key = config.data.get("choice_key", None)
         self.answer_key = config.data.get("answer_key", None)
         self.solution_key = config.data.get("solution_key", None)
