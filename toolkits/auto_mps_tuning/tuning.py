@@ -132,6 +132,14 @@ def _drain_clients(env: dict[str, str]) -> None:
                 os.kill(pid, sig)
 
 
+def _stop_trial_service(env: dict[str, str]) -> None:
+    """Always attempt to stop this private daemon, even if client lookup fails."""
+    try:
+        _drain_clients(env)
+    finally:
+        mps_control(env, "quit")
+
+
 @contextmanager
 def _trial_service(log_dir: Path, devices: dict[str, str]) -> Iterator[dict[str, str]]:
     """Own a short-lived service exclusively for a probe or calibration trial."""
@@ -139,12 +147,14 @@ def _trial_service(log_dir: Path, devices: dict[str, str]) -> Iterator[dict[str,
         env = start_mps(Path(root), devices, log_dir)
         try:
             yield env
-        finally:
+        except BaseException:
             try:
-                _drain_clients(env)
-            finally:
-                # This temporary pipe belongs exclusively to this trial.
-                mps_control(env, "quit")
+                _stop_trial_service(env)
+            except (subprocess.SubprocessError, OSError, ValueError) as error:
+                get_logger().warning(f"MPS trial cleanup failed: {error}")
+            raise
+        else:
+            _stop_trial_service(env)
 
 
 def _window_chunks(raw: str) -> int | None:
@@ -507,6 +517,20 @@ class _TrialOOMError(RuntimeError):
     """An out-of-memory failure can rule out the optional single-stage trial."""
 
 
+def _wait_for_trial(process: subprocess.Popen, timeout: float) -> int:
+    """Allow the trial driver to shut down Ray on timeout or interruption."""
+    try:
+        return process.wait(timeout=timeout)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
 def _run_trial(
     script: Path, directory: Path, settings: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -534,15 +558,7 @@ def _run_trial(
             command, env=env, stdout=log, stderr=subprocess.STDOUT
         ) as process,
     ):
-        try:
-            code = process.wait(timeout=settings["trial_timeout_s"])
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+        code = _wait_for_trial(process, settings["trial_timeout_s"])
 
     if code:
         message = f"Calibration trial {directory.name} failed with exit code {code}. See {log_path}"

@@ -16,6 +16,7 @@
 
 import json
 import os
+import signal
 import statistics
 import sys
 import time
@@ -64,6 +65,7 @@ class CalibrationRunner(EmbodiedRunner):
         warmup_windows = int(os.environ.get(WARMUP_WINDOWS_ENV, "1"))
         measure_windows = int(os.environ.get(MEASURE_WINDOWS_ENV, "1"))
         windows = []
+        env_handle = None
 
         try:
             self._set_global_step()
@@ -113,6 +115,17 @@ class CalibrationRunner(EmbodiedRunner):
                     for k in ("rollout", "env")
                 },
             }
+        except (SystemExit, KeyboardInterrupt):
+            # Avoid closing environments while interact() is still using them.
+            # Leave time for Ray shutdown within the parent's 15s grace period.
+            deadline = time.monotonic() + 3
+            while (
+                env_handle is not None
+                and not env_handle.done()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.05)
+            raise
         finally:
             self._finish_run()
         (Path(self.cfg.runner.logger.log_path) / "measurement.json").write_text(
@@ -144,9 +157,10 @@ def _resolve_actor_worker_cls(loss_type: str):
 @hydra.main(version_base="1.1")
 def main(cfg: DictConfig) -> None:
     """Launch embodied workers and execute one frozen-weight calibration trial."""
-    cfg = validate_cfg(cfg)
-    cluster = Cluster()
     try:
+        # validate_cfg can initialize the local Ray cluster before it returns.
+        cfg = validate_cfg(cfg)
+        cluster = Cluster()
         component_placement = EmbodiedComponentPlacement(cfg, cluster)
         actor_worker_cls = _resolve_actor_worker_cls(cfg.algorithm.loss_type)
         actor_group = actor_worker_cls.create_group(cfg).launch(
@@ -196,5 +210,7 @@ def main(cfg: DictConfig) -> None:
 
 
 if __name__ == "__main__":
+    # Cover early setup until ray.init installs its own SIGTERM handler.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     mp.set_start_method("spawn", force=True)
     main()

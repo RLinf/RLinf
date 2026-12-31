@@ -17,6 +17,8 @@
 import json
 import os
 import subprocess
+import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -164,7 +166,7 @@ def test_external_mps_environment(monkeypatch):
     def query(command, **kwargs):
         if command[0] == "nvidia-smi":
             return subprocess.CompletedProcess(
-                command, 0, "1, GPU-b, 8.0\n3, GPU-d, 8.0\n"
+                command, 0, "1, GPU-b, 8.0, Disabled\n3, GPU-d, 8.0, [N/A]\n"
             )
         assert command == ["nvidia-cuda-mps-control"]
         assert kwargs["input"] == "get_server_list\n"
@@ -237,20 +239,92 @@ def test_mps_prerequisites(monkeypatch):
     assert env["CUDA_MPS_PIPE_DIRECTORY"] != "/tmp/unrelated"
 
     monkeypatch.setattr(nvidia_mps.shutil, "which", lambda _cmd: "/usr/bin/tool")
-    monkeypatch.setattr(
-        nvidia_mps.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="0, GPU-0000, 8.0\n1, MIG-1111, 8.0\n2, GPU-2222, 6.1\n",
-        ),
-    )
-    nvidia_mps.check_mps_prerequisites(gpu_indices=(0,))
-    with pytest.raises(ValueError, match="MIG"):
-        nvidia_mps.check_mps_prerequisites(gpu_indices=(1,))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    def inventory(cmd, **kwargs):
+        assert "--query-gpu=index,uuid,compute_cap,mig.mode.current" in cmd
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            "0, GPU-0000, 8.0, Disabled\n"
+            "1, GPU-1111, 8.0, Enabled\n"
+            "2, GPU-2222, 6.1, [N/A]\n"
+            "3, GPU-3333, 8.9, [N/A]\n"
+            "4, MIG-4444, 8.0, [N/A]\n",
+        )
+
+    monkeypatch.setattr(nvidia_mps.subprocess, "run", inventory)
+    assert nvidia_mps.check_mps_prerequisites((0, 3)) == {
+        "0": "GPU-0000",
+        "3": "GPU-3333",
+    }
+    for indices in ((1,), (0, 1), (4,), None):
+        with pytest.raises(ValueError, match="MIG"):
+            nvidia_mps.check_mps_prerequisites(indices)
     with pytest.raises(ValueError, match="Volta"):
-        nvidia_mps.check_mps_prerequisites(gpu_indices=(2,))
+        nvidia_mps.check_mps_prerequisites((2,))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-4444")
+    with pytest.raises(ValueError, match="MIG"):
+        nvidia_mps.check_mps_prerequisites((0,))
+
+
+@pytest.mark.cpu_only
+def test_trial_timeout_shuts_down_ray(tmp_path, monkeypatch):
+    """Time out validation after it has started a real local Ray actor."""
+    monkeypatch.setenv("PYTHONPATH", str(REPO_ROOT), prepend=os.pathsep)
+    monkeypatch.setenv("RAY_ADDRESS", "local")
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        """
+import os
+import time
+from pathlib import Path
+
+import ray
+from omegaconf import OmegaConf
+from toolkits.auto_mps_tuning import run_trial
+
+@ray.remote
+class Worker:
+    def pid(self):
+        return os.getpid()
+
+def validate(cfg):
+    ray.init(address="local", num_cpus=1, num_gpus=0, include_dashboard=False)
+    actor = Worker.remote()
+    Path("ready").write_text(str(ray.get(actor.pid.remote())))
+    time.sleep(120)
+
+run_trial.validate_cfg = validate
+try:
+    run_trial.main(OmegaConf.create({}))
+finally:
+    if not ray.is_initialized():
+        Path("shutdown").touch()
+"""
+    )
+    ready = tmp_path / "ready"
+    with subprocess.Popen([sys.executable, str(driver)], cwd=tmp_path) as process:
+        try:
+            # Start the timeout after Ray is ready, independent of CI startup speed.
+            deadline = time.monotonic() + 90
+            while not ready.exists():
+                assert process.poll() is None, (
+                    "trial driver exited before Ray was ready"
+                )
+                assert time.monotonic() < deadline, "Ray actor did not start"
+                time.sleep(0.1)
+            with pytest.raises(subprocess.TimeoutExpired):
+                tuning._wait_for_trial(process, timeout=0.1)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert (tmp_path / "shutdown").exists()
+    worker = Path("/proc", ready.read_text())
+    deadline = time.monotonic() + 5
+    while worker.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not worker.exists()
 
 
 def test_tuning_cli_path_and_budget(tmp_path, monkeypatch):
@@ -457,7 +531,7 @@ def mps_host(tmp_path, monkeypatch):
     def run(command, **kwargs):
         if command[0] == "nvidia-smi":
             return subprocess.CompletedProcess(
-                command, 0, "0, GPU-a, 8.0\n2, GPU-b, 8.0\n"
+                command, 0, "0, GPU-a, 8.0, Disabled\n2, GPU-b, 8.0, [N/A]\n"
             )
         assert command[0] == "nvidia-cuda-mps-control"
         env = kwargs["env"]
@@ -479,6 +553,8 @@ def mps_host(tmp_path, monkeypatch):
         elif cmd == "get_server_status 12345":
             output = state["status"]
             state["status"] = "ACTIVE"
+            if output == "FAULT":
+                state["running"] = False
         elif cmd == "quit":
             state["running"] = False
         else:
@@ -570,12 +646,26 @@ def test_trial_quits_even_if_client_query_fails(mps_host, tmp_path):
     assert not mps_host["running"]
 
 
+def test_trial_error_survives_daemon_failure(mps_host, tmp_path):
+    with pytest.raises(RuntimeError, match="trial failed"):
+        with tuning._trial_service(tmp_path, {"0": "GPU-a"}):
+            mps_host["running"] = False
+            raise RuntimeError("trial failed")
+    assert mps_host["commands"][-1] == "quit"
+
+    # A cleanup failure after an otherwise successful trial must still surface.
+    with pytest.raises(subprocess.CalledProcessError):
+        with tuning._trial_service(tmp_path, {"0": "GPU-a"}):
+            mps_host["running"] = False
+
+
 def test_failed_start_and_stale_pipe(mps_host, capsys):
     mps_host["status"] = "FAULT"
     with pytest.raises(SystemExit):
         nvidia_mps.main(["start"])
     failed = capsys.readouterr()
-    assert not failed.out and "FAULT" in failed.err
+    assert not failed.out and "FAULT" in failed.err and "server.log" in failed.err
+    assert mps_host["commands"][-1] == "quit"
     assert not mps_host["running"]
     nvidia_mps.main(["status"])
     assert capsys.readouterr().out == "STOPPED\n"

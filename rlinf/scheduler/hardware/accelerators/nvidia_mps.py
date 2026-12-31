@@ -15,6 +15,7 @@
 """Connect RLinf workers to MPS or manage a private NVIDIA MPS service."""
 
 import argparse
+import logging
 import os
 import re
 import shutil
@@ -31,21 +32,25 @@ _SERVICE_BASE = Path("/tmp")
 _GPU_FILE = ".rlinf-gpus"
 
 
-def gpu_inventory() -> dict[int, tuple[str, str]]:
-    """Return physical GPU indices mapped to UUIDs and compute capabilities."""
+def gpu_inventory() -> dict[int, tuple[str, str, str]]:
+    """Return physical GPU indices mapped to UUID, compute capability and current MIG mode."""
     result = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader"],
+        [
+            "nvidia-smi",
+            "--query-gpu=index,uuid,compute_cap,mig.mode.current",
+            "--format=csv,noheader",
+        ],
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
-    available: dict[int, tuple[str, str]] = {}
+    available: dict[int, tuple[str, str, str]] = {}
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
-        index, uuid, capability = (field.strip() for field in line.split(","))
-        available[int(index)] = (uuid, capability)
+        index, uuid, capability, mig_mode = (field.strip() for field in line.split(","))
+        available[int(index)] = (uuid, capability, mig_mode)
     return available
 
 
@@ -115,7 +120,7 @@ class MPSConfig:
             mps_control(_pipe_env(pipe), "get_server_list")
         except (subprocess.SubprocessError, OSError) as error:
             raise RuntimeError(f"Cannot reach NVIDIA MPS at {pipe}: {error}") from error
-        uuids = {index: uuid for index, (uuid, _) in gpu_inventory().items()}
+        uuids = {index: uuid for index, (uuid, _, _) in gpu_inventory().items()}
         # External daemons need no RLinf metadata.
         if (pipe / _GPU_FILE).is_file():
             allowed = set(_read_devices(pipe).values())
@@ -221,9 +226,10 @@ def _selected_devices(gpu_indices: Sequence[int] | None = None) -> dict[str, str
             )
     devices: dict[str, str] = {}
     for idx in selected:
-        uuid, capability = available[idx]
-        if uuid.startswith("MIG-"):
-            raise ValueError("Managed MPS does not support MIG devices")
+        uuid, capability, mig_mode = available[idx]
+        # A physical GPU retains its GPU- UUID even when MIG is enabled.
+        if mig_mode.lower() == "enabled" or uuid.startswith("MIG-"):
+            raise ValueError(f"Managed MPS does not support MIG on GPU {idx}")
         if float(capability) < 7:
             raise ValueError("Managed MPS requires Volta or newer NVIDIA GPUs")
         devices[str(idx)] = uuid
@@ -297,7 +303,10 @@ def start_mps(pipe: Path, devices: dict[str, str], log_dir: Path) -> dict[str, s
                 )
             time.sleep(_MPS_CLIENT_POLL_INTERVAL_S)
     except BaseException:
-        mps_control(env, "quit")
+        try:
+            mps_control(env, "quit")
+        except (subprocess.SubprocessError, OSError) as error:
+            logging.getLogger(__name__).warning("MPS startup cleanup failed: %s", error)
         raise
 
 

@@ -39,7 +39,15 @@ jobs:
           mps=rlinf/scheduler/hardware/accelerators/nvidia_mps.py
           name="ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           settings=$(.venv/bin/python "$mps" start --gpus 0 --name "$name")
-          trap '.venv/bin/python "$mps" stop --name "$name"' EXIT
+          stop_mps() {
+            # Ray workers may take a few seconds to release their CUDA contexts.
+            for attempt in 1 2 3 4 5; do
+              .venv/bin/python "$mps" stop --name "$name" && return 0
+              sleep 1
+            done
+            .venv/bin/python "$mps" stop --name "$name"
+          }
+          trap stop_mps EXIT
           RLINF_TEST_MPS_PIPE=$(echo "$settings" | awk '/pipe_directory:/ {print $2}')
           export RLINF_TEST_MPS_PIPE
           rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
