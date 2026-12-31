@@ -325,6 +325,8 @@ class Pi0RL(EnvIO, Pi0):
                 "art_anchor_noise requires openpi.rl_mode='art', "
                 f"got {rl_cfg.rl_mode!r}."
             )
+        # Keep the rollout choice on the host instead of reading it back per step.
+        chosen = None
         if rl_cfg.joint_logprob or collect_nft or collect_art:
             chosen_per_step = torch.arange(num_steps, device=device)
             denoise_inds = chosen_per_step[None].expand(B, -1).contiguous()
@@ -352,10 +354,9 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         for idx in range(num_steps):
-            selected = idx == int(denoise_inds[0, idx].item())
+            selected = chosen is None or idx == chosen
             method = rl_cfg.noise_method if selected else "flow_ode"
-            t_val = float(timesteps[idx].item())
-            t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
+            t_tensor = timesteps[idx].float().expand(B)
             suffix_act = self.run_suffix(
                 observation, x_t, t_tensor, kv_cache, prefix_mask
             )
@@ -520,12 +521,7 @@ class Pi0RL(EnvIO, Pi0):
         timesteps = rl_sampler.get_timesteps(self.num_steps, x_t.device)
         idx_step = torch.empty(batch_size, device=x_t.device, dtype=torch.long)
         for idx in range(self.num_steps):
-            t_tensor = torch.full(
-                (batch_size,),
-                float(timesteps[idx].item()),
-                device=x_t.device,
-                dtype=torch.float32,
-            )
+            t_tensor = timesteps[idx].float().expand(batch_size)
             suffix_act = self.run_suffix(
                 observation, x_t, t_tensor, kv_cache, prefix_mask
             )
@@ -574,8 +570,6 @@ class Pi0RL(EnvIO, Pi0):
         if nft_state is None:
             return
         mask = nft_state["nft_step_index"] == idx
-        if not mask.any():
-            return
         mask_bc = mask[:, None, None]
         nft_state["nft_xcur"] = torch.where(
             mask_bc, x_t_prev.detach(), nft_state["nft_xcur"]
