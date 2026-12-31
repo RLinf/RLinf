@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Robot-Use session environments (LIBERO, RoboDojo, and future embodiments).
+"""Robot-Use session environments (LIBERO and future embodiments).
 
 All subpackages are auto-discovered into :class:`~rlinf.envs.registry.EnvRegistry`
 using pure stdlib metadata so importing this package never loads ``numpy``,
@@ -36,16 +36,11 @@ if TYPE_CHECKING:
     )
     from rlinf.envs.robot_use.libero.env import LiberoRobotUseEnv
     from rlinf.envs.robot_use.overlay import draw_coord_ruler, encode_rgb_to_png_b64
-    from rlinf.envs.robot_use.robodojo.env import RoboDojoRobotUseEnv
 
 EnvRegistry.discover_subpackages(__path__, __name__)
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LiberoRobotUseEnv": ("rlinf.envs.robot_use.libero.env", "LiberoRobotUseEnv"),
-    "RoboDojoRobotUseEnv": (
-        "rlinf.envs.robot_use.robodojo.env",
-        "RoboDojoRobotUseEnv",
-    ),
     "crop_zoom_region": ("rlinf.envs.robot_use.geometry", "crop_zoom_region"),
     "draw_coord_ruler": ("rlinf.envs.robot_use.overlay", "draw_coord_ruler"),
     "encode_rgb_to_png_b64": ("rlinf.envs.robot_use.overlay", "encode_rgb_to_png_b64"),
@@ -71,7 +66,6 @@ __all__ = [
     "ACTION_TOOLS",
     "QUERY_TOOLS",
     "LiberoRobotUseEnv",
-    "RoboDojoRobotUseEnv",
     "RobotUseEnv",
     "cfg_get",
     "crop_zoom_region",
