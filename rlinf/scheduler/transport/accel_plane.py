@@ -41,8 +41,6 @@ from ..hardware import AcceleratorType, AcceleratorUtil
 from .codec import BinaryFrameCodec
 
 if TYPE_CHECKING:
-    from contextlib import AbstractContextManager
-
     from torch._C._distributed_c10d import Backend as C10dBackend
     from torch._C._distributed_c10d import ProcessGroup, Store, Work
     from torch.distributed.distributed_c10d import Backend
@@ -54,12 +52,6 @@ class _AccelEvent(Protocol):
     """Minimal stream event protocol shared across accelerator runtimes."""
 
     def record(self, stream: Any = None) -> None: ...
-    def synchronize(self) -> None: ...
-
-
-class _AccelStream(Protocol):
-    """Minimal stream protocol shared across accelerator runtimes."""
-
     def synchronize(self) -> None: ...
 
 
@@ -383,38 +375,6 @@ class AccelPlane:
         return None
 
     @classmethod
-    @contextlib.contextmanager
-    def dedicated_stream(cls, device: torch.device) -> Iterator[None]:
-        """Run body on a fresh non-default accelerator stream for ``device`` when supported."""
-        if device.type == "cpu":
-            yield
-            return
-        mod = cls.torch_platform_for(device.type)
-        stream_cls: Callable[..., _AccelStream] | None = (
-            getattr(mod, "Stream", None) if mod is not None else None
-        )
-        stream_ctx: Callable[[_AccelStream], AbstractContextManager[Any]] | None = (
-            getattr(mod, "stream", None) if mod is not None else None
-        )
-        if not callable(stream_cls) or not callable(stream_ctx):
-            yield
-            return
-        stream = stream_cls(device=device)
-        exc_raised = False
-        try:
-            with stream_ctx(stream):
-                yield
-        except BaseException:
-            exc_raised = True
-            raise
-        finally:
-            if exc_raised:
-                with contextlib.suppress(Exception):
-                    stream.synchronize()
-            else:
-                stream.synchronize()
-
-    @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:
         """Trigger accelerator IPC handle reclamation when supported by the runtime."""
         dev_type = (
@@ -532,6 +492,12 @@ class AccelPlane:
             "event_handle": bytes(event_handle),
             "event_sync_required": bool(event_sync_required),
         }
+
+    @classmethod
+    def supports_native_ipc(cls) -> bool:
+        """Return whether the host accelerator supports native tensor IPC handles."""
+        accel_type, _ = cls.detect_host_ccl()
+        return AcceleratorUtil.supports_tensor_ipc(accel_type)
 
     @classmethod
     def _resolve_ipc_device(
@@ -694,6 +660,37 @@ class AccelPlane:
             else:
                 dest = remote_tensor.clone().detach().to(dev)
             return dest
+
+    @classmethod
+    def unpack_ipc_slab(
+        cls,
+        handle: IpcTensorHandle,
+        target_device: torch.device | str | int,
+        slices: Sequence[tuple[int, int, str, Sequence[int]]],
+    ) -> list[torch.Tensor]:
+        """Unpack a coalesced ``uint8`` IPC slab into independent owned tensors.
+
+        Maps the remote IPC handle once, copies each ``(offset, nbytes, dtype_name,
+        shape)`` slice directly into its own allocation on ``target_device``,
+        synchronizes the stream once, and releases the remote handle so returned
+        tensors share no backing storage.
+        """
+        dev = cls._resolve_ipc_device(target_device)
+        with cls.open_ipc_tensor(handle, dev) as remote_slab:
+            outputs: list[torch.Tensor] = []
+            for off, nbytes, dtype_name, shape in slices:
+                dtype = BinaryFrameCodec.wire_name_to_dtype(dtype_name)
+                shape_tuple = tuple(int(d) for d in shape)
+                if nbytes == 0:
+                    outputs.append(torch.empty(shape_tuple, dtype=dtype, device=dev))
+                    continue
+                dst = torch.empty(shape_tuple, dtype=dtype, device=dev)
+                dst.copy_(
+                    remote_slab[off : off + nbytes].view(dtype).reshape(shape_tuple),
+                    non_blocking=True,
+                )
+                outputs.append(dst)
+            return outputs
 
     def __init__(
         self,

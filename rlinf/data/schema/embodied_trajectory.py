@@ -609,9 +609,14 @@ class PipelineOutput(AccumulatorOutput):
                     for batch in batches
                 )
                 for batch in batches:
-                    batch["advantages"] = normalize_from_stats(
-                        batch["advantages"], stats
-                    )
+                    normalized = normalize_from_stats(batch["advantages"], stats)
+                    loss_mask = batch.get("loss_mask")
+                    if loss_mask is not None:
+                        normalized = normalized.masked_fill(
+                            ~loss_mask.to(device=normalized.device, dtype=torch.bool),
+                            0.0,
+                        )
+                    batch["advantages"] = normalized
 
         for actor_rank, batches in batches_by_actor.items():
             for batch in batches:
@@ -654,6 +659,7 @@ class PipelineOutput(AccumulatorOutput):
                 reward_type=algorithm_cfg.reward_type,
                 loss_mask=batch.get("loss_mask"),
                 loss_mask_sum=batch.get("loss_mask_sum"),
+                valid_action_mask=batch.get("valid_action_mask"),
                 normalize_advantages=False,
                 algorithm_cfg=algorithm_cfg,
             )
@@ -959,8 +965,13 @@ class LeRobotEpisodeAccumulator:
             state.previous_observation = LeRobotChunk._slice_env(
                 initial_observation, env_index, self.num_envs
             )
+        expert_executed = (
+            policy_output.trajectory_infos.get("expert_executed")
+            if policy_output is not None
+            else None
+        )
         for step in self._converter.convert(chunk):
-            self._append_step(step)
+            self._append_step(step, expert_executed)
 
     def drain_episodes(self) -> list[list[dict[str, Any]]]:
         """Return completed episodes and clear only the output queue."""
@@ -978,7 +989,9 @@ class LeRobotEpisodeAccumulator:
         self._states = [LeRobotEpisodeState() for _ in range(self.num_envs)]
         self._episodes = []
 
-    def _append_step(self, step: LeRobotStep) -> None:
+    def _append_step(
+        self, step: LeRobotStep, expert_executed: torch.Tensor | None
+    ) -> None:
         """Apply recording controls and advance one environment state."""
         state = self._states[step.env_index]
         observation = state.previous_observation
@@ -1007,6 +1020,8 @@ class LeRobotEpisodeAccumulator:
                 action_dim=self.action_dim,
             )
             if frame is not None:
+                if expert_executed is not None:
+                    frame.expert_executed = bool(expert_executed[step.env_index])
                 state.append(frame)
         if not step.done:
             return

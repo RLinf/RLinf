@@ -22,12 +22,12 @@ Which Guide Should I Read?
    * - New GPU or NPU accelerator backend
      - ``AcceleratorManager`` + ``install.sh --platform``
      - :doc:`Accelerator Backend <new_accelerator>`
-   * - New custom env or sandbox backend
-     - ``Env`` / ``VectorEnv`` / ``Sandbox`` + ``EnvServer``
-     - :doc:`Custom Environments and Sandboxes <env_server>`
-   * - New physics simulator
-     - ``SupportedEnvType`` + ``get_env_cls()``
-     - :doc:`Simulator Env <new_env>`
+   * - New Python task, simulator, or OpenEnv service
+     - ``Env`` / ``VectorEnv`` / ``@register_env``
+     - :doc:`Add an Env <new_env>`
+   * - Custom sandbox backend
+     - ``Sandbox`` + ``SandboxRegistry``
+     - :doc:`Sandbox Backend <new_sandbox>`
    * - New sensor, arm, or physical robot
      - Local part → robot tree → remote placement
      - :doc:`Real-World Hardware <new_robot>`
@@ -70,7 +70,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Advantage & Policy Loss <new_algorithm>`).
+   **No fork needed:** To register a custom env, sandbox, model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :doc:`Add an Env <new_env>` and :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`).
 
 Choose an Extension Area
 ------------------------
@@ -88,7 +88,7 @@ Choose an Extension Area
       :link: envs-robots/index
       :link-type: doc
 
-      Integrate a new physics simulator, bring up new robot hardware, or add a task on a supported robot.
+      Integrate a Python task, simulator, or sandbox backend, bring up new robot hardware, or add a task on a supported robot.
 
    .. grid-item-card:: 3. Add an Agent
       :link: agents/index

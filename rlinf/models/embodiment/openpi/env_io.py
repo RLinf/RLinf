@@ -60,7 +60,7 @@ class EnvIO:
         output_transforms: Sequence,
     ) -> None:
         """Install the default OpenPI input/output transform pipeline."""
-        from rlinf.data.datasets.openpi.transform_fn import compose
+        from rlinf.models.embodiment.openpi.transforms.core import compose
 
         self._input_transform_fn = compose(transforms)
         self._output_transform_fn = compose(output_transforms)
@@ -79,7 +79,7 @@ class EnvIO:
         output_transforms: Sequence,
     ) -> None:
         """Install the transforms one env uses on this shared network."""
-        from rlinf.data.datasets.openpi.transform_fn import compose
+        from rlinf.models.embodiment.openpi.transforms.core import compose
 
         input_fn = compose(transforms)
         output_fn = compose(output_transforms)

@@ -25,6 +25,7 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
+    EvalNoiseSampler,
     build_vla_policy,
     init_vla_parallel_state,
     is_rl_trainable,
@@ -90,6 +91,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         if self.forward_micro_batch_size < 1:
             raise ValueError("forward_micro_batch_size must be positive")
         self.noise_level = float(config.noise_level)
+        self.eval_noise_sampler = EvalNoiseSampler(int(config.get("eval_seed", 0)))
         if self.num_steps < 2 or not self.noise_level > 0:
             raise ValueError("V2 flow-SDE requires num_steps >= 2 and noise_level > 0")
         init_vla_parallel_state()
@@ -321,7 +323,11 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         context = self._prefix(inputs)
         device = inputs["state"].device
         shape = (len(inputs["state"]), self.horizon, self.latent_dim)
-        noise = torch.randn(shape, device=device, dtype=torch.float32)
+        noise = (
+            self.eval_noise_sampler.sample(shape, device)
+            if mode == "eval"
+            else torch.randn(shape, device=device, dtype=torch.float32)
+        )
         sde_steps = None
         if mode == "train":
             sde_steps = torch.randint(self.num_steps, (shape[0],), device=device)

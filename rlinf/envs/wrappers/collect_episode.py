@@ -32,7 +32,8 @@ import numpy as np
 import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
-from rlinf.envs.utils import get_env_attr
+from rlinf.envs.utils import disable_skip_intermediate_renders
+from rlinf.envs.wrappers.spec import WrapperContext, cfg_get
 from rlinf.utils.logging import get_logger
 
 #: Per-episode stores CollectEpisode writes, each into its own subdirectory.
@@ -178,7 +179,7 @@ class CollectEpisode(gym.Wrapper):
         env: gym.Env,
         save_dir: str,
         rank: int = 0,
-        num_envs: int = 1,
+        num_envs: int | None = None,
         show_goal_site: bool = True,
         export_format: str = "pickle_episode",
         robot_type: str = "panda",
@@ -192,6 +193,14 @@ class CollectEpisode(gym.Wrapper):
             super().__init__(env)
         else:
             self.env = env
+        # Episode collection records every control step's observation, even when
+        # CollectEpisode wraps a base env directly without data_collection.enabled.
+        disable_skip_intermediate_renders(self.env)
+
+        resolved_num_envs = (
+            int(num_envs) if num_envs is not None else int(getattr(env, "num_envs", 1))
+        )
+        num_envs = resolved_num_envs
 
         (export_format,) = resolve_export_formats(export_format)
         if export_format not in EPISODE_FORMATS:
@@ -281,6 +290,40 @@ class CollectEpisode(gym.Wrapper):
 
         os.makedirs(self.save_dir, exist_ok=True)
         atexit.register(self._finalize_on_exit)
+
+    @classmethod
+    def from_cfg(
+        cls,
+        env: gym.Env,
+        data_collection: Any,
+        *,
+        rank: int | None = None,
+        wrapper_ctx: WrapperContext | None = None,
+    ) -> "CollectEpisode":
+        """Construct :class:`CollectEpisode` from a ``data_collection`` config block."""
+        resolved_rank = (
+            int(rank)
+            if rank is not None
+            else (wrapper_ctx.rank if wrapper_ctx is not None else 0)
+        )
+        resolved_num_envs = (
+            wrapper_ctx.num_envs
+            if wrapper_ctx is not None
+            else int(getattr(env, "num_envs", 1))
+        )
+        return cls(
+            env,
+            save_dir=cfg_get(data_collection, "save_dir"),
+            rank=resolved_rank,
+            num_envs=resolved_num_envs,
+            export_format=cfg_get(data_collection, "export_format", "pickle_episode"),
+            robot_type=cfg_get(data_collection, "robot_type", "panda"),
+            fps=cfg_get(data_collection, "fps", 10),
+            only_success=cfg_get(data_collection, "only_success", False),
+            finalize_interval=cfg_get(data_collection, "finalize_interval", 100),
+            resume=bool(cfg_get(data_collection, "resume", False)),
+            streaming=bool(cfg_get(data_collection, "streaming", False)),
+        )
 
     @property
     def preexisting_episode_count(self) -> int:
@@ -389,6 +432,7 @@ class CollectEpisode(gym.Wrapper):
         )
         chunk_end = None
         record_rewards, record_term, record_trunc = rewards, terminations, truncations
+        record_step_indices: np.ndarray | None = None
         if mask is not None and (
             mask.ndim != 2
             or mask.shape[0] != self.num_envs
@@ -399,26 +443,31 @@ class CollectEpisode(gym.Wrapper):
                 f"{self.num_envs} envs and {len(observations)} observations, got {mask.shape}"
             )
         if mask is not None:
-            last_step = mask.sum(axis=1) - 1
+            mask = np.asarray(mask, dtype=bool)
+            term_np = self._to_numpy(terminations).reshape(self.num_envs, -1)
+            trunc_np = self._to_numpy(truncations).reshape(self.num_envs, -1)
             if len(observations) == 1 and mask.shape[1] > 1:
+                last_step = np.clip(mask.sum(axis=1) - 1, 0, mask.shape[1] - 1)
                 rows = np.arange(self.num_envs)
                 chunk_actions = chunk_actions[rows, last_step][:, None]
-                record_rewards = rewards[rows, last_step][:, None]
-                ending = mask[:, :1]
+                rewards_np = self._to_numpy(rewards)
+                record_rewards = (
+                    np.where(mask, rewards_np, 0)
+                    .sum(axis=1, keepdims=True)
+                    .astype(rewards_np.dtype, copy=False)
+                )
+                record_term = (mask & term_np).any(axis=1, keepdims=True)
+                record_trunc = (mask & trunc_np).any(axis=1, keepdims=True)
+                record_step_indices = last_step
             else:
-                ending = np.arange(len(observations)) == last_step[:, None]
-            record_term = ending & self._to_numpy(terminations).reshape(
-                self.num_envs, -1
-            ).any(axis=1, keepdims=True)
-            record_trunc = ending & self._to_numpy(truncations).reshape(
-                self.num_envs, -1
-            ).any(axis=1, keepdims=True)
-            if get_env_attr(self.env, "rewards_at_chunk_end", False):
-                record_rewards = np.where(ending, self._to_numpy(rewards)[:, -1:], 0)
+                record_term = mask & term_np
+                record_trunc = mask & trunc_np
             chunk_end = (observations[-1], end_info)
 
         def step_values(batch, index):
-            return batch[:, index] if getattr(batch, "ndim", 1) > 1 else batch
+            if isinstance(batch, (np.ndarray, torch.Tensor)) and batch.ndim > 1:
+                return batch[:, index]
+            return batch
 
         for step_idx, step_obs in enumerate(observations):
             step_term = step_values(record_term, step_idx)
@@ -435,7 +484,11 @@ class CollectEpisode(gym.Wrapper):
                 infos[step_idx],
                 valid=valid,
                 chunk_end=chunk_end,
-                step_index=step_idx if chunk_end is not None else -1,
+                step_index=(
+                    record_step_indices
+                    if record_step_indices is not None
+                    else (step_idx if chunk_end is not None else -1)
+                ),
             )
             self._maybe_flush(step_term, step_trunc, valid=valid)
 
@@ -586,10 +639,15 @@ class CollectEpisode(gym.Wrapper):
                 if "intervene_action" in env_info:
                     flags = self._to_numpy(env_info["intervene_flag"]).reshape(-1)
                     if flags.size > 1:
+                        env_step_index = (
+                            int(step_index[env_idx])
+                            if isinstance(step_index, np.ndarray)
+                            else step_index
+                        )
                         env_info["intervene_action"] = env_info[
                             "intervene_action"
-                        ].reshape(flags.size, -1)[step_index]
-                        env_info["intervene_flag"] = flags[step_index]
+                        ].reshape(flags.size, -1)[env_step_index]
+                        env_info["intervene_flag"] = flags[env_step_index]
             else:
                 env_obs = self._slice_copy(obs, env_idx)
                 env_info = self._slice_copy(info, env_idx)

@@ -12,23 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
-from typing import Optional, Union
+import functools
+from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from rlinf.envs.env import ActionContext
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.robocasa.utils import (
     OBS_KEY_CAMERA_NAME_MAPPING,
     OBS_KEY_ROBOCASA_IMAGE_MAPPING,
+    RobocasaWorkerEnv,
     get_image_space,
 )
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
+    resolve_skip_intermediate_renders,
+    restore_camera_rendering,
     to_tensor,
 )
+from rlinf.envs.vector_env import BatchVectorEnv
 
 
 class RobocasaEnv(gym.Env):
@@ -70,6 +76,7 @@ class RobocasaEnv(gym.Env):
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
 
         self.video_cfg = cfg.video_cfg
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
 
     @property
     def camera_names(self):
@@ -121,8 +128,20 @@ class RobocasaEnv(gym.Env):
         # Create environment factory functions for subprocess isolation
         env_fns = self.get_env_fns()
 
-        # Use subprocess vector environment to avoid OpenGL context sharing
-        self.env = RobocasaSubprocEnv(env_fns)
+        # Use subprocess isolation to avoid OpenGL context sharing
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        self.env = BatchVectorEnv(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
+        )
 
     def get_env_fns(self):
         """Create environment factory functions for each parallel environment."""
@@ -134,6 +153,7 @@ class RobocasaEnv(gym.Env):
             env_seed = self.env_seeds[env_id]
 
             # Convert OmegaConf configs to standard Python types
+            camera_names = list(self.camera_names)
             camera_widths = self.cfg.init_params.camera_widths
             camera_heights = self.cfg.init_params.camera_heights
             robot_name = self.cfg.robot_name
@@ -141,11 +161,13 @@ class RobocasaEnv(gym.Env):
             def env_fn(
                 task=task_name,
                 seed=env_seed,
+                cameras=camera_names,
                 width=camera_widths,
                 height=camera_heights,
                 robot=robot_name,
             ):
                 """Factory function to create a robosuite environment in subprocess."""
+                import robocasa  # noqa: F401 Robocasa must be imported to register envs
                 import robosuite
                 from robosuite.controllers import load_composite_controller_config
 
@@ -158,7 +180,7 @@ class RobocasaEnv(gym.Env):
                     env_name=task,
                     robots=robot,
                     controller_configs=controller_config,
-                    camera_names=self.camera_names,
+                    camera_names=cameras,
                     camera_widths=width,
                     camera_heights=height,
                     has_renderer=False,
@@ -351,16 +373,16 @@ class RobocasaEnv(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        # Reset using vectorized environment (subprocess isolation avoids OpenGL issues)
-        # Use libero's SubprocVectorEnv reset interface
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         obs = self._wrap_obs(raw_obs, info_list)
         self._reset_metrics(env_idx)
         infos = {}
         return obs, infos
 
-    def step(self, actions=None, auto_reset=True):
+    def step(self, actions=None, auto_reset=True, _skip_obs_wrap: bool = False):
         if actions is None:
             assert self._is_start, "Actions must be provided after the first reset."
         if self.is_start:
@@ -383,9 +405,10 @@ class RobocasaEnv(gym.Env):
 
         self._elapsed_steps += 1
 
-        # Use vectorized environment step (subprocess isolation avoids OpenGL issues)
         # Robosuite returns 4 values: (obs, reward, done, info)
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
+        step_results = self.env.call("step", per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         infos = list_of_dict_to_dict_of_list(info_lists)
 
         # Extract success from infos
@@ -393,7 +416,7 @@ class RobocasaEnv(gym.Env):
             [info.get("success", False) for info in info_lists]
         ).astype(bool)
         truncations = self._elapsed_steps >= self.cfg.max_episode_steps
-        obs = self._wrap_obs(raw_obs, info_lists)
+        obs = None if _skip_obs_wrap else self._wrap_obs(raw_obs, info_lists)
 
         step_reward = self._calc_step_reward(terminations)
 
@@ -425,17 +448,38 @@ class RobocasaEnv(gym.Env):
 
         raw_chunk_terminations = []
         raw_chunk_truncations = []
-        for i in range(chunk_size):
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
-            obs_list.append(extracted_obs)
-            infos_list.append(infos)
+        rendering_disabled = False
+        try:
+            for i in range(chunk_size):
+                skip_this_step = (
+                    self.skip_intermediate_renders
+                    and (i < chunk_size - 1)
+                    and not self.is_start
+                )
+                if skip_this_step and not rendering_disabled:
+                    self.env.set_camera_rendering(False)
+                    rendering_disabled = True
+                elif not skip_this_step and rendering_disabled:
+                    self.env.set_camera_rendering(True)
+                    rendering_disabled = False
 
-            chunk_rewards.append(step_reward)
-            raw_chunk_terminations.append(terminations)
-            raw_chunk_truncations.append(truncations)
+                actions = chunk_actions[:, i]
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(
+                        actions,
+                        auto_reset=False,
+                        _skip_obs_wrap=skip_this_step,
+                    )
+                )
+                obs_list.append(extracted_obs)
+                infos_list.append(infos)
+
+                chunk_rewards.append(step_reward)
+                raw_chunk_terminations.append(terminations)
+                raw_chunk_truncations.append(truncations)
+        finally:
+            if rendering_disabled:
+                restore_camera_rendering(self.env)
 
         chunk_rewards = torch.stack(chunk_rewards, dim=1)  # [num_envs, chunk_steps]
         raw_chunk_terminations = torch.stack(
@@ -498,3 +542,32 @@ class RobocasaEnv(gym.Env):
         """Close all environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Prepare actions for legacy RoboCasa mobile-manipulation envs."""
+        from rlinf.envs.sim.robocasa.utils import (
+            ROBOCASA_ALL_ACTION_DIM,
+            ROBOCASA_DEFAULT_ACTION,
+            get_action_ids,
+            get_action_space,
+        )
+
+        raw = context.to_numpy(raw_chunk_actions)
+        assert context.action_dim <= ROBOCASA_ALL_ACTION_DIM, (
+            f"Requested action_dim ({context.action_dim}) exceeds max dimension "
+            f"({ROBOCASA_ALL_ACTION_DIM})."
+        )
+        valid_chunk_actions = raw[..., : context.action_dim]
+        chunk_actions = np.full(
+            shape=valid_chunk_actions.shape[:-1] + (ROBOCASA_ALL_ACTION_DIM,),
+            fill_value=ROBOCASA_DEFAULT_ACTION,
+            dtype=valid_chunk_actions.dtype,
+        )
+        all_action_ids = get_action_ids(get_action_space(context.policy))
+        assert len(all_action_ids) == context.action_dim, (
+            f"Mismatch between action_space ids length ({len(all_action_ids)}) and "
+            f"provided action_dim ({context.action_dim})."
+        )
+        chunk_actions[..., all_action_ids] = valid_chunk_actions
+        return chunk_actions

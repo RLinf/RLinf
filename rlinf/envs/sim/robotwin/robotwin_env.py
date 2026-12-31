@@ -25,10 +25,13 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 from PIL import Image
 
+from rlinf.envs.process import ProcessConfig
 from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
     partition_success_seeds,
+    resolve_skip_intermediate_renders,
+    scatter_at_last_valid_step,
     valid_action_mask_from_counts,
 )
 
@@ -93,9 +96,33 @@ def install_camera_near_plane(camera_cls: type) -> None:
     camera_cls._rlinf_camera_near_installed = True
 
 
-class RoboTwinEnv(gym.Env):
-    rewards_at_chunk_end = True
+def install_software_shader_fallback(sapien_render_module) -> None:
+    """Redirect SAPIEN ray tracing to rasterization on software Vulkan.
 
+    RoboTwin unconditionally calls ``sapien.render.set_camera_shader_dir("rt")``
+    during scene setup. Software Vulkan ICDs such as Mesa lavapipe do not
+    expose ray-tracing extensions and segfault inside ``svulkan2`` when ``"rt"``
+    is active. The hook stays in memory so the RoboTwin checkout remains
+    untouched and is idempotent across repeated calls.
+
+    Args:
+        sapien_render_module: SAPIEN's ``sapien.render`` module.
+    """
+    if getattr(sapien_render_module, "_rlinf_software_shader_installed", False):
+        return
+    set_camera_shader_dir = sapien_render_module.set_camera_shader_dir
+
+    @functools.wraps(set_camera_shader_dir)
+    def set_camera_shader_dir_safe(shader_dir: str, *args, **kwargs):
+        if shader_dir == "rt":
+            shader_dir = "default"
+        return set_camera_shader_dir(shader_dir, *args, **kwargs)
+
+    sapien_render_module.set_camera_shader_dir = set_camera_shader_dir_safe
+    sapien_render_module._rlinf_software_shader_installed = True
+
+
+class RoboTwinEnv(gym.Env):
     def __init__(
         self,
         cfg,
@@ -125,9 +152,7 @@ class RoboTwinEnv(gym.Env):
 
         self.cfg = cfg
         self.record_metrics = record_metrics
-        self.skip_intermediate_renders = bool(
-            cfg.get("skip_intermediate_renders", True)
-        )
+        self.skip_intermediate_renders = resolve_skip_intermediate_renders(cfg)
         self._is_start = True
         self._reset_count = 0
 
@@ -150,6 +175,26 @@ class RoboTwinEnv(gym.Env):
     def _init_env(self):
         mp.set_start_method("spawn", force=True)
         os.environ["ASSETS_PATH"] = self.cfg.assets_path
+        _, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
+        applied = ProcessConfig.apply_software_render_env(
+            "vulkan",
+            total_local_workers=total_local_workers,
+        )
+        vulkan_icd = (
+            applied.get("VK_ICD_FILENAMES")
+            or os.environ.get("VK_ICD_FILENAMES")
+            or os.environ.get("VK_DRIVER_FILES")
+            or ""
+        )
+        if "lvp_icd" in vulkan_icd:
+            import sapien.render as sapien_render
+
+            install_software_shader_fallback(sapien_render)
 
         from envs.camera import Camera
         from robotwin.envs.vector_env import VectorEnv
@@ -292,27 +337,17 @@ class RoboTwinEnv(gym.Env):
         else:
             return reward
 
-    def _cal_chunk_rewards(self, step_reward, chunk_step, terminations, infos):
-        n_steps_to_run = np.array(
-            [[0] for i in range(self.num_envs)]
-        )  # infos.get("n_steps_to_run", np.array([[0] for i in range(self.num_envs)]))
-
-        n_steps_to_run = torch.as_tensor(
-            np.array(n_steps_to_run).reshape(-1), device=self.device
+    def _cal_chunk_rewards(
+        self, step_reward, chunk_step, terminations, executed_action_count=None
+    ):
+        terminal_rewards = torch.where(
+            terminations.to(device=self.device, dtype=torch.bool),
+            step_reward.to(device=self.device, dtype=torch.float32),
+            torch.zeros(self.num_envs, device=self.device, dtype=torch.float32),
         )
-        chunk_rewards = torch.zeros(self.num_envs, chunk_step, device=self.device)
-        for env_id in range(self.num_envs):
-            steps_left = n_steps_to_run[env_id]
-            reward = step_reward[env_id]
-            start_idx = chunk_step - steps_left - 1
-
-            if terminations[env_id] and start_idx > 0:
-                if self.use_rel_reward:
-                    chunk_rewards[env_id, start_idx] = reward
-                else:
-                    chunk_rewards[env_id, start_idx:] = reward
-
-        return chunk_rewards
+        return scatter_at_last_valid_step(
+            terminal_rewards, chunk_step, counts=executed_action_count
+        )
 
     def reset(
         self,
@@ -363,21 +398,36 @@ class RoboTwinEnv(gym.Env):
 
         if isinstance(terminations, list):
             terminations = torch.as_tensor(
-                np.array(terminations).reshape(-1), device=self.device
+                np.array(terminations).reshape(-1),
+                dtype=torch.bool,
+                device=self.device,
             )
+        else:
+            terminations = torch.as_tensor(
+                terminations, dtype=torch.bool, device=self.device
+            ).reshape(-1)
         if isinstance(truncations, list):
             truncations = torch.as_tensor(
-                np.array(truncations).reshape(-1), device=self.device
+                np.array(truncations).reshape(-1),
+                dtype=torch.bool,
+                device=self.device,
             )
+        else:
+            truncations = torch.as_tensor(
+                truncations, dtype=torch.bool, device=self.device
+            ).reshape(-1)
 
         if self.use_custom_reward:
             step_reward = self._calc_step_reward(terminations)
+        elif isinstance(step_reward, list):
+            step_reward = torch.as_tensor(
+                np.array(step_reward, dtype=np.float32).reshape(-1),
+                device=self.device,
+            )
         else:
-            if isinstance(step_reward, list):
-                step_reward = torch.as_tensor(
-                    np.array(step_reward, dtype=np.float32).reshape(-1),
-                    device=self.device,
-                )
+            step_reward = torch.as_tensor(
+                step_reward, dtype=torch.float32, device=self.device
+            ).reshape(-1)
 
         self._elapsed_steps += actions.shape[1]
         truncated = self._elapsed_steps >= self.cfg.max_episode_steps
@@ -405,7 +455,6 @@ class RoboTwinEnv(gym.Env):
             chunk_actions = chunk_actions.cpu().numpy()
 
         # chunk_actions: [num_envs, chunk_step, action_dim]
-        num_envs = chunk_actions.shape[0]
         chunk_step = chunk_actions.shape[1]
         obs_list = []
         infos_list = []
@@ -432,27 +481,69 @@ class RoboTwinEnv(gym.Env):
             executed_action_count = infos.pop("executed_action_count", None)
         if isinstance(terminations, list):
             terminations = torch.as_tensor(
-                np.array(terminations).reshape(-1), device=self.device
+                np.array(terminations).reshape(-1),
+                dtype=torch.bool,
+                device=self.device,
             )
+        else:
+            terminations = torch.as_tensor(
+                terminations, dtype=torch.bool, device=self.device
+            ).reshape(-1)
         if isinstance(truncations, list):
             truncations = torch.as_tensor(
-                np.array(truncations).reshape(-1), device=self.device
+                np.array(truncations).reshape(-1),
+                dtype=torch.bool,
+                device=self.device,
             )
+        else:
+            truncations = torch.as_tensor(
+                truncations, dtype=torch.bool, device=self.device
+            ).reshape(-1)
 
         if self.use_custom_reward:
             step_reward = self._calc_step_reward(terminations)
+        elif isinstance(step_reward, list):
+            step_reward = torch.as_tensor(
+                np.array(step_reward, dtype=np.float32).reshape(-1),
+                device=self.device,
+            )
         else:
-            if isinstance(step_reward, list):
-                step_reward = torch.as_tensor(
-                    np.array(step_reward, dtype=np.float32).reshape(-1),
+            step_reward = torch.as_tensor(
+                step_reward, dtype=torch.float32, device=self.device
+            ).reshape(-1)
+
+        placement_counts: torch.Tensor | None = None
+        if executed_action_count is not None:
+            executed_counts = (
+                torch.as_tensor(
+                    np.asarray(executed_action_count),
+                    dtype=torch.long,
                     device=self.device,
                 )
-
+                .reshape(self.num_envs)
+                .clamp(min=0, max=chunk_step)
+            )
+            if self.ignore_terminations:
+                full_chunk = torch.full(
+                    (self.num_envs,),
+                    chunk_step,
+                    dtype=torch.long,
+                    device=self.device,
+                )
+                placement_counts = torch.where(truncations, executed_counts, full_chunk)
+            else:
+                placement_counts = executed_counts
         chunk_rewards = self._cal_chunk_rewards(
-            step_reward, chunk_step, terminations, infos
+            step_reward, chunk_step, terminations, placement_counts
         )
 
-        self._elapsed_steps += chunk_actions.shape[1]
+        if placement_counts is not None:
+            self._elapsed_steps += placement_counts.to(
+                dtype=self._elapsed_steps.dtype,
+                device=self._elapsed_steps.device,
+            )
+        else:
+            self._elapsed_steps += chunk_actions.shape[1]
         truncated = self._elapsed_steps >= self.cfg.max_episode_steps
         if truncated.any():
             truncations = torch.logical_or(truncated, truncations)
@@ -464,6 +555,8 @@ class RoboTwinEnv(gym.Env):
             if self.record_metrics:
                 if "success" in infos:
                     infos["episode"]["success_at_end"] = infos["success"].clone()
+        else:
+            truncations = truncations & ~terminations
 
         past_dones = torch.logical_or(terminations, truncations)
         if past_dones.any() and self.auto_reset:
@@ -471,15 +564,16 @@ class RoboTwinEnv(gym.Env):
                 past_dones, obs_list[-1], infos_list[-1]
             )
 
-        chunk_terminations = torch.zeros((num_envs, chunk_step), dtype=bool)
-        chunk_terminations[:, -1] = terminations
+        chunk_terminations = scatter_at_last_valid_step(
+            terminations.to(dtype=torch.bool), chunk_step, counts=placement_counts
+        )
+        chunk_truncations = scatter_at_last_valid_step(
+            truncations.to(dtype=torch.bool), chunk_step, counts=placement_counts
+        )
 
-        chunk_truncations = torch.zeros((num_envs, chunk_step), dtype=bool)
-        chunk_truncations[:, -1] = truncations
-
-        if executed_action_count is not None and not self.cfg.get("is_eval", False):
+        if placement_counts is not None:
             infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
-                executed_action_count, chunk_step
+                placement_counts, chunk_step
             )
 
         return (

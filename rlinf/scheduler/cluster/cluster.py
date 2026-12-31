@@ -138,8 +138,6 @@ class Cluster:
     TIMEOUT_WARN_TIME = 3600000
     COLLECTIVE_RETRY_WARN_INTERVAL_S = 5.0
     MANAGER_CALL_TIMEOUT_S = 10.0
-    GROUP_MEMBERSHIP_WAIT_TIMEOUT_S = 120.0
-    GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S = 30.0
     DEFAULT_SYS_ENV_VAR = {
         ClusterEnvVar.CATCH_FAILURE: "0",
         ClusterEnvVar.LOG_LEVEL: "INFO",
@@ -365,18 +363,17 @@ class Cluster:
             ),
             runtime_env,
         )
-        return (
-            ray.remote(manager_cls)
-            .options(
-                name=manager_cls.MANAGER_NAME,
-                runtime_env=combined_runtime_env,
-                scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
-                    node_id=manager_node.ray_id,
-                    soft=False,
-                ),
-            )
-            .remote(*args)
-        )
+        actor_options: dict[str, Any] = {
+            "name": manager_cls.MANAGER_NAME,
+            "runtime_env": combined_runtime_env,
+            "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                node_id=manager_node.ray_id,
+                soft=False,
+            ),
+        }
+        if manager_cls.MAX_CONCURRENCY is not None:
+            actor_options["max_concurrency"] = manager_cls.MAX_CONCURRENCY
+        return ray.remote(manager_cls).options(**actor_options).remote(*args)
 
     def _init_and_launch_managers(
         self,
@@ -1019,6 +1016,8 @@ class Cluster:
             for key, value in merged_env_vars.items()
             if key in explicit_env_keys or node.default_env_vars.get(key) != value
         }
+        if self._cluster_cfg is not None and self._cluster_cfg.mps is not None:
+            runtime_env_vars.update(self._cluster_cfg.mps.worker_env(env_vars))
         runtime_env_worker = Cluster._combine_ray_runtime_env(
             Cluster._job_code_sync_fragment_for_child_runtime_env(
                 self._ray_code_sync_fragment

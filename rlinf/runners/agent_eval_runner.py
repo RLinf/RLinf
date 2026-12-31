@@ -21,6 +21,7 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from rlinf.runners.agent_runner import RunnerEnvServer
 from rlinf.runners.reasoning_eval_runner import ReasoningEvalRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -99,6 +100,16 @@ class AgentEvalRunner(ReasoningEvalRunner):
                 self.tool_name_map[tool_name] = worker.worker_group_name
 
         self.tool_output_channel = Channel.create("ToolOutput")
+        self._env_server = RunnerEnvServer(
+            self.cfg, split="eval", placement=self.component_placement
+        )
+
+    def init_workers(self) -> None:
+        try:
+            super().init_workers()
+        except BaseException:
+            self._env_server.stop()
+            raise
 
     def _stop_rollouts(self):
         """Stop the main and solid rollout engines after evaluation finishes."""
@@ -123,14 +134,20 @@ class AgentEvalRunner(ReasoningEvalRunner):
 
         for rollout_handle in rollout_handles:
             rollout_handle.wait()
-        self.agent_loop.init_worker(
-            self.generate_input_channel,
-            self.generate_output_channel,
-            self.tool_channel_info_map,
-            self.tool_name_map,
-            self.tool_output_channel,
-            self.solid_generate_input_channels,
-        ).wait()
+        env_endpoint = self._env_server.start()
+        try:
+            self.agent_loop.init_worker(
+                self.generate_input_channel,
+                self.generate_output_channel,
+                self.tool_channel_info_map,
+                self.tool_name_map,
+                self.tool_output_channel,
+                self.solid_generate_input_channels,
+                env_endpoint=env_endpoint,
+            ).wait()
+        except BaseException:
+            self._env_server.stop()
+            raise
 
     def run(self):
         """Run evaluation on validation dataset.
@@ -140,29 +157,30 @@ class AgentEvalRunner(ReasoningEvalRunner):
         2. Aggregates all results after all batches complete
         3. Saves results to files
         """
-        context = self.pre_process()
-
-        # Initialize progress bar
-        eval_pbar = tqdm(
-            total=len(self.val_dataloader) * self.total_batch_size,
-            desc="Evaluation",
-            ncols=100,
-        )
-
-        # Start rollout server and tool workers
-        self.run_timer.start_time()
-        self.rollout.rollout_serverless(
-            self.generate_input_channel, self.generate_output_channel
-        )
-        for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
-            solid_rollout.rollout_serverless(
-                self.solid_generate_input_channels[solid_rollout_name],
-                self.generate_output_channel,
-            )
-        for tool_worker in self.tool_workers:
-            tool_worker.start_server()
-
+        eval_pbar = None
         try:
+            context = self.pre_process()
+
+            # Initialize progress bar
+            eval_pbar = tqdm(
+                total=len(self.val_dataloader) * self.total_batch_size,
+                desc="Evaluation",
+                ncols=100,
+            )
+
+            # Start rollout server and tool workers
+            self.run_timer.start_time()
+            self.rollout.rollout_serverless(
+                self.generate_input_channel, self.generate_output_channel
+            )
+            for solid_rollout_name, solid_rollout in self.solid_rollouts.items():
+                solid_rollout.rollout_serverless(
+                    self.solid_generate_input_channels[solid_rollout_name],
+                    self.generate_output_channel,
+                )
+            for tool_worker in self.tool_workers:
+                tool_worker.start_server()
+
             # Process validation batches
             for batch_idx, batch in enumerate(self.val_dataloader):
                 logging.info(
@@ -215,10 +233,19 @@ class AgentEvalRunner(ReasoningEvalRunner):
 
             self._stop_rollouts()
         finally:
+            if self._env_server.endpoint is not None:
+                try:
+                    self.agent_loop.aclose_env_clients().wait()
+                except Exception as exc:
+                    logging.warning(
+                        f"Failed closing agent loop EnvClient pools: {exc!r}"
+                    )
+            self._env_server.stop()
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
+            if eval_pbar is not None:
+                eval_pbar.close()
 
-        eval_pbar.close()
         self.post_process(context)
 
         self.metric_logger.finish()
