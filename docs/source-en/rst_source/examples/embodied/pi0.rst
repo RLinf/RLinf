@@ -534,6 +534,37 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    - PEFT LoRA is not supported on RLinf's PyTorch ``Pi0`` backbone; set ``actor.model.openpi.train_expert_only: True`` to freeze the VLM instead.
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
 
+   **Optional FP32 master parameters**
+
+   With ``actor.model.precision: null``, OpenPI keeps some parameters in BF16.
+   At small learning rates, AdamW updates can round back to the same BF16 value.
+   To accumulate these updates in FP32 and keep the model's forward dtype,
+   use FSDP1 with ``no_shard`` for Pi0 and enable FP32 master parameters in your experiment YAML.
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          precision: null
+          is_lora: False
+        optim:
+          use_fp32_master_params: True
+        fsdp_config:
+          strategy: fsdp
+          sharding_strategy: no_shard
+          use_orig_params: True
+
+   The optimizer uses eight extra bytes per trainable BF16 parameter compared
+   with native BF16 AdamW. Frozen parameters stay frozen, including the VLM
+   when ``actor.model.openpi.train_expert_only: True``. Check the learning rate
+   and noise level because retaining small updates changes training dynamics.
+
+   To resume training, keep the same optimizer setting and point
+   ``runner.resume_dir`` at the :doc:`training checkpoint <../../guides/resume>`.
+   Native BF16 AdamW checkpoints lack the FP32 master weights. To switch,
+   set ``runner.ckpt_path`` to the exported ``actor/model_state_dict/full_weights.pt``
+   and leave ``runner.resume_dir`` unset to start with a fresh optimizer.
+
    **Minimum test case and OOM tuning**
 
    ``libero_spatial_ppo_openpi_quickstart.yaml`` reduces ``env.train.rollout_epoch`` (8 → 2), ``env.train.total_num_envs`` (64 → 32), ``actor.micro_batch_size`` (128 → 64), ``actor.global_batch_size`` (2048 → 256), and ``actor.optim.lr`` (5e-6 → 1e-6), and enables offload on actor and rollout. On 4 H100 GPUs it matches the standard config at the same wall-clock time:

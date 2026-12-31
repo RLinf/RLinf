@@ -531,6 +531,27 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
    - RLinf 原生 PyTorch ``Pi0`` 主干暂不支持 PEFT LoRA；如需冻结 VLM，请设置 ``actor.model.openpi.train_expert_only: True``。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
+   **可选的 FP32 master 参数**
+
+   设置 ``actor.model.precision: null`` 时，OpenPI 会保留部分参数的 BF16 类型。学习率较小时，AdamW 更新后的权重可能舍入回原值。要用 FP32 累积这些微小更新并保留原有的前向计算精度，请在 Pi0 实验配置中使用 FSDP1 的 ``no_shard`` 模式，并启用 FP32 master 参数。
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          precision: null
+          is_lora: False
+        optim:
+          use_fp32_master_params: True
+        fsdp_config:
+          strategy: fsdp
+          sharding_strategy: no_shard
+          use_orig_params: True
+
+   与原生 BF16 AdamW 相比，优化器为每个可训练的 BF16 参数多存储 8 字节。原先冻结的参数仍保持冻结，例如设置 ``actor.model.openpi.train_expert_only: True`` 时的 VLM。累积微小更新会影响训练过程，建议重新检查学习率和噪声水平。
+
+   要恢复训练，请保持优化器设置一致，并将 ``runner.resume_dir`` 指向 :doc:`训练 checkpoint <../../guides/resume>`。原生 BF16 AdamW 的 checkpoint 不含 FP32 master 权重。要切换优化器，请将 ``runner.ckpt_path`` 设为导出的 ``actor/model_state_dict/full_weights.pt`` 文件路径，留空 ``runner.resume_dir``，用加载的模型权重重新初始化优化器。
+
    **最小测试配置与 OOM 排查**
 
    ``libero_spatial_ppo_openpi_quickstart.yaml`` 下调了 ``env.train.rollout_epoch``\ （8 → 2）、``env.train.total_num_envs``\ （64 → 32）、``actor.micro_batch_size``\ （128 → 64）、``actor.global_batch_size``\ （2048 → 256）和 ``actor.optim.lr``\ （5e-6 → 1e-6），并开启 actor 与 rollout 的 offload。在 4 张 H100 上，同等墙钟时间内的收敛效果与标准配置接近：
