@@ -4,7 +4,7 @@
 
 用 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) 在 5 个仿真器中训练 **65 步**，得到 Stage 1 checkpoint。之后可以评测模型，也可以[续训到第 200 步](#stage-2)。
 
-只想试用模型，可以用[已发布的权重](https://huggingface.co/RLinf/RUA-R1)在 [LIBERO 上试跑两个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始)，无需准备训练数据。
+使用[已发布的权重](https://huggingface.co/RLinf/RUA-R1)可直接[在 LIBERO 上试跑两个回合](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#快速开始)，无需准备训练数据。
 
 | 开始前 | 需要准备什么 |
 | --- | --- |
@@ -30,14 +30,14 @@ bash examples/agent/rpent/install_rua_r1.sh
 
 ## 2. 准备训练数据
 
-在仿真机上按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#安装仿真器) 安装 5 个仿真器、SAM 3 并生成绘画参考图。回到训练终端，运行[数据脚本](prepare_rua_r1.sh)。
+在仿真机上按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#安装仿真器)安装 5 个仿真器和 SAM 3，生成绘画参考图。回到第 1 步的训练终端，运行[数据脚本](prepare_rua_r1.sh)。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/prepare_rua_r1.sh stage1
 ```
 
-检查 `$RPENT_ROOT/data` 下的 5 份训练数据。脚本按论文表 8 校验场景数。
+脚本将 5 份训练数据写入 `$RPENT_ROOT/data`，并按论文表 8 校验场景数。
 
 | Stage 1 仿真器 | 任务数 | 场景数 |
 | --- | ---: | ---: |
@@ -54,7 +54,7 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage1
 
 ### 启动 Ray
 
-在每台训练机另开终端，先启动头节点（0 号），再启动其余节点。每台机器输入相同的头节点 IP，编号从 0 到 15，不能重复。多网卡机器先按[多机指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/multi_node.html) 设置 `RLINF_COMM_NET_DEVICES`。
+先在 0 号训练节点启动 Ray，再启动其余 15 个节点。各节点使用同一个头节点 IP 和唯一的编号（0–15）。多网卡机器需提前按[多机指南](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/multi_node.html)设置 `RLINF_COMM_NET_DEVICES`。
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -73,7 +73,7 @@ fi
 
 ## 4. 训练与评测
 
-在 0 号节点运行 `ray status`，确认有 16 台训练机、128 张 GPU。数据脚本生成 7,650 个场景、仿真服务检查输出 5 行结果后，就可以启动 [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml)。
+5 个仿真器就绪后，在 0 号节点上用启动 Ray 的终端运行 `ray status`。确认集群有 16 个节点和 128 张 GPU 后启动 [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml)。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -82,10 +82,10 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf 每 13 步保存一次 checkpoint。第 65 步完成后，保留整个 `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/`，确认其中有 `actor/` 和 `data/data.pt`。
+RLinf 每 13 步保存一次 checkpoint。保留完整的 `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` 目录，包括 `actor/` 和 `data/data.pt`。
 
-- **评测**　在独占的评测节点上[设置工作目录并选择本地权重](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)。评测可直接用 `actor/hf_checkpoint/` 或 Hugging Face 权重。单独下载的权重不含续训所需的优化器状态。
-- **中断后恢复 Stage 1**　保持配置和实验名不变，在训练命令末尾加上 `runner.resume_dir=auto`。RLinf 会读取最新的完整 checkpoint。如果找不到，训练会从基座模型开始。
+- **评测 Stage 1**　在 [RPent 评测指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)中，运行以 `tag=stage1_step65` 开头的命令加载本地权重，或用 `repo=RUA-R1-Stage1` 下载公开权重。
+- **恢复 Stage 1**　在原训练命令末尾加上 `runner.resume_dir=auto`。RLinf 会加载最新的完整 checkpoint，找不到时从基座模型开始训练。
 
 ## Stage 2
 
@@ -93,7 +93,7 @@ RLinf 每 13 步保存一次 checkpoint。第 65 步完成后，保留整个 `$R
 
 [Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) 新增 RoboTwin 2.0 和 RoboDojo 两个仿真器，并补充 LIBERO-10（Long）和 RoboPaint S2 数据，共 332 项任务、13,890 个场景。
 
-先按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#stage-2) 安装新增仿真器并准备 RoboTwin 训练种子表。保留 Stage 1 的数据，在 0 号训练节点执行以下命令。
+保留 Stage 1 数据，按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#stage-2)安装新增的仿真器并准备种子表。在 0 号节点上，用启动 Ray 的终端准备数据。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -102,17 +102,17 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage2
 
 ### 从第 65 步续训
 
-[切换到 Stage 2 仿真服务](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#启动仿真服务)，确认 7 个环境就绪。沿用原 Ray 集群，切回 0 号训练节点上启动 Ray 的终端，运行[续训脚本](run_stage2.sh)。
+[切换到 Stage 2 仿真服务](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.zh-CN.md#启动仿真服务)，确认 7 个环境就绪。在同一 Ray 集群的 0 号节点运行[续训脚本](run_stage2.sh)。
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/run_stage2.sh start
 ```
 
-从第 66 步开始再训练 135 步。模型和优化器从第 65 步恢复，训练数据按新任务组合重新加载。首次切换时提示找不到原数据加载器状态是正常现象。
+Stage 2 恢复第 65 步的模型和优化器，再训练 135 步。首次切换时会按新任务组合加载数据，可能提示缺少数据加载器状态。
 
-- 第 70 步首次保存 Stage 2 checkpoint。在此之前中断，重新执行上面的命令。已有完整的 Stage 2 checkpoint 时，执行 `bash examples/agent/rpent/run_stage2.sh resume`。
-- 第 200 步完成后，在[评测节点](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)选择 `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`，运行[四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测)。
+- **中断后恢复**　首个 Stage 2 checkpoint 在第 70 步保存。此前中断，重跑上面的 `start` 命令。已有完整的 Stage 2 checkpoint 时，运行 `bash examples/agent/rpent/run_stage2.sh resume`。
+- **评测**　第 200 步完成后，按 [RPent 指南](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#准备评测节点)加载 `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint`，运行[四项评测](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.zh-CN.md#四项仿真评测)。
 
 ## 仿真器数量消融实验
 

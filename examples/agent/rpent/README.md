@@ -4,7 +4,7 @@
 
 Train [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) for **65 updates** in five simulators to get a Stage 1 checkpoint. Evaluate the model or [continue to step 200](#stage-2).
 
-To try the [released weights](https://huggingface.co/RLinf/RUA-R1), [run two LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start). You can skip training and data preparation.
+To try the [released weights](https://huggingface.co/RLinf/RUA-R1) without preparing training data, [run two LIBERO episodes](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#quick-start).
 
 | Before you start | Requirements |
 | --- | --- |
@@ -30,7 +30,7 @@ The [installer](install_rua_r1.sh) sets up SGLang 0.5.22 and downloads the base 
 
 ## 2. Prepare the five training splits
 
-On a simulator node, [install the five simulators and SAM 3 and generate the reference images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes). Return to the training shell and run the [data script](prepare_rua_r1.sh).
+On a simulator node, [set up the five simulators, SAM 3 and reference images](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#prepare-the-simulator-nodes). Run the [data script](prepare_rua_r1.sh) in the training shell from step 1.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -54,7 +54,7 @@ The script writes the five splits to `$RPENT_ROOT/data` and checks the scenario 
 
 ### Start Ray
 
-Open a new shell on each training node. Start rank 0 first, then assign ranks 1–15 once each. Enter the same head IP on all nodes. On hosts with multiple network interfaces, set `RLINF_COMM_NET_DEVICES` [before starting Ray](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html).
+Start Ray on training node 0, then on nodes 1–15. Use the same head IP and a unique rank (0–15) on each node. For hosts with multiple network interfaces, [set `RLINF_COMM_NET_DEVICES`](https://rlinf.readthedocs.io/en/latest/rst_source/guides/multi_node.html) first.
 
 ```bash
 export RPENT_ROOT="${RPENT_ROOT:-$HOME/rua-r1}"
@@ -73,7 +73,7 @@ fi
 
 ## 4. Train and evaluate
 
-On rank 0, check that `ray status` reports 16 nodes and 128 GPUs. Confirm that the data script produced 7,650 scenarios and the capacity check printed five lines. Start [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml).
+Once all five simulators are ready, run `ray status` in the shell where you started Ray on node 0. Check for 16 nodes and 128 GPUs, then start [Stage 1](config/train_qwen3.8_27b_rpent_async_grpo_stage1_5env_rua_r1_128gpu.yaml).
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -82,18 +82,18 @@ bash examples/agent/rpent/run_train.sh \
   runner.experiment_name=rua-stage1
 ```
 
-RLinf saves a checkpoint every 13 updates. At step 65, keep the full `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` directory. Check for `actor/` and `data/data.pt`.
+RLinf saves a checkpoint every 13 updates. Keep the entire `$RPENT_ROOT/runs/rua-stage1/checkpoints/global_step_65/` directory, including `actor/` and `data/data.pt`.
 
-- **Evaluate** · [Set up the dedicated evaluation node and select your local checkpoint](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node). You can evaluate `actor/hf_checkpoint/` or the Hugging Face weights. Downloaded weights alone lack the optimizer state needed to resume training.
-- **Resume Stage 1** · Repeat the same command with `runner.resume_dir=auto` to load the latest complete checkpoint. Without one, training starts from the base model.
+- **Evaluate Stage 1** · In the [RPent evaluation guide](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node), use the `tag=stage1_step65` line for your local checkpoint or set `repo=RUA-R1-Stage1` for the released weights.
+- **Resume Stage 1** · Append `runner.resume_dir=auto` to the original command. RLinf loads the latest complete checkpoint or starts from the base model if none exists.
 
 ## Stage 2
 
 You need the **full Stage 1 checkpoint at step 65**, including optimizer state, and **2,000 RoboTwin training seeds**. The released weights alone cannot resume training.
 
- [Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) adds two simulators, RoboTwin 2.0 and RoboDojo, and expands the existing splits with LIBERO-10 (Long) and RoboPaint S2. The seven simulators cover 332 tasks and 13,890 scenarios.
+[Stage 2](config/train_qwen3.8_27b_rpent_async_grpo_stage2_7env_rua_r1_128gpu.yaml) adds two simulators, RoboTwin 2.0 and RoboDojo, and expands the existing splits with LIBERO-10 (Long) and RoboPaint S2. The seven simulators cover 332 tasks and 13,890 scenarios.
 
-[Install the two simulators and supply the RoboTwin training seeds](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Keep the Stage 1 splits and run this on rank 0.
+[Install the two new simulators and prepare the seed file](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#stage-2). Keep the Stage 1 data and run this in the shell where you started Ray on node 0.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
@@ -102,17 +102,17 @@ bash examples/agent/rpent/prepare_rua_r1.sh stage2
 
 ### Continue from step 65
 
-[Switch the pools and routers to Stage 2](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools) and verify all seven environments. Keep Ray running. Return to the shell where you started Ray on rank 0 and launch [Stage 2](run_stage2.sh).
+[Switch to the Stage 2 simulator services](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/README.md#start-the-pools). Once all seven environments are ready, [start Stage 2](run_stage2.sh) on node 0 of the same Ray cluster.
 
 ```bash
 cd "$RPENT_ROOT/repos/RLinf"
 bash examples/agent/rpent/run_stage2.sh start
 ```
 
-Stage 2 runs for 135 more updates, starting at step 66. It restores the model and optimizer and loads the new task mix. Expect a missing data loader state warning at this transition.
+Stage 2 restores the model and optimizer at step 65 and runs for 135 more updates. Loading the new task mix may trigger a warning about missing data loader state.
 
-- The first Stage 2 checkpoint saves at step 70. If training stops before it finishes, repeat `start`. Once you have a complete Stage 2 checkpoint, run `bash examples/agent/rpent/run_stage2.sh resume`.
-- At step 200, [set up the evaluation node](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node), select `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint` and [run four benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation).
+- **Resume training** · RLinf saves the first Stage 2 checkpoint at step 70. If interrupted before it finishes, repeat `start`. Once a complete Stage 2 checkpoint exists, run `bash examples/agent/rpent/run_stage2.sh resume`.
+- **Evaluate** · At step 200, follow the [RPent guide](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#set-up-the-node) to load `$RPENT_ROOT/runs/rua-stage2/checkpoints/global_step_200/actor/hf_checkpoint` and [run the four benchmarks](https://github.com/RLinf/RPent/blob/reproduce/rua-r1/robots/rl/eval/README.md#four-benchmark-evaluation).
 
 ## Simulator scaling
 
