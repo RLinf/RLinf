@@ -16,14 +16,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import math
 import os
+import sys
 from importlib import import_module
+from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Union
+from uuid import uuid4
 
 import numpy as np
-import torch
 
 from rlinf.utils.logging import get_logger
 
@@ -39,6 +43,122 @@ def get_libero_type() -> str:
 
 
 libero_type = get_libero_type()
+
+
+def _libero_candidate_base_packages() -> tuple[str, ...]:
+    current_type = get_libero_type()
+    if current_type in ("pro", "plus"):
+        variant = f"libero{current_type}"
+        return (f"{variant}.{variant}", "libero.libero")
+    return ("libero.libero", "liberopro.liberopro", "liberoplus.liberoplus")
+
+
+def _atomic_write_libero_config(
+    cfg_path: Path,
+    installed_root: str,
+    *,
+    default_paths: dict[str, str] | None = None,
+) -> None:
+    """Atomically write LIBERO's ``config.yaml`` using a temp file and ``os.replace``."""
+    import yaml
+
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    paths = (
+        dict(default_paths)
+        if default_paths is not None
+        else {
+            "benchmark_root": installed_root,
+            "bddl_files": os.path.join(installed_root, "bddl_files"),
+            "init_states": os.path.join(installed_root, "init_files"),
+            "datasets": os.path.join(installed_root, "../datasets"),
+            "assets": os.path.join(installed_root, "assets"),
+        }
+    )
+    tmp_path = cfg_path.with_name(
+        f".{cfg_path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+    )
+    try:
+        tmp_path.write_text(
+            yaml.safe_dump(paths, sort_keys=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cfg_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if tmp_path.exists():
+                tmp_path.unlink()
+        raise
+
+
+def _read_libero_benchmark_root(cfg_path: Path) -> str | None:
+    import yaml
+
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if isinstance(raw, dict):
+        val = raw.get("benchmark_root")
+        return str(val) if val is not None else None
+    return None
+
+
+def ensure_libero_config_before_import() -> None:
+    """Atomically ensure ``config.yaml`` points at the installed LIBERO before import.
+
+    Upstream ``libero.libero`` writes ``config.yaml`` via non-atomic
+    ``open(..., "w")`` at import time if the file is missing, which races when
+    multiple ``ProcessSandbox`` workers start concurrently against a fresh or
+    stale ``LIBERO_CONFIG_PATH``. Locating the package via ``find_spec`` lets us
+    write a complete config atomically before ``libero.libero`` runs.
+    """
+    cfg_dir = os.environ.get("LIBERO_CONFIG_PATH") or os.path.expanduser("~/.libero")
+    cfg_path = Path(cfg_dir) / "config.yaml"
+    for package in _libero_candidate_base_packages():
+        if package in sys.modules:
+            repoint_libero_config(sys.modules[package])
+            return
+        try:
+            spec = importlib.util.find_spec(package)
+        except (ImportError, ValueError, ModuleNotFoundError):
+            spec = None
+        if spec is None or not spec.origin:
+            continue
+        installed_root = os.path.dirname(os.path.abspath(spec.origin))
+        if _read_libero_benchmark_root(cfg_path) != installed_root:
+            _atomic_write_libero_config(cfg_path, installed_root)
+        return
+
+
+def repoint_libero_config(libero_module: ModuleType) -> None:
+    """Atomically point LIBERO's cached config at the package that is actually installed.
+
+    LIBERO writes absolute paths into a config file under ``$HOME`` (or
+    ``$LIBERO_CONFIG_PATH``) the first time it is imported and afterwards only
+    reads it back, so a config left by another venv silently redirects asset and
+    init-state lookups. Writing via a temp file + ``os.replace`` prevents
+    concurrent worker processes from truncating each other's reads.
+    """
+    installed_root = os.path.dirname(os.path.abspath(libero_module.__file__))
+    try:
+        configured_root = libero_module.get_libero_path("benchmark_root")
+    except Exception:
+        configured_root = None
+    if configured_root == installed_root:
+        return
+
+    config_file = getattr(libero_module, "config_file", None)
+    if isinstance(config_file, (str, os.PathLike)) and str(config_file):
+        get_defaults = getattr(libero_module, "get_default_path_dict", None)
+        default_paths = (
+            dict(get_defaults(installed_root)) if callable(get_defaults) else None
+        )
+        _atomic_write_libero_config(
+            Path(config_file), installed_root, default_paths=default_paths
+        )
+        return
+
+    libero_module.set_libero_default_path(installed_root)
 
 
 def import_libero_module(module_name: str) -> ModuleType:
@@ -134,10 +254,41 @@ def quat2axisangle(quat: np.ndarray) -> np.ndarray:
     return (quat[:3] * 2.0 * math.acos(quat[3])) / den
 
 
+def _aggregated_libero_benchmark(
+    benchmark, benchmark_cls, name: str, suite_names: tuple[str, ...]
+):
+    """Build (or reuse cached) LIBERO benchmark keeping each task's source suite."""
+    cached = benchmark.BENCHMARK_MAPPING.get(name)
+    if cached is not None:
+        return cached
+    tasks = []
+    task_suite_names: list[str] = []
+    for suite_name in suite_names:
+        for task in benchmark.task_maps.get(suite_name, {}).values():
+            tasks.append(task)
+            task_suite_names.append(suite_name)
+
+    class AggregatedLibero(benchmark_cls):
+        def __init__(self, task_order_index=0):
+            super().__init__(task_order_index=task_order_index)
+            self.name = name
+            self._make_benchmark()
+
+        def _make_benchmark(self):
+            self.tasks = list(tasks)
+            self.n_tasks = len(self.tasks)
+            self.task_suite_names = list(task_suite_names)
+
+    benchmark.BENCHMARK_MAPPING[name] = AggregatedLibero
+    return AggregatedLibero
+
+
 def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     """
     Return the Benchmark class for a given name.
-    For "libero_130": return a dynamically aggregated class from all suites.
+    For "libero_130": return a dynamically aggregated class covering all 130 tasks across all suites.
+    For "libero_gso": return an aggregated class covering the 30 tasks in goal/spatial/object.
+    For "libero_all": return an aggregated class covering the 40 tasks in goal/spatial/object/10 (excluding libero_90).
     For others: delegate to the original LIBERO get_benchmark.
 
     Args:
@@ -150,6 +301,17 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     Benchmark = benchmark.Benchmark
 
     name = str(benchmark_name).lower()
+    grouped = {
+        "libero_gso": ("libero_goal", "libero_spatial", "libero_object"),
+        "libero_all": (
+            "libero_goal",
+            "libero_spatial",
+            "libero_object",
+            "libero_10",
+        ),
+    }
+    if name in grouped:
+        return _aggregated_libero_benchmark(benchmark, Benchmark, name, grouped[name])
     if name == "libero_mem" and name not in benchmark.BENCHMARK_MAPPING:
         raise ImportError(
             "task_suite_name='libero_mem' requires the LIBERO-Mem fork "
@@ -164,12 +326,14 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
 
     # Build aggregated task map once, preserving order and de-duplicating by task name
     aggregated_task_map: dict[str, benchmark.Task] = {}
+    aggregated_suite_names: list[str] = []
     suites = getattr(benchmark, "libero_suites", [])
     for suite_name in suites:
         suite_map = benchmark.task_maps.get(suite_name, {})
         for task_name, task in suite_map.items():
             if task_name not in aggregated_task_map:
                 aggregated_task_map[task_name] = task
+                aggregated_suite_names.append(suite_name)
 
     class LIBERO_ALL(Benchmark):
         def __init__(self, task_order_index=0):
@@ -178,9 +342,9 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
             self._make_benchmark()
 
         def _make_benchmark(self):
-            tasks = list(aggregated_task_map.values())
-            self.tasks = tasks
+            self.tasks = list(aggregated_task_map.values())
             self.n_tasks = len(self.tasks)
+            self.task_suite_names = list(aggregated_suite_names)
 
     # Register for discoverability/help
     benchmark.BENCHMARK_MAPPING["libero_130"] = LIBERO_ALL
@@ -247,8 +411,9 @@ def record_completed_episode_task_stats(
         return count_mask
 
     success = episode[success_key]
-    if isinstance(success, torch.Tensor):
-        success = success.cpu().numpy()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and isinstance(success, torch_mod.Tensor):
+        success = success.detach().cpu().numpy()
     else:
         success = np.asarray(success)
 

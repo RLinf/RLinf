@@ -575,3 +575,32 @@ actor
      - 相机图像高度（像素）。
    * - ``init_params.camera_widths``
      - 相机图像宽度（像素）。
+
+
+Cluster MPS 配置
+----------------
+
+通过 ``cluster.mps`` 让指定的 worker 组连接已有的单节点 NVIDIA MPS 服务。启动示例和调优方法见 :doc:`MPS GPU 共享与自动调优 <mps_tuning>`。
+
+.. code-block:: yaml
+
+   cluster:
+     num_nodes: 1
+     mps:
+       pipe_directory: /tmp/rlinf-mps-1000/default
+       worker_groups:
+         EnvGroup: 100
+         RolloutGroup: 89
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - 参数
+     - 说明
+   * - ``pipe_directory``
+     - 填写正在运行的 MPS 服务所用管道目录的绝对路径。
+   * - ``worker_groups``
+     - 按组名为每个进程设置活跃线程百分比上限，取值为 1 至 100。只列出组名或将某组的值设为 ``null`` 时，对应的进程使用 100% 上限。
+   * - ``enabled``
+     - 可选。填好管道路径和组名后默认启用。设为 ``false`` 或省略整个 ``cluster.mps`` 时，RLinf 不注入 MPS 环境变量。
