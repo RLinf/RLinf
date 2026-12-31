@@ -6100,6 +6100,8 @@ def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
             }
         )
         worker.model_cfg = worker.cfg.rollout.model
+        worker.only_eval = False
+        worker.algorithm_cfg = {}
         worker.enable_prefix = False
         worker.enable_opd = False
         worker.enable_cuda_graph = False
@@ -12357,6 +12359,73 @@ def test_openpi_kl_controls_hydra_config_integration(monkeypatch):
     ):
         with pytest.raises(ValueError, match=pattern):
             validate_embodied_cfg(_with_overrides(overrides))
+
+
+def test_rollout_init_worker_enables_transition_stats_only_for_kl_clip_training(
+    monkeypatch,
+):
+    from rlinf.models.embodiment.base_policy import BasePolicy
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+    class _UnsupportedPolicy(torch.nn.Module, BasePolicy):
+        def default_forward(self, **kwargs):
+            return None
+
+        def predict_action_batch(self, **kwargs):
+            return None, {}
+
+    class _TransitionStatsPolicy(_UnsupportedPolicy):
+        def __init__(self):
+            super().__init__()
+            self.enabled_calls = 0
+
+        def enable_transition_stats(self) -> None:
+            self.enabled_calls += 1
+
+    def _run_init(model, *, only_eval: bool, kl_clip_target: float | None):
+        worker = object.__new__(hf_mod.MultiStepRolloutWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "runner": {"ckpt_path": None},
+                "rollout": {
+                    "model": {"model_type": "openpi", "precision": "fp32"},
+                    "rlt_feature_model": None,
+                },
+            }
+        )
+        worker.model_cfg = worker.cfg.rollout.model
+        worker.only_eval = only_eval
+        worker.algorithm_cfg = (
+            {} if kl_clip_target is None else {"kl_clip_target": kl_clip_target}
+        )
+        worker.enable_prefix = False
+        worker.enable_opd = False
+        worker.enable_cuda_graph = False
+        worker.value_only_bootstrap = False
+        worker.enable_offload = False
+        worker.expert_model = None
+        worker.torch_device_type = "cpu"
+        worker.device = 0
+        worker.setup_sample_params = lambda: None
+        monkeypatch.setattr(hf_mod, "get_model", lambda _cfg: model)
+        monkeypatch.setattr(
+            hf_mod.PrefixRolloutRuntime,
+            "build",
+            staticmethod(lambda *args, **kwargs: None),
+        )
+        worker.init_worker()
+
+    for only_eval, kl_clip_target, expected_calls in (
+        (False, 0.05, 1),
+        (False, None, 0),
+        (True, 0.05, 0),
+    ):
+        policy = _TransitionStatsPolicy()
+        _run_init(policy, only_eval=only_eval, kl_clip_target=kl_clip_target)
+        assert policy.enabled_calls == expected_calls
+
+    with pytest.raises(NotImplementedError, match="rollout transition statistics"):
+        _run_init(_UnsupportedPolicy(), only_eval=False, kl_clip_target=0.05)
 
 
 def test_openpi_select_replay_cache_modes_and_rejections():

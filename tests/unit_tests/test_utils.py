@@ -5066,8 +5066,7 @@ def test_update_kl_probe_masks_unexecuted_action_slots(monkeypatch):
     tight_clipper.record_extra_count(metrics_data.pop("actor/kl_clip_extra_count"))
     assert tight_clipper._totals is not None
     assert tight_clipper._totals.tolist() == pytest.approx([2.0, 1.0, 0.0, 1.0, 1.0])
-    assert tight_clipper._extra_count is not None
-    assert tight_clipper._extra_count.item() == pytest.approx(1.0)
+    assert tight_clipper._extra_count == pytest.approx(1.0)
 
     with pytest.raises(ValueError, match="valid_action_mask shape"):
         clipper.compute_scale(

@@ -503,7 +503,7 @@ class OpenPIKLClipper:
             target_kl, "algorithm.kl_clip_target"
         )
         self._totals: torch.Tensor | None = None
-        self._extra_count: torch.Tensor | None = None
+        self._extra_count: float = 0.0
 
     def prepare_forward(
         self, forward_inputs: dict[str, Any] | None
@@ -583,44 +583,28 @@ class OpenPIKLClipper:
         )
         return scale
 
-    @torch.no_grad()
     def record_extra_count(self, extra_count: float | torch.Tensor) -> None:
         """Accumulate the microbatch count of chunks clipped only by narrowed bounds."""
         if isinstance(extra_count, torch.Tensor):
-            value = extra_count.detach().to(dtype=torch.float32).reshape(())
+            self._extra_count += float(extra_count.detach().item())
         else:
-            device = self._totals.device if self._totals is not None else None
-            value = torch.tensor(float(extra_count), device=device, dtype=torch.float32)
-        if self._extra_count is None:
-            self._extra_count = value
-        else:
-            self._extra_count = self._extra_count + value.to(
-                device=self._extra_count.device
-            )
+            self._extra_count += float(extra_count)
 
     def reduce_round_metrics(
         self, all_reduce_fn: Callable[..., dict[str, float]]
     ) -> dict[str, float]:
         """Sum-reduce per-chunk KL-clipping statistics across DP ranks."""
         if self._totals is None:
-            self._extra_count = None
+            self._extra_count = 0.0
             return {}
-        extra_tensor = (
-            self._totals.new_zeros(())
-            if self._extra_count is None
-            else self._extra_count.to(
-                device=self._totals.device, dtype=self._totals.dtype
-            )
-        )
-        totals = (
-            torch.cat((self._totals, extra_tensor.unsqueeze(0))).detach().cpu().tolist()
-        )
+        totals = self._totals.detach().cpu().tolist()
+        extra_count = self._extra_count
         self._totals = None
-        self._extra_count = None
+        self._extra_count = 0.0
         stats = dict(
             zip(
                 _KL_CLIP_STAT_KEYS,
-                (float(x) for x in totals),
+                (*(float(x) for x in totals), extra_count),
                 strict=True,
             )
         )

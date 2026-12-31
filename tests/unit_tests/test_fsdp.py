@@ -3809,6 +3809,8 @@ def test_multi_step_rollout_worker_init_worker_match_actor_precision(
         }
     )
     for attr, val in (
+        ("only_eval", False),
+        ("algorithm_cfg", {}),
         ("value_only_bootstrap", False),
         ("enable_opd", False),
         ("enable_cuda_graph", False),
