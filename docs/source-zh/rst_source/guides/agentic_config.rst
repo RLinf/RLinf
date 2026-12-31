@@ -111,7 +111,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
-    sync_fp32_modules: null       # 仅 SGLang + FSDP actor 支持；例如 ["visual", "A_log"]
+    sync_fp32_modules: null       # 仅 SGLang + FSDP actor 支持；例如 ["A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -164,7 +164,7 @@ rollout
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
    * - ``rollout.sync_fp32_modules``
-     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重时保持匹配张量为 FP32（例如 ``["visual", "A_log"]`` 用于保护 VLM 视觉编码器和 Mamba/GDN 的 ``A_log`` 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数），仅支持 ``rollout.rollout_backend: sglang``、``actor.training_backend: fsdp`` 且未配置 ``weight_syncer`` 时使用。
+     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重的传输阶段保持匹配张量为 FP32（例如 ``["A_log"]``，对应 SGLang 端本身以 FP32 存储的 Mamba/GDN 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数）。该选项保证同步传输到 ``model.load_weights()`` 时不提前降精度；若要在 rollout 引擎内端到端保持 FP32，目标 rollout 参数本身也须以 FP32 初始化（否则 SGLang 默认权重加载器拷贝到目标参数时仍会按目标参数 dtype 如 BF16 舍入）。仅支持 ``rollout.rollout_backend: sglang``、``actor.training_backend: fsdp`` 且未配置 ``weight_syncer`` 时使用。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -460,7 +460,7 @@ actor
    * - ``actor.seed``
      - 用于可复现性的全局随机种子。
    * - ``actor.use_fp32_head``
-     - 布尔值，默认 ``false``。在训练与推理/重计算阶段（同时支持 padded 与 ``enable_dynamic_batch_size`` packed 模式）按块以 FP32 计算 LM head 对数概率与熵，避免实例化完整 ``[batch, seq_len, vocab_size]`` logits。要求 ``actor.fsdp_config.strategy: fsdp2``\ （仅支持 reasoning/agentic actor，critic、embodied、SFT 与 offline 配置将报错），且模型需暴露无 bias、未经 LoRA 包装且未启用 ``final_logit_softcapping`` / ``logit_scale`` 的 ``get_output_embeddings()`` 模块。
+     - 布尔值，默认 ``false``。在训练与推理/重计算阶段（含流水线/分离式部署中的独立 FSDP inference worker，同时支持 padded 与 ``enable_dynamic_batch_size`` packed 模式）按块以 FP32 计算 LM head 对数概率与熵，避免实例化完整 ``[batch, seq_len, vocab_size]`` logits。要求 ``actor.fsdp_config.strategy: fsdp2``\ （配置独立 inference 时同时要求 ``inference.fsdp_config.strategy: fsdp2``；仅支持 reasoning/agentic actor，critic、embodied、SFT 与 offline 配置将报错），且模型需暴露无 bias、未经 LoRA 包装且未启用 ``final_logit_softcapping`` / ``logit_scale`` 的 ``get_output_embeddings()`` 模块。
 
 **模型子节**
 

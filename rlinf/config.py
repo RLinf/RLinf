@@ -816,9 +816,22 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
+def _has_dedicated_actor_inference_placement(cfg: DictConfig) -> bool:
+    """Return True when ``cluster.component_placement`` allocates dedicated actor inference."""
+    placement = OmegaConf.select(cfg, "cluster.component_placement", default=None)
+    if not isinstance(placement, Mapping):
+        return False
+    for raw_key in placement:
+        for component in str(raw_key).split(","):
+            if component.strip() in ("inference", "actor_inference"):
+                return True
+    return False
+
+
 def _validate_use_fp32_head(cfg: DictConfig) -> None:
     """Validate ``actor.use_fp32_head`` and ``critic.use_fp32_head`` across backends."""
     actor_cfg = cfg.get("actor", None)
+    raw_actor = False
     if actor_cfg is not None:
         raw_actor = actor_cfg.get("use_fp32_head", False)
         if not isinstance(raw_actor, bool):
@@ -840,6 +853,39 @@ def _validate_use_fp32_head(cfg: DictConfig) -> None:
                     f"training_backend={training_backend!r}, "
                     f"strategy={strategy!r}, task_type={task_type!r}."
                 )
+            if _has_dedicated_actor_inference_placement(cfg):
+                inference_cfg = cfg.get("inference", None)
+                inference_strategy = (
+                    OmegaConf.select(
+                        inference_cfg, "fsdp_config.strategy", default=None
+                    )
+                    if inference_cfg is not None
+                    else None
+                )
+                if (
+                    inference_strategy is None
+                    or str(inference_strategy).lower() != "fsdp2"
+                ):
+                    raise ValueError(
+                        "actor.use_fp32_head=True requires "
+                        "inference.fsdp_config.strategy='fsdp2' when dedicated "
+                        "FSDP inference is configured, got "
+                        f"inference.fsdp_config.strategy={inference_strategy!r}."
+                    )
+
+    inference_cfg = cfg.get("inference", None)
+    if inference_cfg is not None and "use_fp32_head" in inference_cfg:
+        raw_inference = inference_cfg.get("use_fp32_head")
+        if not isinstance(raw_inference, bool):
+            raise ValueError(
+                f"inference.use_fp32_head must be a boolean, got {raw_inference!r}."
+            )
+        if raw_inference != raw_actor:
+            raise ValueError(
+                "inference.use_fp32_head must match actor.use_fp32_head "
+                f"(got inference={raw_inference!r}, actor={raw_actor!r}); "
+                "configure actor.use_fp32_head instead."
+            )
 
     critic_cfg = cfg.get("critic", None)
     if critic_cfg is not None:

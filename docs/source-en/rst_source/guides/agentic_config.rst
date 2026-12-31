@@ -120,7 +120,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
-    sync_fp32_modules: null       # SGLang + FSDP actor only; e.g. ["visual", "A_log"]
+    sync_fp32_modules: null       # SGLang + FSDP actor only; e.g. ["A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -176,11 +176,15 @@ rollout
      - Max batch size eligible for CUDA graph.
    * - ``rollout.sync_fp32_modules``
      - Optional list of dot-delimited parameter/module path components (default
-       ``null``) whose tensors remain in FP32 when syncing weights from an FSDP
-       actor to an SGLang rollout engine (for example ``["visual", "A_log"]`` to
-       preserve VLM vision towers and Mamba/GDN ``A_log`` decay parameters).
-       Matches full HF parameter names (so leaf parameters such as ``A_log``
-       are supported). Supported only when ``rollout.rollout_backend: sglang``,
+       ``null``) whose tensors remain in FP32 during FSDP-to-SGLang weight
+       transfer (for example ``["A_log"]`` for Mamba/GDN decay parameters that
+       SGLang stores in FP32). Matches full HF parameter names (so leaf
+       parameters such as ``A_log`` are supported). This guarantees FP32
+       transfer into ``model.load_weights()``; preserving FP32 inside the
+       rollout engine also requires the destination rollout parameter itself to
+       be initialized in FP32 (otherwise SGLang's default weight loader rounds
+       the value back to the destination parameter's dtype such as BF16).
+       Supported only when ``rollout.rollout_backend: sglang``,
        ``actor.training_backend: fsdp``, and ``weight_syncer`` is unset.
 
 **SGLang backend (``rollout.sglang``):**
@@ -481,11 +485,14 @@ actor
      - Boolean, default ``false``. Compute LM-head log-probs and entropy in
        FP32 chunks without materializing full ``[batch, seq_len, vocab_size]``
        logits across both padded and packed (``enable_dynamic_batch_size``)
-       training and inference/recompute passes. Requires
-       ``actor.fsdp_config.strategy: fsdp2`` (reasoning/agentic actors only;
-       rejected on critic, embodied, SFT, and offline configs) and a model
-       exposing an unbiased ``get_output_embeddings()`` module without LoRA
-       wrapping, ``final_logit_softcapping``, or ``logit_scale``.
+       training and inference/recompute passes (including dedicated FSDP
+       inference workers in pipeline/disaggregated mode). Requires
+       ``actor.fsdp_config.strategy: fsdp2`` (and
+       ``inference.fsdp_config.strategy: fsdp2`` when dedicated inference is
+       placed; reasoning/agentic actors only — rejected on critic, embodied,
+       SFT, and offline configs) and a model exposing an unbiased
+       ``get_output_embeddings()`` module without LoRA wrapping,
+       ``final_logit_softcapping``, or ``logit_scale``.
 
 **Model sub-section**
 

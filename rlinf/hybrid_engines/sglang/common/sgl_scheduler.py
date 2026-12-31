@@ -416,6 +416,10 @@ class Scheduler(_Scheduler):
                 and tensor.is_floating_point()
                 and tensor.dtype != torch.float32
             ):
+                # Keep the transferred tensor in FP32 when handing it to
+                # model.load_weights(). End-to-end FP32 retention still depends
+                # on the rollout model initializing the destination parameter in
+                # FP32 (default loaders copy into param.data's existing dtype).
                 tensor = tensor.to(dtype=torch.float32)
             batch_weight.append((mapped_name, tensor))
 

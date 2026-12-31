@@ -1253,3 +1253,122 @@ def test_convert_pt_to_hf_pipeline_handles_unregistered_and_omitted_model_type(
         _save_hf_checkpoint(model, model_cfg, cfg, str(out_dir))
         assert (out_dir / "config.json").is_file()
         assert list(out_dir.glob("*.safetensors"))
+
+
+def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(tmp_path):
+    """F26 & F27: tied HF embeddings save/reload cleanly and mixed-dtype ckpts keep FP32 precision."""
+    import torch
+    from omegaconf import OmegaConf
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _load_checkpoint_state_dict,
+        _load_model_for_conversion,
+        _save_hf_checkpoint,
+    )
+
+    src_dir = tmp_path / "src_qwen2"
+    hf_cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=True,
+    )
+    hf_cfg.save_pretrained(src_dir)
+    # Plant a stale shard index to verify single-file HF save removes it cleanly.
+    (src_dir / "model.safetensors.index.json").write_text('{"weight_map": {}}\n')
+
+    ref_model = Qwen2ForCausalLM(hf_cfg)
+    raw_sd = {}
+    for name, tensor in ref_model.state_dict().items():
+        if name == "model.norm.weight":
+            raw_sd[name] = torch.full_like(tensor, 1.0005, dtype=torch.float32)
+        else:
+            raw_sd[name] = tensor.to(dtype=torch.bfloat16)
+    # Keep tied weight values consistent as FSDP get_model_state_dict saves them.
+    raw_sd["lm_head.weight"] = raw_sd["model.embed_tokens.weight"].clone()
+
+    model_cfg = OmegaConf.create(
+        {
+            "model_path": str(src_dir),
+            "precision": "bf16",
+            "trust_remote_code": False,
+        }
+    )
+
+    def _read_exported_tensors(out_dir):
+        tensors = {}
+        for sf in sorted(out_dir.glob("*.safetensors")):
+            tensors.update(load_file(str(sf)))
+        return tensors
+
+    # 1. convertor.torch_dtype=None preserves mixed dtypes (BF16 weights + FP32 norm=1.0005)
+    #    and saves/reloads tied embeddings without shared-memory errors.
+    model_null = _load_model_for_conversion(model_cfg)
+    missing, unexpected = _load_checkpoint_state_dict(model_null, raw_sd, strict=True)
+    assert not missing and not unexpected
+    assert (
+        model_null.lm_head.weight.data_ptr()
+        == model_null.model.embed_tokens.weight.data_ptr()
+    )
+    out_null = tmp_path / "out_null"
+    _save_hf_checkpoint(
+        model_null,
+        model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": None}}),
+        str(out_null),
+    )
+    assert not (out_null / "model.safetensors.index.json").exists()
+    null_tensors = _read_exported_tensors(out_null)
+    assert null_tensors["model.norm.weight"].dtype == torch.float32
+    assert torch.allclose(
+        null_tensors["model.norm.weight"],
+        torch.full_like(null_tensors["model.norm.weight"], 1.0005),
+        atol=1e-6,
+    )
+    assert null_tensors["model.embed_tokens.weight"].dtype == torch.bfloat16
+    reloaded_null = AutoModelForCausalLM.from_pretrained(out_null)
+    assert (
+        reloaded_null.lm_head.weight.data_ptr()
+        == reloaded_null.model.embed_tokens.weight.data_ptr()
+    )
+    assert torch.allclose(
+        reloaded_null.model.norm.weight,
+        torch.full_like(reloaded_null.model.norm.weight, 1.0005),
+        atol=1e-6,
+    )
+
+    # 2. convertor.torch_dtype="fp32" exports exact FP32 norm=1.0005 (not rounded via BF16)
+    #    and reloads tied embeddings cleanly.
+    model_fp32 = _load_model_for_conversion(model_cfg)
+    _load_checkpoint_state_dict(model_fp32, raw_sd, strict=True)
+    out_fp32 = tmp_path / "out_fp32"
+    _save_hf_checkpoint(
+        model_fp32,
+        model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": "fp32"}}),
+        str(out_fp32),
+    )
+    fp32_tensors = _read_exported_tensors(out_fp32)
+    assert fp32_tensors["model.norm.weight"].dtype == torch.float32
+    assert fp32_tensors["model.embed_tokens.weight"].dtype == torch.float32
+    assert torch.allclose(
+        fp32_tensors["model.norm.weight"],
+        torch.full_like(fp32_tensors["model.norm.weight"], 1.0005),
+        atol=1e-6,
+    )
+    reloaded_fp32 = AutoModelForCausalLM.from_pretrained(out_fp32, torch_dtype="auto")
+    assert (
+        reloaded_fp32.lm_head.weight.data_ptr()
+        == reloaded_fp32.model.embed_tokens.weight.data_ptr()
+    )
+    assert reloaded_fp32.model.norm.weight.dtype == torch.float32
+    assert torch.allclose(
+        reloaded_fp32.model.norm.weight,
+        torch.full_like(reloaded_fp32.model.norm.weight, 1.0005),
+        atol=1e-6,
+    )

@@ -284,6 +284,31 @@ def _normalize_state_dict_keys(state_dict: Mapping) -> dict:
     return normalized
 
 
+def _is_hf_pretrained_model(model) -> bool:
+    from transformers import PreTrainedModel
+
+    return isinstance(model, PreTrainedModel)
+
+
+def _load_checkpoint_state_dict(
+    model,
+    model_dict: Mapping,
+    *,
+    strict: bool = True,
+):
+    """Load checkpoint tensors into ``model``, preserving per-tensor dtypes for HF models."""
+    if _is_hf_pretrained_model(model):
+        # Assign tensors directly so mixed-dtype checkpoints (e.g. BF16 weights
+        # alongside FP32 norms) keep their exact dtypes until export casting.
+        missing_keys, unexpected_keys = model.load_state_dict(
+            model_dict, strict=strict, assign=True
+        )
+        if getattr(model.config, "tie_word_embeddings", False):
+            model.tie_weights()
+        return missing_keys, unexpected_keys
+    return model.load_state_dict(model_dict, strict=strict)
+
+
 def _save_hf_checkpoint(
     model,
     model_cfg: DictConfig,
@@ -325,17 +350,28 @@ def _save_hf_checkpoint(
             model.save_pretrained(save_path, safe_serialization=True)
     else:
         copy_model_config_and_code(model_path=model_cfg.model_path, save_path=save_path)
-        model_state_dict = model.state_dict()
-        save_state_dict_sharded_safetensors(
-            state_dict=model_state_dict,
-            out_dir=save_path,
-            dtype=save_dtype,
-        )
-
-        if model_save_helper_func is not None:
-            model_save_helper_func(
-                model_state_dict, model_cfg, save_path, **helper_kwargs
+        if model_save_helper_func is None and _is_hf_pretrained_model(model):
+            # Remove any stale shard index copied from model_path before HF
+            # save_pretrained writes either single-file or newly sharded weights,
+            # and let save_pretrained deduplicate tied embeddings cleanly.
+            stale_index = os.path.join(save_path, "model.safetensors.index.json")
+            if os.path.exists(stale_index):
+                os.remove(stale_index)
+            if save_dtype is not None:
+                model.config.torch_dtype = torch_dtype_to_hf_str(save_dtype)
+            model.save_pretrained(save_path, safe_serialization=True)
+        else:
+            model_state_dict = model.state_dict()
+            save_state_dict_sharded_safetensors(
+                state_dict=model_state_dict,
+                out_dir=save_path,
+                dtype=save_dtype,
             )
+
+            if model_save_helper_func is not None:
+                model_save_helper_func(
+                    model_state_dict, model_cfg, save_path, **helper_kwargs
+                )
 
 
 def _load_model_for_conversion(model_cfg: DictConfig):
@@ -374,10 +410,11 @@ def _load_model_for_conversion(model_cfg: DictConfig):
     else:
         auto_model_cls = AutoModelForCausalLM
 
-    dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
+    # Keep the fallback skeleton in default FP32 rather than actor.model.precision
+    # so loading mixed-dtype checkpoints never truncates FP32 weights to BF16
+    # before export casting.
     return auto_model_cls.from_config(
         hf_config,
-        torch_dtype=dtype,
         trust_remote_code=trust_remote_code,
     )
 
@@ -393,8 +430,8 @@ def main(cfg) -> None:
     checkpoint = torch.load(cfg.convertor.ckpt_path, map_location="cpu")
     model_dict = _normalize_state_dict_keys(_extract_state_dict(checkpoint))
     strict_load = cfg.convertor.get("strict_load", True)
-    missing_keys, unexpected_keys = model.load_state_dict(
-        model_dict, strict=strict_load
+    missing_keys, unexpected_keys = _load_checkpoint_state_dict(
+        model, model_dict, strict=strict_load
     )
     if missing_keys or unexpected_keys:
         print(

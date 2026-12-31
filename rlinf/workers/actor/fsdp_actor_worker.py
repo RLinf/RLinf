@@ -203,7 +203,9 @@ class FSDPActor(FSDPModelManager, Worker):
         self.variable_seq_lengths = self.cfg.actor.model.get(
             "variable_seq_lengths", False
         )
-        self._use_fp32_head = bool(cfg_fsdp.get("use_fp32_head", False))
+        # Read from cfg.actor so dedicated FSDPInference workers (which pass
+        # cfg.inference as cfg_fsdp) use the same chunked FP32 head as the actor.
+        self._use_fp32_head = bool(cfg.actor.get("use_fp32_head", False))
 
     def _use_streaming_pipeline(self) -> bool:
         """Whether this actor streams rollout chunks through the base pipeline path."""

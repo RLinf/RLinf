@@ -78,15 +78,20 @@ class Fp32HeadLogProbs(torch.autograd.Function):
     CHUNK_ROWS = 1024
 
     @staticmethod
-    def forward(ctx, hidden_states, weight, ids, temperature):
+    def forward(ctx, hidden_states, weight, ids, temperature, calculate_entropy=True):
         with _disable_autocast(hidden_states.device):
             hidden_states = hidden_states.contiguous()
             ids = ids.contiguous()
             temperature = float(temperature)
+            calculate_entropy = bool(calculate_entropy)
             count = hidden_states.shape[0]
             log_probs = hidden_states.new_empty(ids.shape, dtype=torch.float32)
             log_normalizers = hidden_states.new_empty(count, dtype=torch.float32)
-            entropy = hidden_states.new_empty(count, dtype=torch.float32)
+            entropy = (
+                hidden_states.new_empty(count, dtype=torch.float32)
+                if calculate_entropy
+                else None
+            )
 
             for rows in Fp32HeadLogProbs.chunks(count):
                 logits = _fp32_mm(hidden_states[rows], weight.t()).div_(temperature)
@@ -94,12 +99,22 @@ class Fp32HeadLogProbs(torch.autograd.Function):
                 log_probs[rows] = (
                     logits.gather(1, ids[rows]) - log_normalizers[rows, None]
                 )
-                log_p = logits.sub_(log_normalizers[rows, None])
-                entropy[rows] = -log_p.exp().mul_(log_p).sum(-1)
+                if calculate_entropy:
+                    assert entropy is not None
+                    log_p = logits.sub_(log_normalizers[rows, None])
+                    entropy[rows] = -log_p.exp().mul_(log_p).sum(-1)
+                    del log_p
                 del logits
 
-            ctx.save_for_backward(hidden_states, weight, ids, log_normalizers, entropy)
+            if calculate_entropy:
+                assert entropy is not None
+                ctx.save_for_backward(
+                    hidden_states, weight, ids, log_normalizers, entropy
+                )
+            else:
+                ctx.save_for_backward(hidden_states, weight, ids, log_normalizers)
             ctx.temperature = temperature
+            ctx.calculate_entropy = calculate_entropy
             ctx.set_materialize_grads(False)
             return log_probs, entropy
 
@@ -107,11 +122,15 @@ class Fp32HeadLogProbs(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_log_probs, grad_entropy):
         if grad_log_probs is None and grad_entropy is None:
-            return None, None, None, None
+            return None, None, None, None, None
         need_h, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if not need_h and not need_w:
-            return None, None, None, None
-        hidden_states, weight, ids, log_normalizers, entropy = ctx.saved_tensors
+            return None, None, None, None, None
+        if ctx.calculate_entropy:
+            hidden_states, weight, ids, log_normalizers, entropy = ctx.saved_tensors
+        else:
+            hidden_states, weight, ids, log_normalizers = ctx.saved_tensors
+            entropy = None
         with _disable_autocast(hidden_states.device):
             grad_hidden_states = torch.empty_like(hidden_states) if need_h else None
             grad_weight = (
@@ -134,6 +153,7 @@ class Fp32HeadLogProbs(torch.autograd.Function):
                 else:
                     grad_logits = torch.zeros_like(probs)
                 if grad_entropy is not None:
+                    assert entropy is not None
                     grad_logits = grad_logits - log_p.add_(entropy[rows, None]).mul_(
                         probs
                     ).mul_(grad_entropy[rows, None])
@@ -167,6 +187,7 @@ class Fp32HeadLogProbs(torch.autograd.Function):
             return (
                 grad_hidden_states,
                 grad_weight.to(dtype=weight.dtype) if grad_weight is not None else None,
+                None,
                 None,
                 None,
             )
@@ -422,7 +443,11 @@ def forward_chunked_fp32_head(
                 sel_ent = None
             else:
                 combined_lp, sel_ent = Fp32HeadLogProbs.apply(
-                    selected_hidden, lm_weight, combined_ids, float(temperature)
+                    selected_hidden,
+                    lm_weight,
+                    combined_ids,
+                    float(temperature),
+                    bool(calculate_entropy),
                 )
 
             sel_lp = combined_lp[:, 0]

@@ -9785,7 +9785,7 @@ def test_fp32_head_logprobs_entropy_mixed_dtype_and_needs_input_grad():
     assert w_fp32_frozen.grad is None
 
     # 4. Both grad_log_probs and grad_entropy None returns all None without error.
-    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None)
+    assert Fp32HeadLogProbs.backward(None, None, None) == (None, None, None, None, None)
 
 
 @pytest.mark.cpu_only
@@ -11297,3 +11297,274 @@ def test_fp32_head_offload_sync_and_grpo_config_validation(monkeypatch):
             assert m.lm_head.weight.grad is not None
             assert torch.count_nonzero(m.lm_head.weight.grad) == 0
     assert float_called_on_large == []
+
+
+@pytest.mark.cpu_only
+def test_fp32_head_dedicated_inference_and_entropy_skip(monkeypatch):
+    import weakref
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.config import _validate_use_fp32_head
+    from rlinf.hybrid_engines.fsdp import fp32_head as fp32_head_mod
+    from rlinf.hybrid_engines.fsdp.fp32_head import (
+        Fp32HeadLogProbs,
+        forward_chunked_fp32_head,
+    )
+    from rlinf.workers.actor import fsdp_actor_worker as actor_worker_mod
+    from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
+
+    # 1. F28 config validation: dedicated inference placement requires fsdp2 strategy
+    #    when actor.use_fp32_head=True, while collocated configs with unused inference
+    #    defaults remain valid.
+    pipeline_cfg = OmegaConf.create(
+        {
+            "cluster": {
+                "component_placement": {
+                    "rollout": "0-1",
+                    "inference": "2-3",
+                    "actor": "4-7",
+                }
+            },
+            "runner": {"task_type": "reasoning"},
+            "actor": {
+                "training_backend": "fsdp",
+                "use_fp32_head": True,
+                "fsdp_config": {"strategy": "fsdp2"},
+            },
+            "inference": {
+                "fsdp_config": {"strategy": "fsdp"},
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="inference.fsdp_config.strategy='fsdp2'"):
+        _validate_use_fp32_head(pipeline_cfg)
+
+    pipeline_cfg.inference.fsdp_config.strategy = "fsdp2"
+    _validate_use_fp32_head(pipeline_cfg)
+
+    # Explicit mismatched inference.use_fp32_head is rejected.
+    pipeline_cfg.inference.use_fp32_head = False
+    with pytest.raises(ValueError, match="inference.use_fp32_head must match"):
+        _validate_use_fp32_head(pipeline_cfg)
+    pipeline_cfg.inference.use_fp32_head = True
+    _validate_use_fp32_head(pipeline_cfg)
+
+    # Collocated configs inheriting default inference.fsdp_config.strategy=fsdp pass.
+    collocated_cfg = OmegaConf.create(
+        {
+            "cluster": {"component_placement": {"actor,rollout,reward": "all"}},
+            "runner": {"task_type": "reasoning"},
+            "actor": {
+                "training_backend": "fsdp",
+                "use_fp32_head": True,
+                "fsdp_config": {"strategy": "fsdp2"},
+            },
+            "inference": {"fsdp_config": {"strategy": "fsdp"}},
+        }
+    )
+    _validate_use_fp32_head(collocated_cfg)
+
+    # 2. F28 runtime: FSDPInference passes cfg.inference as cfg_fsdp, yet still
+    #    inherits actor.use_fp32_head=True for both policy and reference recomputation.
+    class _RecordingHead(nn.Linear):
+        def __init__(self, in_features: int, out_features: int) -> None:
+            super().__init__(in_features, out_features, bias=False)
+            self.seen_seq_lens: list[int] = []
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.seen_seq_lens.append(int(x.shape[1]))
+            return super().forward(x)
+
+    class _ToyCausalLM(nn.Module):
+        def __init__(self, vocab: int = 16, hidden: int = 8) -> None:
+            super().__init__()
+            self.embed = nn.Embedding(vocab, hidden)
+            self.lm_head = _RecordingHead(hidden, vocab)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def forward(
+            self,
+            input_ids,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            **_kwargs,
+        ):
+            del attention_mask, position_ids, use_cache
+            return SimpleNamespace(logits=self.lm_head(self.embed(input_ids)))
+
+    full_pipeline_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "enable_dynamic_batch_size": False},
+            "data": {"max_prompt_length": 4, "rollout_batch_size": 2},
+            "rollout": {"group_name": "RolloutGroup"},
+            "inference": {
+                "group_name": "InferenceGroup",
+                "fsdp_config": {"strategy": "fsdp2"},
+            },
+            "actor": {
+                "group_name": "ActorGroup",
+                "training_backend": "fsdp",
+                "use_fp32_head": True,
+                "micro_batch_size": 1,
+                "model": {
+                    "encoder_seq_length": 8,
+                    "variable_seq_lengths": False,
+                },
+                "fsdp_config": {"strategy": "fsdp2"},
+            },
+            "algorithm": {
+                "group_size": 1,
+                "n_minibatches": 1,
+                "logprob_forward_micro_batch_size": 2,
+                "loss_agg_func": "token-mean",
+                "calculate_entropy": False,
+                "entropy_bonus": 0.0,
+                "kl_beta": 0.01,
+                "kl_penalty_type": "low_var_kl",
+                "sampling_params": {"temperature": 1.0},
+            },
+        }
+    )
+
+    def _stub_worker_init(self):
+        self._world_size = 1
+        self._rank = 0
+
+    def _stub_fsdp_mgr_init(self, cfg_fsdp, world_size, rank):
+        del cfg_fsdp, world_size, rank
+        self.amp_context = nullcontext()
+
+    monkeypatch.setattr(actor_worker_mod.Worker, "__init__", _stub_worker_init)
+    monkeypatch.setattr(
+        actor_worker_mod.FSDPModelManager, "__init__", _stub_fsdp_mgr_init
+    )
+    placement = SimpleNamespace(
+        is_disaggregated=True,
+        has_dedicated_actor_inference=True,
+        get_world_size=lambda _name: 1,
+    )
+    inf_worker = FSDPInference(full_pipeline_cfg, placement)
+    assert inf_worker._use_fp32_head is True
+
+    torch.manual_seed(23)
+    pol_model = _ToyCausalLM()
+    ref_sd = {k: v.detach().clone() * 0.5 for k, v in pol_model.state_dict().items()}
+    inf_worker.model = pol_model
+    inf_worker.ref_policy_state_dict = ref_sd
+    inf_worker.tokenizer = SimpleNamespace(eos_token_id=0)
+
+    @contextmanager
+    def _fake_cpu_weight_swap(worker, ref_state, is_fsdp=True):
+        del is_fsdp
+        saved = {k: v.detach().clone() for k, v in worker.model.state_dict().items()}
+        worker.model.load_state_dict(ref_state)
+        try:
+            yield
+        finally:
+            worker.model.load_state_dict(saved)
+
+    monkeypatch.setattr(actor_worker_mod, "cpu_weight_swap", _fake_cpu_weight_swap)
+    batch = {
+        "input_ids": torch.randint(1, 16, (2, 8)),
+        "attention_mask": torch.ones((2, 8), dtype=torch.long),
+        "position_ids": torch.arange(8).unsqueeze(0).expand(2, 8).clone(),
+    }
+    with torch.no_grad():
+        recomp_lp, ref_lp = inf_worker.inference_step(
+            batch, num_sequences=2, compute_ref_logprobs=True
+        )
+    # Both policy and reference passes must route through chunked FP32 head
+    # (0-element dummy sequence into lm_head, never full seq_len=8).
+    assert pol_model.lm_head.seen_seq_lens == [0, 0]
+
+    # Compare against dense FP32 reference log-probs for both policy and ref weights.
+    with torch.no_grad():
+        pol_logits = pol_model.lm_head(pol_model.embed(batch["input_ids"])).float()
+        pol_expected = (
+            torch.log_softmax(pol_logits[:, -5:-1, :], dim=-1)
+            .gather(-1, batch["input_ids"][:, -4:].unsqueeze(-1))
+            .squeeze(-1)
+        )
+        ref_model = _ToyCausalLM()
+        ref_model.load_state_dict(ref_sd)
+        ref_logits = ref_model.lm_head(ref_model.embed(batch["input_ids"])).float()
+        ref_expected = (
+            torch.log_softmax(ref_logits[:, -5:-1, :], dim=-1)
+            .gather(-1, batch["input_ids"][:, -4:].unsqueeze(-1))
+            .squeeze(-1)
+        )
+    assert torch.allclose(recomp_lp, pol_expected, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ref_lp, ref_expected, atol=1e-5, rtol=1e-5)
+
+    # 3. F30: Training with calculate_entropy=False skips exp() entirely, matches
+    #    dense FP32 gradients, and releases each chunk's logits/log_p before the next matmul.
+    torch.manual_seed(29)
+    n_tokens, hidden_dim, vocab_size = 2100, 8, 16
+    orig_exp = torch.Tensor.exp
+    orig_mm = fp32_head_mod._fp32_mm
+
+    for calc_ent in (False, True):
+        h = torch.randn(n_tokens, hidden_dim, dtype=torch.float32, requires_grad=True)
+        w = torch.randn(vocab_size, hidden_dim, dtype=torch.float32, requires_grad=True)
+        ids = torch.randint(0, vocab_size, (n_tokens, 1), dtype=torch.long)
+
+        exp_calls = 0
+        prev_chunk_refs: list[weakref.ref[torch.Tensor]] = []
+        prev_alive_at_next_mm: list[bool] = []
+
+        def _counting_exp(self, *args, **kwargs):
+            nonlocal exp_calls
+            exp_calls += 1
+            return orig_exp(self, *args, **kwargs)
+
+        def _tracking_mm(left, right):
+            if prev_chunk_refs:
+                prev_alive_at_next_mm.append(prev_chunk_refs[-1]() is not None)
+            out = orig_mm(left, right)
+            prev_chunk_refs.append(weakref.ref(out))
+            return out
+
+        monkeypatch.setattr(torch.Tensor, "exp", _counting_exp)
+        monkeypatch.setattr(fp32_head_mod, "_fp32_mm", _tracking_mm)
+        lp, ent = Fp32HeadLogProbs.apply(h, w, ids, 1.0, calc_ent)
+        monkeypatch.setattr(torch.Tensor, "exp", orig_exp)
+        monkeypatch.setattr(fp32_head_mod, "_fp32_mm", orig_mm)
+
+        assert len(prev_chunk_refs) == 3  # 1024 + 1024 + 52
+        assert prev_alive_at_next_mm == [False, False]
+        if not calc_ent:
+            assert exp_calls == 0
+            assert ent is None
+            lp.sum().backward()
+            h_ref = h.detach().clone().requires_grad_(True)
+            w_ref = w.detach().clone().requires_grad_(True)
+            dense_lp = torch.log_softmax(h_ref @ w_ref.t(), dim=-1).gather(1, ids)
+            dense_lp.sum().backward()
+            assert torch.allclose(lp.detach(), dense_lp.detach(), atol=1e-5, rtol=1e-5)
+            assert torch.allclose(h.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(w.grad, w_ref.grad, atol=1e-5, rtol=1e-5)
+        else:
+            assert exp_calls == 3
+            assert ent is not None and ent.shape == (n_tokens,)
+
+    # Also verify forward_chunked_fp32_head threads calculate_entropy=False cleanly under grad.
+    tiny = _ToyCausalLM(vocab=16, hidden=8)
+    lp_only, ent_none, _ = forward_chunked_fp32_head(
+        tiny,
+        {"input_ids": torch.randint(0, 16, (2, 4))},
+        batch_indices=torch.tensor([0, 1]),
+        predict_positions=torch.tensor([1, 2]),
+        target_ids=torch.tensor([3, 4]),
+        temperature=1.0,
+        amp_context=nullcontext(),
+        calculate_entropy=False,
+    )
+    assert ent_none is None and lp_only.shape == (2,)
+    lp_only.sum().backward()
+    assert tiny.lm_head.weight.grad is not None
