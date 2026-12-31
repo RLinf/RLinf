@@ -2159,6 +2159,13 @@ def validate_embodied_cfg(cfg):
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
+    if model_type == SupportedModel.COSMOS3:
+        for policy_cfg in (model_cfg, cfg.rollout.model):
+            cp_size = policy_cfg.get("sft_context_parallel_size", 1)
+            if cp_size != 1:
+                raise ValueError(
+                    f"Context-parallel packs require SFT, got sft_context_parallel_size={cp_size} for embodied rollout"
+                )
     assert model_type in EMBODIED_MODEL or model_type in DIFFUSION_MODELS, (
         f"Model type: '{model_cfg.model_type}' is not supported by the embodied runner. "
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
@@ -3372,6 +3379,16 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             )
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+            if cfg.actor.model.get("sft_context_parallel_size", 1) > 1:
+                strategy = OmegaConf.select(cfg, "actor.fsdp_config.strategy")
+                if strategy != "fsdp2" or cfg.actor.training_backend != "fsdp":
+                    raise ValueError(
+                        f"Cosmos3 SFT context parallelism requires FSDP2, got {cfg.actor.training_backend}/{strategy}"
+                    )
+                if cfg.data.get("num_workers", 4) < 1:
+                    raise ValueError(
+                        f"Cosmos3 SFT context parallelism requires separate loader workers, got {cfg.data.num_workers}"
+                    )
         elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
             from rlinf.models.embodiment.lingbotvlav2.utils import (
                 validate_lingbotvlav2_sft_cfg,

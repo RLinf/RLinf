@@ -11007,3 +11007,119 @@ def test_openpi_fake_torch_data_loader_yields_observation_and_actions(
         ("meta", str(local_ds), local_ds.resolve()),
         ("ds", str(local_ds), local_ds.resolve()),
     ]
+
+
+def _cosmos3_context_ranks(rank, root, size):
+    from datetime import timedelta
+    from functools import partial
+
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    from rlinf.models.embodiment.cosmos3.context_parallel import (
+        ContextParallelPacks,
+        _scale_sharded_gradients,
+    )
+
+    # Causal tokens see their prefix. Generation tokens see their whole sample.
+    positions = torch.arange(size * 3)
+    mask = positions[:, None] // 6 == positions[None, :] // 6
+    mask &= (positions[:, None] % 3 != 0) | (positions[:, None] >= positions[None, :])
+
+    def attention(y):
+        heads = y.T.unsqueeze(-1)
+        return (
+            torch.nn.functional.scaled_dot_product_attention(
+                heads, heads, heads, attn_mask=mask
+            )
+            .squeeze(-1)
+            .T
+        )
+
+    class PackedProjection(torch.nn.Linear):
+        def forward(self, x):
+            y = super().forward(x)
+            # Exchange sequence shards for heads, then return to sequence shards.
+            heads = DTensor.from_local(
+                y, mesh, [Shard(0)], run_check=False
+            ).redistribute(mesh, [Shard(1)])
+            attended = attention(heads.to_local())
+            y = (
+                DTensor.from_local(attended, mesh, [Shard(1)], run_check=False)
+                .redistribute(mesh, [Shard(0)])
+                .to_local()
+            )
+            return {"causal_seq": y[:1], "full_only_seq": y[1:]}, None
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{root / 'cp'}",
+        rank=rank,
+        world_size=size,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        with pytest.raises(ValueError, match="dividing world size"):
+            ContextParallelPacks(size + 1)
+        # A group with a nonzero global start rank must read its own packs.
+        pairs = ContextParallelPacks(2)
+        for index in range(2):
+            pack = pairs.next_pack(index, lambda: {"source": rank})
+            assert pack["source"] == rank // 2 * 2 + index
+        packs = ContextParallelPacks(size)
+
+        mesh = init_device_mesh("cpu", (size,), mesh_dim_names=("fsdp",))
+        torch.manual_seed(42)
+        encoder = PackedProjection(3, 4)
+        decoder = torch.nn.Linear(4, 1)
+        reference = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 1))
+        reference[0].load_state_dict(encoder.state_dict())
+        reference[1].load_state_dict(decoder.state_dict())
+        encoder.register_forward_hook(partial(_scale_sharded_gradients, size=size))
+        fully_shard(encoder, mesh=mesh)
+        fully_shard(decoder, mesh=mesh)
+        video = torch.arange(9 * size).view(size, 3, 3).float() / 10 + rank
+        local = iter([{"video": [video]}])
+        for index in range(size):
+            pack = packs.next_pack(index, lambda: next(local))
+            x = pack["video"][0]
+            assert x[0, 0, 0].item() == index
+            shards, _ = encoder(x[rank])
+            full = [
+                DTensor.from_local(t, mesh, [Shard(0)], run_check=False)
+                .redistribute(mesh, [Replicate()])
+                .to_local()
+                for t in shards.values()
+            ]
+            loss = decoder(torch.cat(full)).square().mean() / size
+            baseline = (
+                reference[1](attention(reference[0](x.flatten(0, 1)))).square().mean()
+                / size
+            )
+            torch.testing.assert_close(loss, baseline)
+            loss.backward()
+            baseline.backward()
+        for module, ref in zip((encoder, decoder), reference):
+            for param, expected in zip(module.parameters(), ref.parameters()):
+                torch.testing.assert_close(param.grad.full_tensor(), expected.grad)
+        with pytest.raises(RuntimeError, match="StopIteration"):
+            packs.next_pack(0, lambda: next(local))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cosmos3_fsdp2_context_parallel_packs_and_gradients(tmp_path):
+    torch.multiprocessing.spawn(_cosmos3_context_ranks, args=(tmp_path, 4), nprocs=4)
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5])
+def test_cosmos3_invalid_context_parallel_size(size):
+    from rlinf.models.embodiment.cosmos3.cosmos3_config import (
+        validate_cosmos3_sft_model_cfg,
+    )
+
+    cfg = OmegaConf.create({"model_path": "model", "sft_context_parallel_size": size})
+    with pytest.raises(ValueError, match="positive integer"):
+        validate_cosmos3_sft_model_cfg(cfg)

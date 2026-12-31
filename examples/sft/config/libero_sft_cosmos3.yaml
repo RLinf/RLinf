@@ -49,6 +49,7 @@ actor:
     # Model stays on CPU after build (load_to_device=false in model/cosmos3.yaml)
     # so FSDP2 shards net(bf16 ~27GB) + net_ema(fp32 ~54GB) without single-GPU OOM.
     ema_enabled: true
+    sft_context_parallel_size: 1
     model_path: /path/to/Cosmos3-Nano-DCP-py311
     # Qwen vocabulary only; model weights still come from model_path above.
     tokenizer_path: /path/to/Qwen3-VL-8B-Instruct-tokenizer

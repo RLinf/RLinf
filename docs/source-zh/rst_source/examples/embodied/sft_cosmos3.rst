@@ -223,6 +223,23 @@ Cosmos3 监督微调
 
    训练时数据加载器在线将 7 维 LIBERO 动作转为 10 维 rot6d，并用 ``cosmos-framework`` 内置的 ``libero_native_frame_wise_relative_rot6d.json``\ （按 20 FPS 计算）做 quantile 归一化。如果使用 10 FPS 社区数据集，需重新计算对应的动作统计文件，并在 RL 与评测配置中将 ``action_stats_path``\ （配合 ``action_normalization: quantile_rot``）指向同一份统计文件。
 
+在 SFT 中切分长序列
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+要让四个 actor 进程共同处理一条打包后的序列，在 Nano 或 Edge 的 SFT 配置中设置：
+
+.. code-block:: yaml
+
+   actor:
+     model:
+       sft_context_parallel_size: 4
+
+默认值为 1。开启上下文并行时，使用 FSDP2，保留 ``disable_cosmos_parallelism: true``，并把 ``data.num_workers`` 设为至少 1。actor 进程数必须能被组大小整除。这个选项只用于 SFT。
+
+例如，八个进程每四个一组，两组同时训练。组内各进程轮流读取数据包，通过 Gloo 发给同组的其他进程，再各自计算一段序列。RLinf 会把梯度累积次数乘以四，保持全局批大小不变。
+
+固定全局批大小，对比组大小为 1 和 4 时的单步耗时、峰值显存和损失。分发数据包和交换注意力数据都有通信开销，短序列可能用默认值更快。
+
 .. _cosmos3-checkpoint-conversion:
 
 导出 Checkpoint
