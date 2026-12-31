@@ -1713,6 +1713,7 @@ def test_env_packages_live_under_sim_or_real():
             "wrappers",
             "install",
             "process",
+            "robot_use",
             "sandbox",
             "serving",
             "shell",
