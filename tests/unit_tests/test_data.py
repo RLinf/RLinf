@@ -11007,3 +11007,73 @@ def test_openpi_fake_torch_data_loader_yields_observation_and_actions(
         ("meta", str(local_ds), local_ds.resolve()),
         ("ds", str(local_ds), local_ds.resolve()),
     ]
+
+
+def test_get_iterator_dynamic_list_batch(tmp_path):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.utils.data_iter_utils import get_iterator_dynamic
+
+    store_path = str(tmp_path / "gloo_store")
+    was_initialized = dist.is_initialized()
+    if not was_initialized:
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"file://{store_path}",
+            rank=0,
+            world_size=1,
+            timeout=timedelta(seconds=30),
+        )
+    try:
+        # Empty list batch must return the same 3-tuple contract as dict batches.
+        empty_iter, empty_partitions, empty_count = get_iterator_dynamic(
+            [], max_tokens_per_mbs=16, same_micro_num_in_dp=False
+        )
+        assert list(empty_iter) == []
+        assert empty_partitions == []
+        assert empty_count == 0
+
+        # Non-empty list batch with tensors, tensor list, nested empty lists, tags, and None.
+        input_ids = torch.arange(24).reshape(4, 6)
+        attention_mask = torch.tensor(
+            [
+                [1, 1, 1, 1, 0, 0],
+                [1, 1, 1, 1, 1, 0],
+                [1, 1, 1, 1, 1, 1],
+                [1, 1, 1, 0, 0, 0],
+            ],
+            dtype=torch.long,
+        )
+        tensor_list = [torch.tensor([i]) for i in range(4)]
+        empty_per_sample = [[] for _ in range(4)]
+        tags = ["s0", "s1", "s2", "s3"]
+
+        batch_iter, partitions, n_micro_batch = get_iterator_dynamic(
+            [input_ids, attention_mask, tensor_list, empty_per_sample, tags, None],
+            max_tokens_per_mbs=10,
+            same_micro_num_in_dp=False,
+            num_batches_divided_by=2,
+        )
+        microbatches = list(batch_iter)
+        assert n_micro_batch == len(microbatches)
+        assert n_micro_batch == len(partitions)
+        assert n_micro_batch >= 2 and n_micro_batch % 2 == 0
+
+        seen_indices = []
+        for mb, partition in zip(microbatches, partitions, strict=True):
+            assert len(partition) > 0
+            assert mb[5] is None
+            assert sum(int(mb[1][i].sum().item()) for i in range(len(partition))) <= 10
+            for local_i, row_idx in enumerate(partition):
+                torch.testing.assert_close(mb[0][local_i], input_ids[row_idx])
+                torch.testing.assert_close(mb[1][local_i], attention_mask[row_idx])
+                torch.testing.assert_close(mb[2][local_i], tensor_list[row_idx])
+                assert mb[3][local_i] == []
+                assert mb[4][local_i] == tags[row_idx]
+                seen_indices.append(row_idx)
+        assert sorted(seen_indices) == [0, 1, 2, 3]
+    finally:
+        if not was_initialized and dist.is_initialized():
+            dist.destroy_process_group()
