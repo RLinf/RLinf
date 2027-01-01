@@ -276,7 +276,8 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     )
     assert captured_qdrant["prefer_grpc"] is True
 
-    # 5. Non-executable downloaded qdrant binary (0644) is auto-chmod +x during discovery.
+    # 5. Path discovery and external qdrant_url stay strictly read-only (never chmod unused binary),
+    #    multi-shard managed local Qdrant fails fast, and _PageStore loads lazily on first access.
     import os
 
     corpus_dir = tmp_path / "wiki_corpus"
@@ -284,10 +285,67 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     qbin.parent.mkdir(parents=True)
     qbin.write_text("#!/bin/sh\nexit 0\n")
     qbin.chmod(0o644)
+    (corpus_dir / "qdrant" / "storage" / "collections").mkdir(parents=True)
     assert not os.access(qbin, os.X_OK)
-    found_bin, _ = RetrievalService._resolve_qdrant_paths({}, corpus_dir)
+    found_bin, found_storage = RetrievalService._resolve_qdrant_paths({}, corpus_dir)
     assert found_bin == qbin
-    assert os.access(qbin, os.X_OK)
+    assert found_storage == corpus_dir / "qdrant" / "storage"
+    assert not os.access(qbin, os.X_OK)
+
+    RetrievalService.from_cfg(
+        {
+            "qdrant_url": "http://127.0.0.1:6333",
+            "corpus_dir": str(corpus_dir),
+            "retriever_model": "e5",
+        },
+        shard_count=2,
+    )
+    assert not os.access(qbin, os.X_OK)
+    assert captured_qdrant["qdrant_binary"] is None
+
+    with pytest.raises(ValueError, match="Managed local Qdrant cannot run across 2"):
+        RetrievalService.from_cfg(
+            {"corpus_dir": str(corpus_dir), "retriever_model": "e5"},
+            shard_count=2,
+        )
+    assert not os.access(qbin, os.X_OK)
+
+    # End-to-end EnvServer.from_name("searchr1") forwards worker_info.group_world_size.
+    from types import SimpleNamespace
+
+    from rlinf.envs import EnvServer, ShardConfig
+
+    async def _check_multishard_env_server() -> None:
+        with pytest.raises(
+            ValueError, match="Managed local Qdrant cannot run across 2"
+        ):
+            async with EnvServer.from_name(
+                "searchr1",
+                env_cfg={"corpus_dir": str(corpus_dir), "retriever_model": "e5"},
+                shard=ShardConfig(
+                    total_num_processes=2,
+                    worker_info=SimpleNamespace(group_world_size=2),
+                ),
+            ):
+                pass
+
+    asyncio.run(_check_multishard_env_server())
+
+    pages_file = corpus_dir / "wiki_webpages.jsonl"
+    pages_file.write_text(
+        json.dumps(
+            {
+                "url": "https://en.wikipedia.org/w/index.php?title=Mars",
+                "contents": "Mars page text",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    store = svc_mod._PageStore(pages_file)
+    assert not store.is_loaded
+    assert store.access("https://en.wikipedia.org/w/index.php/Mars") == "Mars page text"
+    assert store.is_loaded
 
     # 6. _OnlineBackend.access() does not persist transient Jina failure messages into WebPageCache.
     import aiohttp
@@ -335,14 +393,15 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
 
     asyncio.run(_test_online_cache_no_poison())
 
-    # 7. _QdrantBackend startup failure never instantiates _BatchEncoder (zero leaked threads).
+
+def test_qdrant_backend_managed_startup_failure_and_chmod(tmp_path, monkeypatch):
+    """Managed _QdrantBackend auto-chmods its binary on launch and never leaks encoder/procs on early exit."""
+    pytest.importorskip("qdrant_client")
+    import os
+
+    from rlinf.envs.agent.retrieval import service as svc_mod
+
     encoder_created: list[bool] = []
-    monkeypatch.setattr(
-        svc_mod,
-        "_BatchEncoder",
-        lambda **kwargs: encoder_created.append(True),
-    )
-    monkeypatch.undo()  # restore real _QdrantBackend while re-patching _BatchEncoder
     monkeypatch.setattr(
         svc_mod,
         "_BatchEncoder",
@@ -350,7 +409,8 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
     )
     fail_qbin = tmp_path / "fail_qdrant"
     fail_qbin.write_text("#!/bin/sh\nexit 101\n")
-    fail_qbin.chmod(0o755)
+    fail_qbin.chmod(0o644)
+    assert not os.access(fail_qbin, os.X_OK)
     fail_storage = tmp_path / "qstorage"
     (fail_storage / "collections").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="exited early with code 101"):
@@ -372,6 +432,7 @@ def test_retrieval_service_config_validation_and_corpus_errors(tmp_path, monkeyp
             encoder_devices=["cpu"],
             connect_timeout_s=2.0,
         )
+    assert os.access(fail_qbin, os.X_OK)
     assert encoder_created == []
     assert not svc_mod._QdrantBackend._MANAGED_PROCS
 

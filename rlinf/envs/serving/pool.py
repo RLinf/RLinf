@@ -36,6 +36,8 @@ from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
 
 logger = logging.getLogger(__name__)
 
+ALLOCATION_NOT_FOUND_CODE = "allocation_not_found"
+
 _ResultT = TypeVar("_ResultT")
 
 
@@ -696,6 +698,7 @@ class EnvPool:
                 404,
                 f"Client {client_id!r} has no active allocation; "
                 "call allocate() or reset() first.",
+                code=ALLOCATION_NOT_FOUND_CODE,
             )
         if env_index is not None and env_index != alloc.env_index:
             raise RPCError(

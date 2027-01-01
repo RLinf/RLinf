@@ -232,15 +232,16 @@ class _SecondaryPortUnreachableError(OSError):
 class RPCError(RuntimeError):
     """Transport-agnostic application RPC error with an HTTP-style status code."""
 
-    def __init__(self, status: int, message: str) -> None:
-        """Create an RPC error carrying an HTTP-style ``status`` and ``message``."""
+    def __init__(self, status: int, message: str, code: str | None = None) -> None:
+        """Create an RPC error carrying an HTTP-style ``status``, ``message``, and optional ``code``."""
         super().__init__(message)
         self.status = int(status)
         self.message = str(message)
+        self.code: str | None = str(code) if code is not None else None
 
-    def __reduce__(self) -> tuple[type[RPCError], tuple[int, str]]:
-        """Preserve ``status`` and ``message`` when pickled across Ray workers."""
-        return (type(self), (self.status, self.message))
+    def __reduce__(self) -> tuple[type[RPCError], tuple[int, str, str | None]]:
+        """Preserve ``status``, ``message``, and ``code`` when pickled across Ray workers."""
+        return (type(self), (self.status, self.message, self.code))
 
 
 class HTTPResponse(NamedTuple):
@@ -373,6 +374,7 @@ class HTTPServer:
     TUPLE_TAG: ClassVar[str] = "__rlinf_tuple__"
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
+    RPC_ERROR_CODE_HEADER: ClassVar[str] = "X-RLinf-RPC-Code"
     MSGPACK_CONTENT_TYPE: ClassVar[str] = "application/msgpack"
 
     # 2 GiB - 1: fits aiohttp's Cython WebSocketReader 32-bit unsigned int limit.
@@ -1034,7 +1036,21 @@ class HTTPServer:
             )
             if result.status >= 400:
                 err_msg = _extract_error_text(raw, ct, f"HTTP {result.status}")
-                return {"__err__": err_msg, "__status__": int(result.status)}
+                err_env: dict[str, Any] = {
+                    "__err__": err_msg,
+                    "__status__": int(result.status),
+                }
+                err_code = next(
+                    (
+                        v
+                        for k, v in result.headers.items()
+                        if k.lower() == HTTPServer.RPC_ERROR_CODE_HEADER.lower()
+                    ),
+                    None,
+                )
+                if err_code is not None:
+                    err_env["__code__"] = err_code
+                return err_env
             if _is_msgpack_content_type(ct):
                 return {
                     "__ok__": (
@@ -1056,7 +1072,11 @@ class HTTPServer:
                 err_msg = _extract_error_text(
                     raw, result.content_type or "", result.reason or ""
                 )
-                return {"__err__": err_msg, "__status__": int(result.status)}
+                err_env = {"__err__": err_msg, "__status__": int(result.status)}
+                err_code = result.headers.get(HTTPServer.RPC_ERROR_CODE_HEADER)
+                if err_code is not None:
+                    err_env["__code__"] = err_code
+                return err_env
             ct = (result.content_type or "").lower()
             if _is_msgpack_content_type(ct):
                 return {
@@ -1355,6 +1375,8 @@ class HTTPServer:
                         "__err__": exc.message,
                         "__status__": exc.status,
                     }
+                    if exc.code is not None:
+                        reply["__code__"] = exc.code
                 except web.HTTPException as exc:
                     reply = {
                         "__err__": exc.text or exc.reason,
@@ -1600,6 +1622,8 @@ class HTTPServer:
                         "__err__": exc.message,
                         "__status__": exc.status,
                     }
+                    if exc.code is not None:
+                        reply["__code__"] = exc.code
                 except web.HTTPException as exc:
                     reply = {
                         "__err__": exc.text or exc.reason,
@@ -1767,10 +1791,15 @@ class HTTPServer:
                 route_params = {**dict(request.query), **dict(request.match_info)}
                 result = await adapted(payload, route_params)
             except RPCError as exc:
+                err_headers = {self.RPC_ERROR_HEADER: "1"}
+                err_body: dict[str, Any] = {"error": exc.message}
+                if exc.code is not None:
+                    err_headers[self.RPC_ERROR_CODE_HEADER] = exc.code
+                    err_body["code"] = exc.code
                 return web.json_response(
-                    {"error": exc.message},
+                    err_body,
                     status=exc.status,
-                    headers={self.RPC_ERROR_HEADER: "1"},
+                    headers=err_headers,
                 )
             except web.HTTPException as exc:
                 if exc.status >= 400:
@@ -2024,8 +2053,11 @@ class HTTPServer:
             raise RPCError(500, str(exc)) from exc
         envelope = self._response_to_rpc_envelope(result)
         if "__err__" in envelope:
+            raw_code = envelope.get("__code__")
             raise RPCError(
-                int(envelope.get("__status__", 500)), str(envelope["__err__"])
+                int(envelope.get("__status__", 500)),
+                str(envelope["__err__"]),
+                code=str(raw_code) if raw_code is not None else None,
             )
         return envelope["__ok__"]
 
@@ -3517,7 +3549,12 @@ class HTTPClient:
         if isinstance(reply, dict):
             if "__err__" in reply:
                 if "__status__" in reply:
-                    raise RPCError(int(reply["__status__"]), str(reply["__err__"]))
+                    raw_code = reply.get("__code__")
+                    raise RPCError(
+                        int(reply["__status__"]),
+                        str(reply["__err__"]),
+                        code=str(raw_code) if raw_code is not None else None,
+                    )
                 raise RuntimeError(f"Remote RPC {path!r} failed: {reply['__err__']}")
             if "__ok__" in reply:
                 return reply["__ok__"]
@@ -3579,7 +3616,11 @@ class HTTPClient:
         raw = await resp.read()
         err_text = _extract_error_text(raw, resp.content_type or "", resp.reason or "")
         if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-            raise RPCError(resp.status, err_text)
+            raise RPCError(
+                resp.status,
+                err_text,
+                code=resp.headers.get(HTTPServer.RPC_ERROR_CODE_HEADER),
+            )
         raise TransportError(
             f"{label} {verb} {url} failed ({resp.status}): {err_text}",
             status=resp.status,

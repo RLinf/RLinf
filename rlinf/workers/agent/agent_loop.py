@@ -388,20 +388,22 @@ class AgentLoopWorker(Worker):
 
         target = self._resolve_env_target(endpoint=endpoint, env_name=env_name)
         active_group_id = self.current_group_id
-        if group_id is not None:
-            bound_group_id: Optional[Union[str, int]] = group_id
-        elif active_group_id is not None:
-            bound_group_id = self._format_env_group_id(active_group_id)
-        else:
-            bound_group_id = None
-        # Only track targets for active group-runner groups (cleaned in their finally:),
-        # avoiding leaks when callers pass ad-hoc group_id outside a group runner.
+        # Scope and track allocations belonging to the active rollout group so
+        # _cancel_env_group() always cancels the exact namespaced group_id.
         if active_group_id is not None and (
-            group_id is None or group_id == active_group_id
+            group_id is None
+            or (
+                not isinstance(group_id, bool) and str(group_id) == str(active_group_id)
+            )
         ):
+            bound_group_id: Optional[Union[str, int]] = self._format_env_group_id(
+                active_group_id
+            )
             self._group_env_targets.setdefault(active_group_id, set()).add(
                 self._normalize_env_urls(target)
             )
+        else:
+            bound_group_id = group_id
         root = self._get_env_root_client(target, transport)
         if root is not None:
             return root.new_session(
@@ -425,14 +427,49 @@ class AgentLoopWorker(Worker):
     ) -> "EnvClient[Any]":
         """Return a trajectory-scoped :class:`EnvClient` cached in ``generate_context``.
 
-        Reuses one session across all tool turns of the same trajectory;
-        :meth:`run_one_query` closes it automatically on exit or cancellation.
+        Reuses one session per ``env_name`` across all tool turns of the same
+        trajectory; :meth:`run_one_query` closes all open sessions automatically
+        on exit or cancellation.
         """
-        env = generate_context.get("_env_session")
+        cache_key = env_name
+        if (
+            cache_key is None
+            and isinstance(self.env_endpoint, Mapping)
+            and len(self.env_endpoint) == 1
+        ):
+            cache_key = next(iter(self.env_endpoint))
+        sessions: dict[Optional[str], EnvClient[Any]] = generate_context.setdefault(
+            "_env_sessions", {}
+        )
+        env = sessions.get(cache_key)
         if env is None or env.closed:
-            env = self.open_env(env_name=env_name)
-            generate_context["_env_session"] = env
+            env = self.open_env(env_name=cache_key)
+            sessions[cache_key] = env
         return env
+
+    async def _close_trajectory_envs(self, generate_context: dict[str, Any]) -> None:
+        """Close all trajectory-scoped :class:`EnvClient` sessions in ``generate_context``."""
+        sessions = generate_context.pop("_env_sessions", None)
+        if not sessions:
+            return
+
+        async def _close_all() -> None:
+            await asyncio.gather(
+                *(env_session.close() for env_session in list(sessions.values())),
+                return_exceptions=True,
+            )
+
+        close_task = asyncio.create_task(_close_all())
+        cancelled = False
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            with contextlib.suppress(Exception):
+                close_task.result()
+            raise asyncio.CancelledError
 
     async def aclose_env_clients(self) -> None:
         """Close worker-scoped root :class:`EnvClient` transport pools for the active loop."""
@@ -1140,10 +1177,7 @@ class AgentLoopWorker(Worker):
             )
             return await self.post_process(generate_context, output)
         finally:
-            env_session = generate_context.pop("_env_session", None)
-            if env_session is not None:
-                with contextlib.suppress(Exception):
-                    await env_session.close()
+            await self._close_trajectory_envs(generate_context)
 
 
 class MultiAgentLoopWorker(AgentLoopWorker):
@@ -1766,7 +1800,4 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
             return await self.post_process_query(generate_context, output)
         finally:
-            env_session = generate_context.pop("_env_session", None)
-            if env_session is not None:
-                with contextlib.suppress(Exception):
-                    await env_session.close()
+            await self._close_trajectory_envs(generate_context)

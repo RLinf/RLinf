@@ -20,16 +20,18 @@ import asyncio
 import contextlib
 import json
 import sys
+import tempfile
 import uuid
+from pathlib import Path
 from typing import Annotated, Any, ClassVar
 
 from rlinf.envs.agent_env import AgentEnv, ToolSpec, tool
 from rlinf.envs.env import EvalResult
 from rlinf.envs.manifest import cfg_get
-from rlinf.envs.sandbox.base import CoWWorkspaceMixin
+from rlinf.envs.sandbox.base import CoWWorkspaceMixin, Sandbox
 from rlinf.envs.sandbox.container import ContainerSandbox
 
-# Executed inside each isolated per-call directory via
+# Executed inside each isolated per-call sandbox via
 # ``python -u -I -c _RUNNER_SOURCE payload.json``.
 # Reads and unlinks the JSON payload before running untrusted code so
 # concurrent calls cannot interfere or shadow stdlib.
@@ -290,14 +292,25 @@ class Rstar2CodeEnv(AgentEnv):
             )
 
         sb = self.sandboxes["code"]
-        call_dir = f".rstar2-call-{uuid.uuid4().hex[:12]}"
-        payload_rel = f"{call_dir}/payload.json"
+        call_id = f"rstar2-{uuid.uuid4().hex[:12]}"
         payload_bytes = json.dumps({"code": code, "input": input}).encode("utf-8")
 
+        # Clone an ephemeral per-call sandbox rooted in its own temp parent directory so
+        # concurrent calls never share writable workspace state (including '..' traversal)
+        # and cancelled or timed-out container runs are discarded instead of tainting a
+        # shared container.
         async with self._get_semaphore():
+            call_root = Path(tempfile.mkdtemp(prefix=f"rlinf-{call_id}-"))
+            call_workdir = call_root / "work"
+            call_workdir.mkdir()
+            call_sb: Sandbox | None = None
             try:
-                await sb.put_file(payload_rel, payload_bytes)
-                res = await sb.exec(
+                call_sb = await sb.start_clone(
+                    instance_id=call_id,
+                    workdir=call_workdir,
+                )
+                await call_sb.put_file("payload.json", payload_bytes)
+                res = await call_sb.exec(
                     [
                         self._python_bin,
                         "-u",
@@ -307,20 +320,55 @@ class Rstar2CodeEnv(AgentEnv):
                         "payload.json",
                     ],
                     timeout_s=self._timeout_s + 1.0,
-                    cwd=call_dir,
                     env={"RLINF_TIMEOUT_S": str(self._timeout_s)},
                 )
             finally:
-                if sb.workdir is not None:
-                    call_path = sb.workdir / call_dir
-                    CoWWorkspaceMixin.remove_workspace(call_path)
-                    # Fallback for root-owned files created inside a container on a non-root host.
-                    if call_path.exists():
-                        with contextlib.suppress(Exception):
-                            await sb.exec(["rm", "-rf", call_dir], timeout_s=5.0)
-                else:
+
+                async def _cleanup() -> None:
+                    try:
+                        # Clean up files created inside a container (potentially
+                        # root-owned on a non-root host) before removing it.
+                        if call_sb is not None and isinstance(
+                            call_sb, ContainerSandbox
+                        ):
+                            with contextlib.suppress(Exception):
+                                await call_sb.terminate_active_execs()
+                            needs_container_rm = False
+                            try:
+                                CoWWorkspaceMixin.clear_directory(call_workdir)
+                                needs_container_rm = call_workdir.is_dir() and any(
+                                    call_workdir.iterdir()
+                                )
+                            except OSError:
+                                needs_container_rm = True
+                            if needs_container_rm:
+                                with contextlib.suppress(Exception):
+                                    await call_sb.exec(
+                                        [
+                                            "/bin/sh",
+                                            "-c",
+                                            "chmod u+rwx /workspace 2>/dev/null || true; "
+                                            "rm -rf /workspace/* /workspace/.[!.]* /workspace/..?*",
+                                        ],
+                                        timeout_s=5.0,
+                                    )
+                    finally:
+                        if call_sb is not None:
+                            with contextlib.suppress(Exception):
+                                await call_sb.close()
+                        CoWWorkspaceMixin.remove_workspace(call_root)
+
+                cleanup_task = asyncio.create_task(_cleanup())
+                cancelled_in_cleanup = False
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        cancelled_in_cleanup = True
+                if cancelled_in_cleanup:
                     with contextlib.suppress(Exception):
-                        await sb.exec(["rm", "-rf", call_dir], timeout_s=5.0)
+                        cleanup_task.result()
+                    raise asyncio.CancelledError
 
         if not res.timed_out and res.exit_code == 0:
             parts = ["Tool call success"]

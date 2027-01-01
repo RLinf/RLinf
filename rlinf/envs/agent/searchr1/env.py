@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import re
 import string
-from typing import Annotated, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 from rlinf.envs.agent.retrieval.service import RetrievalService
 from rlinf.envs.agent_env import AgentEnv, tool
 from rlinf.envs.env import EvalResult
 from rlinf.envs.manifest import cfg_get
+
+if TYPE_CHECKING:
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
 
 _ANSWER_RE = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
 _ARTICLE_RE = re.compile(r"\b(a|an|the)\b")
@@ -58,11 +61,19 @@ class SearchR1Env(AgentEnv):
 
     optional_sandboxes: ClassVar[tuple[str, ...]] = ("qdrant",)
 
-    def __init__(self, cfg: Any = None) -> None:
+    def __init__(
+        self,
+        cfg: Any = None,
+        *,
+        worker_info: WorkerInfo | None = None,
+    ) -> None:
         self._cfg = cfg
         self._topk: int = max(1, int(cfg_get(cfg, "topk", 3)))
         self._max_doc_chars: int = max(1, int(cfg_get(cfg, "max_doc_chars", 5000)))
-        self._retrieval = RetrievalService.from_cfg(cfg, sandboxes=self.sandboxes)
+        shard_count = worker_info.group_world_size if worker_info is not None else 1
+        self._retrieval = RetrievalService.from_cfg(
+            cfg, sandboxes=self.sandboxes, shard_count=shard_count
+        )
 
     def setup(self, sample: dict[str, Any]) -> str:
         """No-op setup for shared retrieval."""

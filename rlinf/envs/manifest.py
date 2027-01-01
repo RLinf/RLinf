@@ -295,16 +295,21 @@ class EnvManifest:
         *,
         strict: bool = False,
         context: str = "EnvManifest.to_dict()",
-    ) -> str | dict[str, str] | None:
+    ) -> str | dict[str, Any] | None:
         """Serialize ``loader`` to a declarative JSON/YAML reference when importable."""
         if loader is None or isinstance(loader, str):
             return loader
         if isinstance(loader, LazyEnvLoader):
-            if isinstance(loader.resolve, str):
-                return {"lazy_resolver": loader.resolve}
-            ref = cls._importable_ref(loader.resolve)
+            ref = (
+                loader.resolve
+                if isinstance(loader.resolve, str)
+                else cls._importable_ref(loader.resolve)
+            )
             if ref is not None:
-                return {"lazy_resolver": ref}
+                out: dict[str, Any] = {"lazy_resolver": ref}
+                if not loader.explicit_max_clients:
+                    out["explicit_max_clients"] = False
+                return out
             if strict:
                 raise ValueError(
                     f"{context} requires a top-level importable LazyEnvLoader resolver "
@@ -366,7 +371,10 @@ class EnvManifest:
                     f"Expected EnvManifest.loader mapping to contain 'lazy_resolver', "
                     f"got keys {sorted(raw_loader)}."
                 )
-            loader = LazyEnvLoader(str(raw_loader["lazy_resolver"]))
+            loader = LazyEnvLoader(
+                str(raw_loader["lazy_resolver"]),
+                explicit_max_clients=bool(raw_loader.get("explicit_max_clients", True)),
+            )
         else:
             loader = raw_loader
         raw_sandbox = data.get("sandbox")

@@ -1718,18 +1718,26 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
                     == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
                 )
 
-                # Two independent workers using group_id=0 do not cancel each other on a shared server.
+                # Two independent workers using group_id=0 (implicit or explicit) do not
+                # cancel each other on a shared server, and explicit active group_id cancels cleanly.
                 tok_a = worker._group_id_binding.set(0)
                 tok_b = other_worker._group_id_binding.set(0)
                 try:
                     async with (
                         worker.open_env() as env_a,
+                        worker.open_env(group_id=0) as env_a_explicit,
+                        worker.open_env(group_id="0") as env_a_str,
                         other_worker.open_env() as env_b,
                     ):
                         await env_a.call_tool("search", {"keyword": "a"})
+                        await env_a_explicit.call_tool("search", {"keyword": "a2"})
+                        await env_a_str.call_tool("search", {"keyword": "a3"})
                         await env_b.call_tool("search", {"keyword": "b"})
+                        assert len(srv._pool.allocations) == 4
                         await worker._cancel_env_group(0)
-                        # Worker B's group 0 remains untouched and usable.
+                        # Implicit, int, and str active group_id allocations on worker are cancelled,
+                        # while other_worker's group 0 remains untouched and usable.
+                        assert len(srv._pool.allocations) == 1
                         assert (
                             await env_b.call_tool("search", {"keyword": "still-alive"})
                             == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
@@ -1738,23 +1746,31 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
                     worker._group_id_binding.reset(tok_a)
                     other_worker._group_id_binding.reset(tok_b)
 
-                # get_trajectory_env reuses the same session across turns.
+                # get_trajectory_env reuses the same session per env_name across turns.
                 ctx: dict[str, object] = {}
                 env_t1 = worker.get_trajectory_env(ctx)
                 env_t2 = worker.get_trajectory_env(ctx)
                 assert env_t1 is env_t2
                 await env_t1.call_tool("search", {"keyword": "turn1"})
                 await env_t2.call_tool("search", {"keyword": "turn2"})
-                await env_t1.close()
+                await worker._close_trajectory_envs(ctx)
+                assert env_t1.closed
             finally:
                 await worker.aclose_env_clients()
                 await other_worker.aclose_env_clients()
 
-        # 3. WideSeek-R1 parser -> call_env_tools against stateless WideSeekR1Env.
-        async with EnvServer.from_name(
-            "wideseek_r1", env_cfg={"topk": 3, "dummy_mode": True}
-        ) as srv:
+        # 3. WideSeek-R1 parser -> call_env_tools against shared WideSeekR1Env,
+        #    plus multi-env get_trajectory_env caching by env_name.
+        async with (
+            EnvServer.from_name(
+                "wideseek_r1", env_cfg={"topk": 3, "dummy_mode": True}
+            ) as srv,
+            EnvServer.from_name(
+                "searchr1", env_cfg={"topk": 3, "dummy_mode": True}
+            ) as srv_sr,
+        ):
             worker = _make_worker(srv.url)
+            multi_worker = _make_worker({"ws": srv.url, "sr": srv_sr.url})
             try:
                 ws_parser = WideSeekQwenToolCallParser()
                 _, s_reqs = await ws_parser(
@@ -1772,7 +1788,42 @@ def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
                 assert (
                     a_msgs[0]["content"] == "No More Information is Found for this URL."
                 )
+
+                multi_ctx: dict[str, object] = {}
+                env_ws = multi_worker.get_trajectory_env(multi_ctx, env_name="ws")
+                env_sr = multi_worker.get_trajectory_env(multi_ctx, env_name="sr")
+                assert env_ws is not env_sr
+                assert (
+                    multi_worker.get_trajectory_env(multi_ctx, env_name="ws") is env_ws
+                )
+                assert (
+                    multi_worker.get_trajectory_env(multi_ctx, env_name="sr") is env_sr
+                )
+                assert await env_ws.call_tool("search", {"query": "mars"}) == (
+                    "No search results are found."
+                )
+                assert (
+                    await env_sr.call_tool("search", {"keyword": "mars"})
+                    == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
+                )
+                await multi_worker._close_trajectory_envs(multi_ctx)
+                assert env_ws.closed and env_sr.closed
+
+                # Single-entry mapping normalizes env_name=None to its sole key.
+                single_map_worker = _make_worker({"ws": srv.url})
+                try:
+                    s_ctx: dict[str, object] = {}
+                    env_default = single_map_worker.get_trajectory_env(s_ctx)
+                    env_named = single_map_worker.get_trajectory_env(
+                        s_ctx, env_name="ws"
+                    )
+                    assert env_default is env_named
+                    await single_map_worker._close_trajectory_envs(s_ctx)
+                    assert env_default.closed
+                finally:
+                    await single_map_worker.aclose_env_clients()
             finally:
                 await worker.aclose_env_clients()
+                await multi_worker.aclose_env_clients()
 
     asyncio.run(_run())

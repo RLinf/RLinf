@@ -175,10 +175,22 @@ class EnvRegistry:
         with cls._LOCK:
             base = cls._MANIFESTS.get(manifest.name)
         raw_loader = raw.get("loader")
+        base_serialized = (
+            EnvManifest.serialize_loader(base.loader) if base is not None else None
+        )
         same_as_base_loader = (
             base is not None
             and raw_loader is not None
-            and raw_loader == EnvManifest.serialize_loader(base.loader)
+            and (
+                raw_loader == base_serialized
+                or (
+                    isinstance(raw_loader, Mapping)
+                    and isinstance(base_serialized, Mapping)
+                    and raw_loader.get("lazy_resolver") is not None
+                    and raw_loader.get("lazy_resolver")
+                    == base_serialized.get("lazy_resolver")
+                )
+            )
         )
         if base is not None and (not raw_loader or same_as_base_loader):
             # Minimal or installed manifests for registered environments may only
@@ -195,7 +207,14 @@ class EnvRegistry:
                     overrides[f.name] = getattr(base, f.name)
             if "max_clients" not in raw:
                 overrides["max_clients"] = base.max_clients
-            overrides["loader"] = base.loader
+                overrides["loader"] = base.loader
+            elif (
+                isinstance(base.loader, LazyEnvLoader)
+                and not base.loader.explicit_max_clients
+            ):
+                overrides["loader"] = replace(base.loader, explicit_max_clients=True)
+            else:
+                overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
                 overrides["sandbox"] = (
                     dict(base.sandbox)

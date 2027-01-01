@@ -129,23 +129,43 @@ class _PageStore:
     """In-memory URL -> webpage content map loaded lazily from a JSONL file."""
 
     def __init__(self, pages_path: Path | None) -> None:
+        self._pages_path: Path | None = pages_path
         self._pages: dict[str, str] = {}
-        if pages_path is None or not pages_path.is_file():
+        self._loaded: bool = False
+        self._lock = threading.Lock()
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether the webpage store has already been loaded into memory."""
+        return self._loaded
+
+    def ensure_loaded(self) -> None:
+        """Load the JSONL webpage map once on first access."""
+        if self._loaded:
             return
-        logger.info("Loading local webpage store from %s", pages_path)
-        with pages_path.open("r", encoding="utf-8") as fp:
-            for line in fp:
-                line = line.strip()
-                if not line:
-                    continue
-                record = json.loads(line)
-                url = record.get("url")
-                if url is not None:
-                    self._pages[str(url)] = str(record.get("contents") or "")
-        logger.info("Loaded %d webpages from %s", len(self._pages), pages_path)
+        with self._lock:
+            if self._loaded:
+                return
+            pages_path = self._pages_path
+            if pages_path is not None and pages_path.is_file():
+                logger.info("Loading local webpage store from %s", pages_path)
+                loaded: dict[str, str] = {}
+                with pages_path.open("r", encoding="utf-8") as fp:
+                    for line in fp:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        record = json.loads(line)
+                        url = record.get("url")
+                        if url is not None:
+                            loaded[str(url)] = str(record.get("contents") or "")
+                self._pages = loaded
+                logger.info("Loaded %d webpages from %s", len(self._pages), pages_path)
+            self._loaded = True
 
     def access(self, url: str) -> str | None:
         """Return webpage contents for ``url`` (normalizing Wikipedia PHP paths)."""
+        self.ensure_loaded()
         normalized = (
             url.replace("index.php/", "index.php?title=")
             if "index.php/" in url
@@ -604,6 +624,8 @@ class _FaissBackend(_RetrievalBackend):
         return await asyncio.to_thread(self._search_index_sync, vec, topk)
 
     async def access(self, url: str) -> str | None:
+        if not self._pages.is_loaded:
+            await asyncio.to_thread(self._pages.ensure_loaded)
         return self._pages.access(url)
 
     async def close(self) -> None:
@@ -654,6 +676,22 @@ class _QdrantBackend(_RetrievalBackend):
     _MANAGED_LOCK: threading.Lock = threading.Lock()
     _MANAGED_PROCS: dict[Path, _ManagedQdrantProcess] = {}
 
+    @staticmethod
+    def _ensure_executable(path: Path) -> Path:
+        if not os.access(path, os.X_OK):
+            try:
+                path.chmod(path.stat().st_mode | 0o111)
+            except OSError as exc:
+                raise PermissionError(
+                    f"Qdrant binary {path} is not executable and could not be chmod +x "
+                    f"({exc}); run 'chmod +x {path}' first."
+                ) from exc
+            if not os.access(path, os.X_OK):
+                raise PermissionError(
+                    f"Qdrant binary {path} is not executable; run 'chmod +x {path}' first."
+                )
+        return path
+
     @classmethod
     def _acquire_managed_proc(
         cls, qdrant_binary: Path, storage_path: Path
@@ -668,6 +706,7 @@ class _QdrantBackend(_RetrievalBackend):
             if existing is not None:
                 stale = cls._MANAGED_PROCS.pop(key, None)
 
+            qdrant_binary = cls._ensure_executable(qdrant_binary)
             http_port = _pick_free_port()
             managed_grpc = _pick_free_port()
             while managed_grpc == http_port:
@@ -934,6 +973,8 @@ class _QdrantBackend(_RetrievalBackend):
         return hits
 
     async def access(self, url: str) -> str | None:
+        if not self._pages.is_loaded:
+            await asyncio.to_thread(self._pages.ensure_loaded)
         return self._pages.access(url)
 
     async def close(self) -> None:
@@ -953,34 +994,16 @@ class RetrievalService:
         self._backend = backend
         self.is_dummy = bool(is_dummy)
 
-    @staticmethod
-    def _ensure_executable(path: Path) -> Path:
-        if not os.access(path, os.X_OK):
-            try:
-                path.chmod(path.stat().st_mode | 0o111)
-            except OSError as exc:
-                raise PermissionError(
-                    f"Qdrant binary {path} is not executable and could not be chmod +x "
-                    f"({exc}); run 'chmod +x {path}' first."
-                ) from exc
-            if not os.access(path, os.X_OK):
-                raise PermissionError(
-                    f"Qdrant binary {path} is not executable; run 'chmod +x {path}' first."
-                )
-        return path
-
     @classmethod
     def _resolve_qdrant_paths(
         cls, cfg: Any, corpus_dir: Path | None
     ) -> tuple[Path | None, Path | None]:
         raw_bin = cfg_get(cfg, "qdrant_binary", None)
         qdrant_bin = Path(str(raw_bin)).expanduser().resolve() if raw_bin else None
-        if qdrant_bin is not None and qdrant_bin.is_file():
-            qdrant_bin = cls._ensure_executable(qdrant_bin)
         if qdrant_bin is None and corpus_dir is not None:
             for cand in (corpus_dir / "qdrant" / "qdrant", corpus_dir / "qdrant"):
                 if cand.is_file():
-                    qdrant_bin = cls._ensure_executable(cand)
+                    qdrant_bin = cand
                     break
         if qdrant_bin is None:
             which_bin = shutil.which("qdrant")
@@ -1071,6 +1094,7 @@ class RetrievalService:
         cfg: Any,
         *,
         sandboxes: Mapping[str, Sandbox] | None = None,
+        shard_count: int = 1,
     ) -> RetrievalService:
         """Construct the configured :class:`RetrievalService` backend from env config."""
         sbs = sandboxes or {}
@@ -1174,7 +1198,18 @@ class RetrievalService:
                 if raw_prefer_grpc is None
                 else bool(raw_prefer_grpc)
             )
-            qdrant_bin, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
+            if qdrant_url is None:
+                qdrant_bin, qdrant_storage = cls._resolve_qdrant_paths(cfg, corpus_dir)
+                if shard_count > 1:
+                    raise ValueError(
+                        f"Managed local Qdrant cannot run across {shard_count} "
+                        f"EnvServer shards sharing storage directory "
+                        f"{qdrant_storage!r}. Start a single shared retrieval server "
+                        "with 'rlinf env serve' and pass 'env.<split>.endpoint', or "
+                        "pass an external 'qdrant_url'."
+                    )
+            else:
+                qdrant_bin, qdrant_storage = None, None
             raw_search_param = cfg_get(cfg, "qdrant_search_param", None)
             raw_quant_param = cfg_get(cfg, "qdrant_search_quant_param", None)
             search_param = _parse_json_or_mapping(raw_search_param)

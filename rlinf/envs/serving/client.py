@@ -66,6 +66,7 @@ from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
 from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
+from .pool import ALLOCATION_NOT_FOUND_CODE
 from .server import EnvServer
 from .topology import ShardTopologyAggregator, merge_env_meta
 
@@ -1277,11 +1278,8 @@ class EnvClient(Generic[EnvT]):
         rr_owner._rr_counter += 1
         rotated = urls[start:] + urls[:start]
         free_envs = rr_owner._shard_free_envs
-        if free_envs:
-            if self._is_shared:
-                rotated.sort(key=lambda u: free_envs.get(u, 1) <= 0)
-            else:
-                rotated.sort(key=lambda u: -free_envs.get(u, 1))
+        if free_envs and not self._is_shared:
+            rotated.sort(key=lambda u: -free_envs.get(u, 1))
         return rotated
 
     def _require_target_url(self) -> str:
@@ -1702,7 +1700,7 @@ class EnvClient(Generic[EnvT]):
             except RPCError as exc:
                 if exc.status == STOPPED_HTTP_STATUS:
                     raise KeyboardInterrupt(str(exc)) from None
-                if exc.status == 404:
+                if exc.status == 404 and exc.code == ALLOCATION_NOT_FOUND_CODE:
                     if not allocated_now:
                         # Cached allocation was reclaimed server-side (cancel_group or idle timeout);
                         # clear stale ownership under _alloc_lock, re-allocate once, and retry reset.
@@ -1766,13 +1764,17 @@ class EnvClient(Generic[EnvT]):
             except BaseException as exc:
                 if isinstance(exc, RPCError) and exc.status == STOPPED_HTTP_STATUS:
                     raise KeyboardInterrupt(str(exc)) from None
-                is_stale_404 = isinstance(exc, RPCError) and exc.status == 404
+                is_stale_alloc = (
+                    isinstance(exc, RPCError)
+                    and exc.status == 404
+                    and exc.code == ALLOCATION_NOT_FOUND_CODE
+                )
                 is_unavail = self._target is None and _is_shard_unavailable_error(exc)
                 if (
                     self._is_shared
                     and alloc is not None
                     and not retried_failover
-                    and (is_stale_404 or is_unavail)
+                    and (is_stale_alloc or is_unavail)
                 ):
                     if is_unavail:
                         self._unhealthy_urls.add(target_url)
@@ -2291,11 +2293,8 @@ class EnvClient(Generic[EnvT]):
         self._allocation = None
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
-        if released > 0 and alloc.url in self._shard_free_envs:
-            if not self._is_shared:
-                self._shard_free_envs[alloc.url] += released
-            elif self._shard_free_envs[alloc.url] == 0:
-                self._shard_free_envs[alloc.url] = 1
+        if released > 0 and not self._is_shared and alloc.url in self._shard_free_envs:
+            self._shard_free_envs[alloc.url] += released
         return released
 
     async def release(self) -> int:

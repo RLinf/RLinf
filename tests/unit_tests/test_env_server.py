@@ -17050,38 +17050,87 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
                         == "echo:ok"
                     )
 
-        # 7b. Temporary 409 saturation by an independent client does not permanently bias another root.
+        # 7b. Temporary saturation (both during initial connect() and on 409) does not
+        #     permanently bias bounded shared-shard routing, and ordinary 404s do not failover/leak.
         async with (
             EnvServer(_BoundedSharedEnv, num_envs=1) as bs1,
             EnvServer(_BoundedSharedEnv, num_envs=1) as bs2,
         ):
             async with EnvServer.from_endpoints([bs1.url, bs2.url]) as b_head:
-                async with (
-                    bs1.client() as ext1,
-                    bs1.client() as ext2,
-                    b_head.client() as b_root,
-                ):
+                async with bs1.client() as ext1, bs1.client() as ext2:
                     await ext1.allocate()
                     await ext2.allocate()
-                    # bs1 is full; b_root falls over to bs2.
-                    async with b_root.new_session() as s_sat:
-                        assert (
-                            await s_sat.call_tool(
-                                "slow_echo", {"value": "sat", "delay_s": 0.0}
+                    # bs1 is already full when b_root runs connect() (free_envs=0 on /health).
+                    async with b_head.client() as b_root:
+                        await b_root.connect()
+                        # bs1 is full; b_root falls over to bs2.
+                        async with b_root.new_session() as s_sat:
+                            assert (
+                                await s_sat.call_tool(
+                                    "slow_echo", {"value": "sat", "delay_s": 0.0}
+                                )
+                                == "echo:sat"
                             )
-                            == "echo:sat"
-                        )
-                    await ext1.release()
-                    await ext2.release()
-                    c1_b = bs1._pool.envs[0].env.calls
-                    c2_b = bs2._pool.envs[0].env.calls
-                    for idx in range(4):
-                        async with b_root.new_session() as s_rec:
-                            await s_rec.call_tool(
-                                "slow_echo", {"value": f"r{idx}", "delay_s": 0.0}
-                            )
-                    assert bs1._pool.envs[0].env.calls - c1_b == 2
-                    assert bs2._pool.envs[0].env.calls - c2_b == 2
+                        await ext1.release()
+                        await ext2.release()
+                        c1_b = bs1._pool.envs[0].env.calls
+                        c2_b = bs2._pool.envs[0].env.calls
+                        for idx in range(4):
+                            async with b_root.new_session() as s_rec:
+                                await s_rec.call_tool(
+                                    "slow_echo", {"value": f"r{idx}", "delay_s": 0.0}
+                                )
+                        assert bs1._pool.envs[0].env.calls - c1_b == 2
+                        assert bs2._pool.envs[0].env.calls - c2_b == 2
+
+        # 7c. Ordinary 404s (missing file / unknown RPC method / reset raising 404) do not
+        #     failover or leak slots, while a real lost-allocation 404 recovers cleanly.
+        class _SharedFileEnv(AgentEnv):
+            required_sandboxes = ("app",)
+
+            def setup(self, sample):
+                if isinstance(sample, dict) and sample.get("raise_404"):
+                    raise RPCError(404, "task asset not found")
+                return ""
+
+            def evaluate(self, sample=None):
+                del sample
+                return 1.0
+
+            @tool
+            def ping(self) -> str:
+                return "pong"
+
+        async with (
+            EnvServer(
+                _SharedFileEnv, num_envs=1, sandbox={"app": LocalSandbox()}
+            ) as f_s0,
+            EnvServer(
+                _SharedFileEnv, num_envs=1, sandbox={"app": LocalSandbox()}
+            ) as f_s1,
+        ):
+            async with EnvClient([f_s0.url, f_s1.url]) as fc:
+                assert await fc.call_tool("ping") == "pong"
+                orig_url = fc.url
+                with pytest.raises(RPCError) as file_err:
+                    await fc.get_file("no_such_file.txt")
+                assert file_err.value.status == 404
+                assert file_err.value.code is None
+                assert fc.url == orig_url
+                assert len(f_s0._pool.allocations) + len(f_s1._pool.allocations) == 1
+                # Ordinary 404 raised by reset() keeps the client allocation intact without leaking.
+                with pytest.raises(RPCError) as reset_404:
+                    await fc.reset(options={"raise_404": True})
+                assert reset_404.value.status == 404
+                assert reset_404.value.code is None
+                assert fc._allocation is not None
+                assert fc.url == orig_url
+                assert len(f_s0._pool.allocations) + len(f_s1._pool.allocations) == 1
+                # Losing the server-side allocation recovers transparently.
+                owner_srv = f_s0 if orig_url == f_s0.url else f_s1
+                async with owner_srv._pool.lock:
+                    owner_srv._pool.detach_client_locked(fc._client_id)
+                assert await fc.call_tool("ping") == "pong"
 
         # 8. Ownership consistency: explicit EnvManifest(max_clients=1) resets AgentEnv sandboxes,
         #    lazy=True omitting max_clients fails fast on shared AgentEnv, physical+shared is rejected,
@@ -17140,6 +17189,36 @@ def test_shared_agent_env_concurrent_mcp_and_cancel_group():
         finally:
             with EnvRegistry._LOCK:
                 EnvRegistry._MANIFESTS.pop(lazy_bad_name, None)
+
+        # Round-tripping EnvManifest preserves LazyEnvLoader.explicit_max_clients=False,
+        # and legacy lazy manifests without explicit_max_clients still inherit base fields.
+        from rlinf.envs.manifest import LazyEnvLoader
+
+        legacy_libero = EnvRegistry.from_raw_manifest(
+            {
+                "name": "libero",
+                "loader": {"lazy_resolver": "rlinf.envs.sim.libero:load_libero"},
+                "python": "/opt/venv/bin/python",
+            }
+        )
+        assert legacy_libero.batched is True
+
+        lazy_rt_manifest = EnvManifest(
+            name="tmp_lazy_rt_shared",
+            loader=LazyEnvLoader(
+                "rlinf.envs.agent.searchr1:_load_searchr1_env",
+                explicit_max_clients=False,
+            ),
+            max_clients=1,
+        )
+        restored_lazy = EnvManifest.from_dict(lazy_rt_manifest.to_dict())
+        assert isinstance(restored_lazy.loader, LazyEnvLoader)
+        assert restored_lazy.loader.explicit_max_clients is False
+        with pytest.raises(ValueError, match="omitted max_clients"):
+            async with EnvServer.from_manifest(
+                restored_lazy, num_envs=1, env_cfg={"dummy_mode": True}
+            ):
+                pass
         with EnvRegistry._LOCK:
             prev_reg = EnvRegistry._MANIFESTS.get("tmp_max_clients_base")
             EnvRegistry._MANIFESTS["tmp_max_clients_base"] = EnvManifest(
@@ -17233,6 +17312,8 @@ def test_rstar2_code_env_execution_and_schema():
     assert "additionalProperties" not in fn["parameters"]
 
     async def _run():
+        tmp_root = Path(tempfile.gettempdir())
+        before_tmp = set(tmp_root.glob("rlinf-rstar2-*"))
         async with EnvServer.from_name(
             "rstar2_code",
             num_envs=1,
@@ -17278,7 +17359,7 @@ def test_rstar2_code_env_execution_and_schema():
                 assert "ZeroDivisionError at line 3" in out_err
                 assert "error" in out_err.lower()
 
-                # 4. Per-call temp dir + isolated mode prevent snippets from poisoning future calls.
+                # 4. Per-call ephemeral sandboxes isolate workspace files (including '..' traversal).
                 out_poison = await client.call_tool(
                     "python_code_with_standard_io",
                     {
@@ -17286,6 +17367,7 @@ def test_rstar2_code_env_execution_and_schema():
                             "import pathlib\n"
                             "pathlib.Path('math.py').write_text('sqrt = lambda x: -1')\n"
                             "pathlib.Path('junk.txt').write_text('x')\n"
+                            "pathlib.Path('../leaked.txt').write_text('secret')\n"
                             "1 + 1"
                         ),
                         "input": "",
@@ -17295,12 +17377,15 @@ def test_rstar2_code_env_execution_and_schema():
                 out_clean = await client.call_tool(
                     "python_code_with_standard_io",
                     {
-                        "code": "import math, os\n(int(math.sqrt(9)), os.listdir('.'))",
+                        "code": (
+                            "import math, os, pathlib\n"
+                            "(int(math.sqrt(9)), os.listdir('.'), pathlib.Path('../leaked.txt').exists())"
+                        ),
                         "input": "",
                     },
                 )
                 assert out_clean.startswith("Tool call success\n")
-                assert "stdout: (3, [])" in out_clean
+                assert "stdout: (3, [], False)" in out_clean
 
                 # 4. Timeout terminates cleanly and reports 'Timeout error'.
                 out_to = await client.call_tool(
@@ -17340,8 +17425,39 @@ def test_rstar2_code_env_execution_and_schema():
                     assert cancel_exc.value.status in (409, 410)
                 sb = srv._pool.envs[0].sandboxes["code"]
                 assert sb.workdir is not None
-                leftover = list(sb.workdir.glob(".rstar2-*"))
-                assert leftover == []
+                assert list(sb.workdir.iterdir()) == []
+                assert set(tmp_root.glob("rlinf-rstar2-*")) == before_tmp
+
+        # 6. Custom EnvManifest env_vars and ResourceSpec propagate into per-call clones.
+        from rlinf.envs.manifest import ResourceSpec
+
+        custom_manifest = EnvManifest(
+            name="rstar2_custom_env",
+            loader=Rstar2CodeEnv,
+            max_clients=None,
+            env_vars={"RLINF_RSTAR2_MARKER": "from-manifest"},
+            resources=ResourceSpec(cpu=4.0, memory_mb=4096, pids_limit=1024),
+        )
+        async with EnvServer.from_manifest(
+            custom_manifest,
+            num_envs=1,
+            sandbox={"code": LocalSandbox()},
+        ) as custom_srv:
+            parent_sb = custom_srv._pool.envs[0].sandboxes["code"]
+            assert parent_sb._start_spec is not None
+            assert parent_sb._start_spec.resources == ResourceSpec(
+                cpu=4.0, memory_mb=4096, pids_limit=1024
+            )
+            async with custom_srv.client() as cc:
+                out_env = await cc.call_tool(
+                    "python_code_with_standard_io",
+                    {
+                        "code": "import os\nos.environ.get('RLINF_RSTAR2_MARKER')",
+                        "input": "",
+                    },
+                )
+                assert "from-manifest" in out_env
+        assert set(tmp_root.glob("rlinf-rstar2-*")) == before_tmp
 
     asyncio.run(_run())
 
