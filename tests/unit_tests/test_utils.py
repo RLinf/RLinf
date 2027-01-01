@@ -9340,3 +9340,79 @@ def test_policy_loss_and_entropy_respect_valid_action_mask():
         expected_actor = -3.0 if lp_mode == "token_level" else -1.0
         assert actor_loss.item() == pytest.approx(expected_actor)
         assert critic_loss.item() == pytest.approx(0.5)
+
+
+def test_code_verifier_send_reward_request_fallback(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    verify_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "algorithms"
+        / "rewards"
+        / "code"
+        / "code_verifier"
+        / "verify.py"
+    )
+    spec = importlib.util.spec_from_file_location("code_verifier_verify", verify_path)
+    assert spec is not None and spec.loader is not None
+    verify_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify_mod)
+
+    monkeypatch.setenv(
+        "LLMASJUDGE_API_URL", "http://localhost:8000/v1/chat/completions"
+    )
+    monkeypatch.setenv("LLMASJUDGE_API_KEY", "test-key")
+    monkeypatch.setenv("LLMASJUDGE_MODEL", "test-judge")
+
+    def _call(payload):
+        resp = MagicMock()
+        resp.json.return_value = payload
+        session = MagicMock()
+        session.post.return_value = resp
+        return verify_mod.send_reward_request(
+            "prefix", "completion", "reference", session=session
+        )
+
+    valid_payload = {
+        "choices": [
+            {"message": {"content": "<evaluation><score>8.5</score></evaluation>"}}
+        ]
+    }
+    valid_res = _call(valid_payload)
+    assert valid_res == {
+        "success": True,
+        "reward": pytest.approx(0.85),
+        "raw_response": valid_payload,
+        "error": None,
+    }
+
+    fallback_payloads = [
+        {"choices": [{"message": {"content": "plain text without tags"}}]},
+        {"choices": [{"message": {"content": "<evaluation>no score</evaluation>"}}]},
+        {
+            "choices": [
+                {"message": {"content": "<evaluation><score>15</score></evaluation>"}}
+            ]
+        },
+        {"choices": []},
+        {"choices": [{"message": {"content": None}}]},
+    ]
+    for payload in fallback_payloads:
+        res = _call(payload)
+        assert res["success"] is True
+        assert res["reward"] == verify_mod.DEFAULT_REWARD
+        assert res["raw_response"] == payload
+        assert res["error"] is None
+
+    failing_session = MagicMock()
+    failing_session.post.side_effect = RuntimeError("connection refused")
+    err_res = verify_mod.send_reward_request(
+        "prefix", "completion", "reference", session=failing_session
+    )
+    assert err_res["success"] is False
+    assert err_res["reward"] == verify_mod.DEFAULT_REWARD
+    assert err_res["raw_response"] is None
+    assert "connection refused" in err_res["error"]

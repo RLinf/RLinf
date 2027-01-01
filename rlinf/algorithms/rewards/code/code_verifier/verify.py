@@ -182,6 +182,7 @@ def send_reward_request(
     }
 
     # Unified default fallback score to avoid undefined due to early exception
+    reward = DEFAULT_REWARD
 
     try:
         r = session.post(url, json=payload, headers=headers, timeout=timeout)
