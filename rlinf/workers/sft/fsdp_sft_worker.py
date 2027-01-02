@@ -170,6 +170,7 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             metrics = {}
 
             for idx in range(self.gradient_accumulation):
+                self._current_micro_batch_idx = idx
                 # set the gradient accumulation backward_ctx
                 backward_ctx = self.before_micro_batch(
                     self.model,

@@ -17,5 +17,13 @@
 from rlinf.data.datasets.common.epoch import forward_set_epoch
 from rlinf.data.datasets.common.item import DatasetItem, SftDatasetItem
 from rlinf.data.datasets.common.seed import safe_hash
+from rlinf.data.datasets.common.vqa import VqaRecordDataset, VqaSample
 
-__all__ = ["DatasetItem", "SftDatasetItem", "forward_set_epoch", "safe_hash"]
+__all__ = [
+    "DatasetItem",
+    "SftDatasetItem",
+    "VqaRecordDataset",
+    "VqaSample",
+    "forward_set_epoch",
+    "safe_hash",
+]

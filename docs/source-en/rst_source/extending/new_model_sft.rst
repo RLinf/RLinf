@@ -297,6 +297,47 @@ Expected output (exact loss depends on weight initialization):
 
    SFT check passed: samples=8, loss=0.8288, eval_accuracy=0.50
 
+5. Enable Action and VQA Co-Training (Optional)
+-----------------------------------------------
+
+``FSDPVlaSftWorker`` enables joint action and VQA SFT when ``data.vqa`` is set. To support VQA co-training in a VLA model, implement two hooks:
+
+1. Handle ``ForwardType.VQA_SFT`` in ``forward`` by delegating to ``vqa_sft_forward(data=...)`` and returning a scalar loss tensor or a dict containing ``loss``.
+2. Pass ``vqa_dataloader_builder`` to ``register_model``. The builder should return a ``StatefulDataLoader`` (for resumable checkpoints) and can reuse ``VqaRecordDataset`` from ``rlinf.data.datasets.common.vqa`` to load JSON, JSONL, and Parquet files.
+
+.. code-block:: python
+
+   from rlinf.data.datasets.common.vqa import VqaRecordDataset
+   from rlinf.models import register_model
+   from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+
+
+   class MyCoTrainPolicy(BasePolicy):
+       def forward(self, forward_type=ForwardType.SFT, **kwargs):
+           if forward_type == ForwardType.SFT:
+               return self.sft_forward(**kwargs)
+           if forward_type == ForwardType.VQA_SFT:
+               return self.vqa_sft_forward(**kwargs)
+           return super().forward(forward_type=forward_type, **kwargs)
+
+       def vqa_sft_forward(self, data, **kwargs):
+           vqa_loss = self.compute_vqa_ce_loss(data)
+           return {"loss": vqa_loss, "vqa_loss": vqa_loss.detach()}
+
+
+   def build_my_vqa_dataloader(cfg, world_size, rank, vqa_cfg):
+       dataset = VqaRecordDataset(vqa_cfg.train_data_paths)
+       ...
+       return loader, {"num_samples": len(dataset)}
+
+
+   register_model(
+       "my_cotrain_vla",
+       build_my_model,
+       category="embodied",
+       vqa_dataloader_builder=build_my_vqa_dataloader,
+   )
+
 Troubleshooting
 ---------------
 
