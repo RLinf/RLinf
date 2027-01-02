@@ -41,6 +41,7 @@ consecutive frames share many identical bytes and the delta compresses far
 better than the raw frames.
 """
 
+import threading
 from functools import lru_cache
 from typing import Any, Callable, Optional
 
@@ -54,6 +55,17 @@ _INSTALL_HINT = {
     "lz4": "pip install lz4",
     "zstd": "pip install zstandard",
 }
+
+
+class _ZstdThreadLocal(threading.local):
+    """Per-thread cache for native zstd contexts to avoid per-frame allocation."""
+
+    def __init__(self) -> None:
+        self.compressors: dict[int, Any] = {}
+        self.decompressor: Any = None
+
+
+_ZSTD_LOCAL = _ZstdThreadLocal()
 
 
 def _is_image_tensor(value: Any) -> bool:
@@ -72,18 +84,54 @@ def _is_image_tensor(value: Any) -> bool:
 
 def _xor_encode(array: np.ndarray) -> np.ndarray:
     """Replace each frame with its byte-wise XOR against the previous frame."""
+    if array.dtype == np.uint8:
+        n = array.shape[0]
+        flat = np.ascontiguousarray(array).reshape(n, -1)
+        out = np.empty_like(flat)
+        if n > 0:
+            np.copyto(out[0], flat[0])
+            for i in range(1, n):
+                np.bitwise_xor(flat[i], flat[i - 1], out=out[i])
+        return out.reshape(array.shape)
     delta = array.copy()
-    delta[1:] = array[1:] ^ array[:-1]
+    if delta.shape[0] > 1:
+        np.bitwise_xor(array[1:], array[:-1], out=delta[1:])
     return delta
 
 
 def _xor_decode(delta: np.ndarray) -> np.ndarray:
-    """Invert :func:`_xor_encode` via a cumulative XOR along the batch axis."""
-    return np.bitwise_xor.accumulate(delta, axis=0)
+    """Invert :func:`_xor_encode` via a single-pass SIMD prefix XOR along axis 0."""
+    if delta.dtype == np.uint8:
+        n = delta.shape[0]
+        flat = np.ascontiguousarray(delta).reshape(n, -1)
+        out = np.empty_like(flat)
+        if n > 0:
+            np.copyto(out[0], flat[0])
+            for i in range(1, n):
+                np.bitwise_xor(flat[i], out[i - 1], out=out[i])
+        return out.reshape(delta.shape)
+    if delta.shape[0] <= 1:
+        return delta.copy()
+    out = delta.copy()
+    np.bitwise_xor.accumulate(out, axis=0, out=out)
+    return out
+
+
+def _get_zstd_contexts(zstd_module: Any, level: int) -> tuple[Any, Any]:
+    """Return thread-local ``(ZstdCompressor, ZstdDecompressor)`` for ``level``."""
+    compressor = _ZSTD_LOCAL.compressors.get(level)
+    if compressor is None:
+        compressor = zstd_module.ZstdCompressor(level=level)
+        _ZSTD_LOCAL.compressors[level] = compressor
+    if _ZSTD_LOCAL.decompressor is None:
+        _ZSTD_LOCAL.decompressor = zstd_module.ZstdDecompressor()
+    return compressor, _ZSTD_LOCAL.decompressor
 
 
 @lru_cache(maxsize=None)
-def _get_backend(codec: str) -> Callable[..., Any]:
+def _get_backend(
+    codec: str,
+) -> tuple[Callable[[Any, int], bytes], Callable[[bytes], bytes]]:
     """Lazily import and return ``(compress, decompress)`` for ``codec``.
 
     Cached so the backend module is imported and the codec closures are built
@@ -99,7 +147,7 @@ def _get_backend(codec: str) -> Callable[..., Any]:
                 f"`env.obs_compression`."
             ) from exc
 
-        def _compress(raw: bytes, level: int) -> bytes:
+        def _compress(raw: Any, level: int) -> bytes:
             return lz4_frame.compress(raw, compression_level=level)
 
         return _compress, lz4_frame.decompress
@@ -114,11 +162,13 @@ def _get_backend(codec: str) -> Callable[..., Any]:
                 f"`env.obs_compression`."
             ) from exc
 
-        def _compress(raw: bytes, level: int) -> bytes:
-            return zstandard.ZstdCompressor(level=level).compress(raw)
+        def _compress(raw: Any, level: int) -> bytes:
+            compressor, _ = _get_zstd_contexts(zstandard, level)
+            return compressor.compress(raw)
 
         def _decompress(raw: bytes) -> bytes:
-            return zstandard.ZstdDecompressor().decompress(raw)
+            _, decompressor = _get_zstd_contexts(zstandard, 1)
+            return decompressor.decompress(raw)
 
         return _compress, _decompress
 
@@ -134,14 +184,16 @@ def _encode_image(
     compress, _ = _get_backend(codec)
     array = tensor.detach().cpu().numpy()
     use_xor = bool(xor_delta) and array.shape[0] > 1
-    payload = _xor_encode(array) if use_xor else array
+    payload = _xor_encode(array) if use_xor else np.ascontiguousarray(array)
+    # Pass a zero-copy buffer-protocol view directly to the native codec
+    # instead of allocating an extra full-frame `bytes` copy via `.tobytes()`.
     return {
         _CODEC_KEY: codec,
         "shape": list(tensor.shape),
         "dtype": str(tensor.dtype).removeprefix("torch."),
         "device": str(tensor.device),
         "xor": use_xor,
-        "data": compress(np.ascontiguousarray(payload).tobytes(), level),
+        "data": compress(memoryview(payload), level),
     }
 
 
@@ -150,17 +202,27 @@ def _decode_image(marker: dict[str, Any]) -> torch.Tensor:
     _, decompress = _get_backend(marker[_CODEC_KEY])
     raw = decompress(marker["data"])
     np_dtype = np.dtype(marker["dtype"])
-    # `np.frombuffer` returns a read-only view; XOR decoding produces a fresh
-    # writable array, otherwise copy so the resulting tensor owns its memory.
-    array = np.frombuffer(raw, dtype=np_dtype).reshape(marker["shape"])
-    array = _xor_decode(array) if marker["xor"] else array.copy()
-    tensor = torch.from_numpy(array)
+    if marker["xor"]:
+        array = _xor_decode(np.frombuffer(raw, dtype=np_dtype).reshape(marker["shape"]))
+        tensor = torch.from_numpy(array)
+    else:
+        torch_dtype = getattr(torch, marker["dtype"])
+        if not raw:
+            tensor = torch.empty(marker["shape"], dtype=torch_dtype)
+        else:
+            # `bytearray(raw)` gives a fresh writable buffer owned by the returned
+            # tensor without PyTorch non-writable buffer warnings.
+            tensor = torch.frombuffer(bytearray(raw), dtype=torch_dtype).reshape(
+                marker["shape"]
+            )
     # Restore the tensor to the device it was on before compression, mirroring
     # how uncompressed tensors are placed. Fall back to CPU when that device is
     # not addressable from the receiving process (e.g. a CPU-only worker).
     device = marker["device"]
     if device.startswith("cuda") and not torch.cuda.is_available():
         device = "cpu"
+    if device == "cpu":
+        return tensor
     return tensor.to(device=device, dtype=getattr(torch, marker["dtype"]))
 
 

@@ -1691,6 +1691,102 @@ def test_infer_obs_batch_size_raises_when_unbatched():
         infer_obs_batch_size({"obs": {}})
 
 
+@requires_codec
+@pytest.mark.parametrize("codec", _CODECS)
+@pytest.mark.parametrize(
+    "shape", [(0, 8, 8, 3), (1, 8, 8, 3), (2, 8, 8, 3), (3, 8, 8, 3), (17, 8, 8, 3)]
+)
+def test_obs_compression_bit_exact_wire_format_and_edge_shapes(codec, shape):
+    """Compressed bytes must stay bit-identical to the reference XOR + tobytes wire format."""
+    gen = torch.Generator().manual_seed(sum(shape))
+    images = torch.randint(0, 256, shape, dtype=torch.uint8, generator=gen)
+
+    for xor_delta in (False, True):
+        compressed = compress_obs(
+            {"obs": {"main_images": images}},
+            _cfg(codec=codec, xor_delta=xor_delta),
+        )
+        arr = images.numpy()
+        use_xor = xor_delta and arr.shape[0] > 1
+        if use_xor:
+            ref_payload = arr.copy()
+            ref_payload[1:] = arr[1:] ^ arr[:-1]
+        else:
+            ref_payload = np.ascontiguousarray(arr)
+        if codec == "lz4":
+            ref_bytes = lz4.frame.compress(ref_payload.tobytes(), compression_level=1)
+        else:
+            ref_bytes = zstandard.ZstdCompressor(level=1).compress(
+                ref_payload.tobytes()
+            )
+        assert compressed["obs"]["main_images"]["data"] == ref_bytes
+        restored = decompress_obs(compressed)["obs"]["main_images"]
+        assert torch.equal(restored, images)
+
+
+@requires_codec
+@pytest.mark.parametrize("codec", _CODECS)
+def test_obs_compression_noncontiguous_large_tile_and_writable_ownership(codec):
+    from rlinf.utils.obs_compression import _xor_decode, _xor_encode
+
+    # Non-contiguous strided slice input and odd batch size.
+    base = torch.randint(0, 256, (12, 16, 16, 3), dtype=torch.uint8)
+    sliced = base[::2]
+    assert not sliced.is_contiguous()
+    restored = decompress_obs(
+        compress_obs({"obs": {"img": sliced}}, _cfg(codec=codec, xor_delta=True))
+    )["obs"]["img"]
+    assert torch.equal(restored, sliced)
+
+    # Direct _xor_decode must not mutate its input buffer.
+    delta = _xor_encode(base.numpy())
+    delta_snapshot = delta.copy()
+    decoded_np = _xor_decode(delta)
+    assert np.array_equal(delta, delta_snapshot)
+    assert np.array_equal(decoded_np, base.numpy())
+
+    # Multi-block tiled XOR decode (B > _XOR_MAX_BLOCK_FRAMES) and independent ownership.
+    big = torch.randint(0, 256, (11, 64, 64, 3), dtype=torch.uint8)
+    marker = compress_obs({"obs": {"img": big}}, _cfg(codec=codec, xor_delta=True))
+    out1 = decompress_obs(marker)["obs"]["img"]
+    out1.fill_(7)
+    out2 = decompress_obs(marker)["obs"]["img"]
+    assert torch.equal(out2, big)
+
+    # Frame larger than _XOR_TILE_BYTES // 4 exercises block_size == 2 path.
+    wide = torch.randint(0, 256, (5, 512, 512, 3), dtype=torch.uint8)
+    wide_marker = compress_obs(
+        {"obs": {"img": wide}}, _cfg(codec=codec, xor_delta=True)
+    )
+    wide_out = decompress_obs(wide_marker)["obs"]["img"]
+    assert torch.equal(wide_out, wide)
+
+
+@requires_codec
+def test_obs_compression_zstd_multithreaded_levels():
+    from concurrent.futures import ThreadPoolExecutor
+
+    img1 = torch.randint(0, 256, (4, 32, 32, 3), dtype=torch.uint8)
+    img2 = torch.randint(0, 256, (4, 32, 32, 3), dtype=torch.uint8)
+
+    def _roundtrip(args):
+        img, level, xor_delta = args
+        comp = compress_obs(
+            {"obs": {"img": img}},
+            _cfg(codec="zstd", level=level, xor_delta=xor_delta),
+        )
+        return torch.equal(decompress_obs(comp)["obs"]["img"], img)
+
+    tasks = [
+        (img1, 1, True),
+        (img2, 3, True),
+        (img1, 3, False),
+        (img2, 1, False),
+    ] * 4
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(_roundtrip, tasks))
+
+
 def test_env_output_composes_one_transition_object():
     transition = EnvTransition(
         rewards=torch.ones(2, 1),
