@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
@@ -41,6 +42,7 @@ _PROXY_ENV_VARS = (
     "GRPC_PROXY",
 )
 _RETRYABLE_STATUSES = frozenset({500, 502, 503, 504})
+_MSGPACK_SCALARS = frozenset((int, float, str, bytes, bytearray, bool, type(None)))
 
 
 @contextmanager
@@ -399,22 +401,40 @@ class InferenceHTTPClient:
     @staticmethod
     def _to_msgpackable(value: Any) -> Any:
         """Recursively convert torch tensors and tianshou Batch to plain types."""
-        import torch
-
-        try:
-            from tianshou.data import Batch
-
-            if isinstance(value, Batch):
-                value = value.__getstate__()
-        except ImportError:
-            pass
-        if torch.is_tensor(value):
+        value_type = type(value)
+        if value_type in _MSGPACK_SCALARS:
+            return value
+        if value_type is dict:
+            return {
+                k if type(k) is str else str(k): InferenceHTTPClient._to_msgpackable(v)
+                for k, v in value.items()
+            }
+        if value_type is list or value_type is tuple:
+            return [InferenceHTTPClient._to_msgpackable(v) for v in value]
+        tianshou_mod = sys.modules.get("tianshou.data")
+        if tianshou_mod is not None and isinstance(value, tianshou_mod.Batch):
+            value = value.__getstate__()
+            if type(value) is dict:
+                return {
+                    k
+                    if type(k) is str
+                    else str(k): InferenceHTTPClient._to_msgpackable(v)
+                    for k, v in value.items()
+                }
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is not None and isinstance(value, torch_mod.Tensor):
             return value.detach().cpu().numpy()
+        np_mod = sys.modules.get("numpy")
+        if np_mod is not None and value_type is np_mod.ndarray:
+            return value
         if isinstance(value, Mapping):
             return {
-                str(k): InferenceHTTPClient._to_msgpackable(v) for k, v in value.items()
+                k if type(k) is str else str(k): InferenceHTTPClient._to_msgpackable(v)
+                for k, v in value.items()
             }
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        if isinstance(value, Sequence) and not isinstance(
+            value, (str, bytes, bytearray)
+        ):
             return [InferenceHTTPClient._to_msgpackable(v) for v in value]
         return value
 

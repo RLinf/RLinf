@@ -9340,3 +9340,68 @@ def test_policy_loss_and_entropy_respect_valid_action_mask():
         expected_actor = -3.0 if lp_mode == "token_level" else -1.0
         assert actor_loss.item() == pytest.approx(expected_actor)
         assert critic_loss.item() == pytest.approx(0.5)
+
+
+def test_http_client_to_msgpackable_and_msgpack_codec_edge_cases():
+    """Verify _to_msgpackable fast paths and msgpack_codec zero-copy buffer handling."""
+    from collections import OrderedDict
+
+    import numpy as np
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
+
+    tensor = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float32)
+    arr_f16 = np.array([1.0, 2.5], dtype=np.float16)
+    arr_dt = np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[D]")
+    arr_non_contig = np.arange(12, dtype=np.int32).reshape(3, 4)[:, ::2]
+    arr_empty = np.zeros((0, 3), dtype=np.float32)
+    arr_0d = np.array(42, dtype=np.int64)
+
+    nested = OrderedDict(
+        [
+            (
+                "dict",
+                {
+                    1: "one",
+                    "tensor": tensor,
+                    "f16": arr_f16,
+                    "dt": arr_dt,
+                    "strided": arr_non_contig,
+                    "empty": arr_empty,
+                    "scalar0d": arr_0d,
+                    "tuple": (1, True, None, 2.5),
+                    "buf": bytearray(b"raw"),
+                },
+            )
+        ]
+    )
+
+    converted = InferenceHTTPClient._to_msgpackable(nested)
+    assert isinstance(converted, dict)
+    assert isinstance(converted["dict"]["tuple"], list)
+    assert isinstance(converted["dict"]["tensor"], np.ndarray)
+    assert np.array_equal(converted["dict"]["tensor"], tensor.numpy())
+    assert isinstance(converted["dict"]["buf"], bytearray)
+
+    decoded = unpack_msgpack(pack_msgpack(converted))
+    d = decoded["dict"]
+    assert d["1"] == "one"
+    assert np.array_equal(d["tensor"], tensor.numpy())
+    assert d["f16"].dtype == np.float16 and np.array_equal(d["f16"], arr_f16)
+    assert d["dt"].dtype == arr_dt.dtype and np.array_equal(d["dt"], arr_dt)
+    assert np.array_equal(d["strided"], arr_non_contig)
+    assert d["empty"].shape == (0, 3) and d["empty"].dtype == np.float32
+    assert d["scalar0d"].shape == () and int(d["scalar0d"]) == 42
+    assert d["tuple"] == [1, True, None, 2.5]
+    assert d["buf"] == bytearray(b"raw")
+
+    # Dicts with falsey marker keys must pass through untouched.
+    passthrough = {
+        "__ndarray__": False,
+        b"__ndarray__": False,
+        "__npgeneric__": False,
+        b"__npgeneric__": False,
+        "value": 123,
+    }
+    assert unpack_msgpack(pack_msgpack(passthrough)) == passthrough
