@@ -528,6 +528,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               torch_compile: False
 
+   - **π₀.₅ FlashAttention**: To switch π₀.₅ from ``eager`` to ``flash_attention_2`` or ``flash_attention_3`` via ``actor.model.openpi.attn_implementation``, see :ref:`π₀.₅ FlashAttention <openpi-pi05-flashattention>`.
+
    **Gradient checkpointing and FSDP sharding**
 
    - Keep ``gradient_checkpointing: False`` in RL recipes; SFT, CFG, and online DAgger support enabling it alongside ``gradient_checkpointing_use_reentrant: False`` (see :doc:`sft_openpi`).
@@ -579,7 +581,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    **Covered layers and scope**
 
    - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
-   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True`` or a non-``eager`` ``attn_implementation``.
 
    **Verify parity and overhead**
 

@@ -154,6 +154,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "paligemma_variant": str(model_cfg.paligemma_variant),
         "action_expert_variant": str(model_cfg.action_expert_variant),
         "dtype": _pi0_dtype_name(embed_dtype),
+        "attn_implementation": OmegaConf.select(
+            model_cfg, "attn_implementation", default="eager"
+        ),
         "pcd": False,
         "batch_invariant_ops": batch_invariant_ops,
         "pytorch_numerics": bool(
