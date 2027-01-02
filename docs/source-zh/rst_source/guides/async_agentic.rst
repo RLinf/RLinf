@@ -6,7 +6,7 @@
 如何开启
 --------
 
-在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 必须放在不同的 GPU 上，因为两者同时运行；rollout 必须使用 SGLang server 后端，因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
+在 agentic 配置上开启异步训练，需要打开 runner 异步开关，并将 rollout 设为 SGLang server 后端，以便权重同步通过 HTTP 接口暂停和恢复生成。部署上既可以把 actor 和 rollout 放到不同 GPU 上并行运行（分离部署），也可以在单组 GPU 上配合 Megatron actor 与 session server 分时复用显存（共置部署）。以同步 Search-R1 配置为基础，分离部署需要改动以下几行：
 
 .. code-block:: yaml
 
@@ -52,6 +52,15 @@
    * - ``rollout.pause_mode``
      - ``retract``
      - 权重同步时如何处理正在生成的请求
+   * - ``rollout.colocate_drain_timeout_s``
+     - ``15.0``
+     - 共置模式下切换到训练前等待在途单轮生成结束的秒数，超时后退回请求
+   * - ``session_server.colocate_max_pause_s``
+     - ``1800.0``
+     - 共置模式下 GPU 训练暂停生成期间，为 HTTP 请求额外增加的超时秒数
+   * - ``rollout_buffer.colocate_prewarm_groups``
+     - ``0``
+     - 共置模式下 GPU 训练期间允许提前放行到 CPU 做前置准备的组数
 
 运行起来之后，最先要看的是 ``rollout/buffer/admission_wait_inflight_limit`` 和 ``rollout/buffer/admission_wait_buffer_full`` 两个指标，它们说明当前是哪个上限在限制投放。后面两节分别讲遇到哪种情况该怎么调。
 
@@ -131,7 +140,38 @@ Staleness
 
 异步消除的是生成和训练之间的空闲时间，并不会让任何一边本身变快。生成是瓶颈时，步时由 rollout 吞吐决定，准入怎么调都降不下来。以 GLM 参考配置为例，每步生成约 250k token，吞吐约 2000 tok/s，步时下限约为 125–140 s，而训练本身只需要约 85 s。要想更快，只能调整 actor 与 rollout 的 GPU 分配：给 rollout 更多算力，或者用更小的模型生成。
 
+共置部署
+--------
+
+要在同一组 GPU 上分时运行 actor 与 rollout，在保留“如何开启”中异步配置的基础上，将两个组件放到同一组 GPU 上，并开启 ``session_server.enable: true`` 与 Megatron CPU offload：
+
+.. code-block:: yaml
+
+   cluster:
+     num_nodes: 1
+     component_placement:
+       actor: 0-7
+       rollout,reward: 0-7
+
+   session_server:
+     enable: true
+
+   rollout:
+     gpu_memory_utilization: 0.55
+     sglang:
+       enable_weights_cpu_backup: false   # 训练后直接由 actor 同步新权重
+
+   actor:
+     training_backend: megatron
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+生成阶段，在途任务组共用全部 GPU，外部工具调用在 CPU 上并行执行。缓冲攒够一个训练批次后，session server 暂缓转发新的生成请求，等待在途单轮请求在 ``rollout.colocate_drain_timeout_s`` 内完成（超时未完的请求退回 CPU 暂存），随后释放 SGLang 显存切入 Megatron 训练；训练期间，工具返回与会话打分仍在 CPU 上继续完成。
+
+共置模式下可重点观察 ``time/rollout_pause`` 与 ``time/rollout_offload``\ （训推切换耗时）、``rollout/session_server/colocate_retracted_forwards``\ （排空超时后退回 CPU 暂存的请求数）以及 ``rollout/buffer/admission_wait_training_pause``\ （训练期间暂停投放占单步时间的比例）。单机 8 卡可运行配置见 :doc:`Session Server <session_server>` 中的 ``searchr1/train_qwen2.5_coloc_async_session_server``。
+
 限制
 ----
 
-异步 Agent RL 需要 Megatron 或 FSDP actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离部署的 placement。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+异步 Agent RL 需要多轮 agent loop、SGLang server 后端，并采用分离部署（支持 Megatron 或 FSDP actor）或共置部署（需使用开启 CPU offload 的 Megatron actor、``session_server.enable: true`` 与 ``rollout.pause_mode: retract``）。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。

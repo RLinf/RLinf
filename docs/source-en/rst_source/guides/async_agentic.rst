@@ -12,12 +12,13 @@ needs changing and you want to know which one and why.
 Turning It On
 -------------
 
-Asynchronous training is a runner switch on top of an agentic configuration,
-plus two requirements on how the job is deployed. The actor and the rollout
-must sit on separate GPUs, because both run at the same time, and the rollout
-must use the SGLang server backend, because the weight sync pauses and resumes
-generation through the server's HTTP routes. Starting from a synchronous
-Search-R1 configuration, these are the lines that change:
+Asynchronous training is a runner switch on top of an agentic configuration.
+The rollout must use the SGLang server backend so weight sync can pause and
+resume generation over HTTP. You can place the actor and rollout on separate
+GPUs (disaggregated placement) so both run at the same time, or share one GPU
+pool with a Megatron actor and the session server (collocated placement).
+Starting from a synchronous Search-R1 configuration, a disaggregated setup
+changes these lines:
 
 .. code-block:: yaml
 
@@ -67,6 +68,15 @@ likely to touch; the rest of the page explains when.
    * - ``rollout.pause_mode``
      - ``retract``
      - What happens to in-flight requests during a weight sync
+   * - ``rollout.colocate_drain_timeout_s``
+     - ``15.0``
+     - How long collocated runs let active turns finish before retracting them (s)
+   * - ``session_server.colocate_max_pause_s``
+     - ``1800.0``
+     - Extra HTTP timeout while collocated GPUs pause rollout to train (s)
+   * - ``rollout_buffer.colocate_prewarm_groups``
+     - ``0``
+     - Extra groups admitted during collocated training to run pre-inference CPU work
 
 The two metrics to watch first are ``rollout/buffer/admission_wait_inflight_limit``
 and ``rollout/buffer/admission_wait_buffer_full``. They show which of the two
@@ -256,11 +266,55 @@ puts a floor of roughly 125–140 s on the step, while training needs only about
 85 s. To go faster you have to change the GPU split between the actor and the
 rollout, giving the rollout more capacity or generating with a smaller model.
 
+Collocated Placement
+--------------------
+
+To share one GPU pool between the actor and rollout, layer these settings on top
+of `Turning It On`_: place both components on the same GPUs, enable
+``session_server.enable: true``, and turn on Megatron CPU offload.
+
+.. code-block:: yaml
+
+   cluster:
+     num_nodes: 1
+     component_placement:
+       actor: 0-7
+       rollout,reward: 0-7
+
+   session_server:
+     enable: true
+
+   rollout:
+     gpu_memory_utilization: 0.55
+     sglang:
+       enable_weights_cpu_backup: false   # actor syncs fresh weights after training
+
+   actor:
+     training_backend: megatron
+     offload_weight: true
+     offload_grad: true
+     offload_optimizer: true
+
+During generation, in-flight groups use all GPUs while external tool calls run
+on CPU. Once the buffer dispatches a full batch, the session server holds new
+generation requests, gives active turns ``rollout.colocate_drain_timeout_s`` to
+finish before retracting them to CPU, and offloads SGLang from GPU memory so
+Megatron can train while pending tool calls and rewards finish on CPU.
+
+Watch ``time/rollout_pause`` and ``time/rollout_offload`` for phase-switch
+cost, ``rollout/session_server/colocate_retracted_forwards`` for turns
+retracted after the drain timeout, and
+``rollout/buffer/admission_wait_training_pause`` for the step fraction spent
+with prompt admission paused during training. For a runnable single-node
+config, see ``searchr1/train_qwen2.5_coloc_async_session_server`` in
+:doc:`Session Server <session_server>`.
+
 Limitations
 -----------
 
-Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
-agent loop, the SGLang server backend, and a disaggregated placement of
-actor and rollout. There is no off-policy
+Asynchronous agentic RL requires the multi-turn agent loop, the SGLang server
+backend, and either a disaggregated placement (Megatron or FSDP actor) or a
+collocated placement (Megatron actor with CPU offload, ``session_server.enable:
+true``, and ``rollout.pause_mode: retract``). There is no off-policy
 correction: the rollout logprob is used directly as the PPO old logprob, so
 the staleness bounds above keep the training data close to the current policy.

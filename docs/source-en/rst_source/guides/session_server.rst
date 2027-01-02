@@ -40,7 +40,7 @@ Startup config validation for agentic tasks requires:
    * - Setting / Package
      - Requirement
    * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron or FSDP actor
+     - ``True``; Megatron or FSDP actor (disaggregated), or Megatron actor with ``offload_weight``, ``offload_grad``, and ``offload_optimizer: true`` (collocated)
    * - ``session_server.transport``
      - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
    * - ``rollout.router.enable``
@@ -48,11 +48,11 @@ Startup config validation for agentic tasks requires:
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``rollout.pause_mode``
-     - ``retract`` or ``in_place`` (not ``drain``)
+     - ``retract`` or ``in_place`` for disaggregated runs; ``retract`` for collocated runs (not ``drain``)
    * - ``cluster.auto_scheduler``
      - ``False``
    * - Python package
-     - ``sglang_router`` installed
+     - ``sglang_router`` installed (plus ``sglang >= 0.5.12`` for collocated runs)
 
 Example: Search-R1
 ~~~~~~~~~~~~~~~~~~
@@ -68,11 +68,20 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
 
-For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7):
+For a single-node 8-GPU run without a multi-node Ray cluster, run disaggregated FSDP2 (actor on GPUs 0–3, 4 TP1 SGLang servers on GPUs 4–7):
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
+
+Or run collocated Megatron (actor and 8 TP1 SGLang servers time-sharing GPUs 0–7; see :doc:`Async Agentic RL <async_agentic>`):
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_coloc_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=localhost:8000
@@ -242,6 +251,8 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Per-step bytes written to disk and offloaded blob count when ``session_server.disk_offload.dir`` is set.
    * - ``offloaded_disk_bytes``, ``offloaded_groups_active``
      - Live bytes and active offloaded group files on disk; both return to 0 once buffered groups drain.
+   * - ``colocate_retracted_forwards``
+     - Active generation forwards retracted onto CPU after ``rollout.colocate_drain_timeout_s`` before GPU offload in collocated async runs.
 
 Configuration and Limits
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -282,6 +293,9 @@ Configuration and Limits
       * - ``generate_timeout_s``
         - ``600``
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
+      * - ``colocate_max_pause_s``
+        - ``1800``
+        - Extra HTTP timeout budget in seconds added across client and router hops while collocated GPUs pause rollout to train.
       * - ``max_concurrent_requests``
         - ``null``
         - Per-server cap on concurrent encoding and backend HTTP calls for embodied SGLang tasks (``>= 1``; ``null`` auto-derives a limit from the rollout worker count and data-parallel size, at least 2). Unused by agentic tasks, which bound concurrency via ``rollout_buffer.max_inflight_groups``.
@@ -374,8 +388,8 @@ Configuration and Limits
         - ``min_load``
         - How ``manual`` picks an engine for a new group.
       * - ``request_timeout_secs``
-        - ``1800`` (agentic) / ``600`` (embodied)
-        - Router request timeout (must be ``>=`` every generate timeout).
+        - ``1800`` (agentic, or ``>= generate_timeout_s + colocate_max_pause_s`` when collocated) / ``600`` (embodied)
+        - Router request timeout (must cover every generate timeout, plus ``session_server.colocate_max_pause_s`` in collocated async runs).
       * - ``max_idle_secs``
         - ``600``
         - How long the router remembers a group-to-engine binding after its last request.

@@ -3744,13 +3744,57 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if not component_placement.is_disaggregated:
+    if not (component_placement.is_disaggregated or component_placement.is_collocated):
         raise ValueError(
-            "Async agent training requires the actor and the rollout "
-            "to be deployed on separate GPUs (disaggregated placement); "
-            "the current placement mode is "
+            "Async agent training supports only disaggregated or collocated "
+            "placement; the current placement mode is "
             f"{component_placement.placement_mode.name}."
         )
+    if component_placement.is_collocated:
+        if training_backend != "megatron":
+            raise ValueError(
+                "Collocated async agent training currently supports only "
+                "actor.training_backend='megatron' "
+                f"(found {training_backend!r}); FSDP collocated async support "
+                "is planned for a follow-up stage."
+            )
+        if not bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
+            raise ValueError(
+                "Collocated async agent training requires "
+                "session_server.enable=True: generation requests must pass "
+                "through the unified SessionServer forwarding gate across "
+                "GPU phase switches."
+            )
+        offload_weight = bool(
+            OmegaConf.select(cfg, "actor.offload_weight", default=False)
+        )
+        offload_grad = bool(OmegaConf.select(cfg, "actor.offload_grad", default=False))
+        offload_optimizer = bool(
+            OmegaConf.select(cfg, "actor.offload_optimizer", default=False)
+            or OmegaConf.select(cfg, "actor.optim.optimizer_cpu_offload", default=False)
+        )
+        if not (offload_weight and offload_grad and offload_optimizer):
+            raise ValueError(
+                "Collocated async agent training with Megatron requires "
+                "actor.offload_weight=True, actor.offload_grad=True, and "
+                "actor.offload_optimizer=True (or "
+                "actor.optim.optimizer_cpu_offload=True) so Megatron and "
+                "SGLang do not co-reside in GPU memory; found "
+                f"offload_weight={offload_weight}, offload_grad={offload_grad}, "
+                f"offload_optimizer={offload_optimizer}."
+            )
+        if importlib.util.find_spec("sglang") is not None:
+            from importlib.metadata import version as pkg_version
+
+            from packaging.version import parse as parse_version
+
+            sglang_ver = pkg_version("sglang")
+            if parse_version(sglang_ver) < parse_version("0.5.12"):
+                raise ValueError(
+                    "Collocated async agent training requires sglang >= 0.5.12 "
+                    "for memory-occupation offload and request retraction, "
+                    f"found sglang=={sglang_ver}."
+                )
     # Deliberately no setdefault for backend_type: this runs after
     # validate_sglang_cfg, and filling a default here would bypass its
     # mutual-exclusion check between serving_mode and the server backend.
@@ -3822,6 +3866,18 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
+        cfg.rollout.colocate_drain_timeout_s = _coerce_cfg_float(
+            cfg.rollout,
+            "colocate_drain_timeout_s",
+            15.0,
+            path="rollout",
+        )
+        cfg.rollout_buffer.colocate_prewarm_groups = _coerce_cfg_int(
+            cfg.rollout_buffer,
+            "colocate_prewarm_groups",
+            0,
+            path="rollout_buffer",
+        )
     if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
         raise ValueError(
             "rollout_buffer.max_inflight_groups is not set and cannot "
@@ -3907,6 +3963,26 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             f"rollout.pause_mode must be one of in_place/retract/drain, "
             f"found {cfg.rollout.pause_mode!r}."
+        )
+    if (
+        not math.isfinite(cfg.rollout.colocate_drain_timeout_s)
+        or cfg.rollout.colocate_drain_timeout_s < 0
+    ):
+        raise ValueError(
+            "rollout.colocate_drain_timeout_s must be finite and >= 0, "
+            f"found {cfg.rollout.colocate_drain_timeout_s!r}."
+        )
+    if cfg.rollout_buffer.colocate_prewarm_groups < 0:
+        raise ValueError(
+            "rollout_buffer.colocate_prewarm_groups must be >= 0, "
+            f"found {cfg.rollout_buffer.colocate_prewarm_groups!r}."
+        )
+    if component_placement.is_collocated and cfg.rollout.pause_mode != "retract":
+        raise ValueError(
+            "Collocated async agent training requires "
+            "rollout.pause_mode='retract' so SGLang KV cache and weights "
+            "can be offloaded across GPU phase switches, found "
+            f"{cfg.rollout.pause_mode!r}."
         )
     if cfg.data.get("rollout_batch_size", None) is not None:
         actor_dp_size = component_placement.actor_dp_size
@@ -4156,6 +4232,22 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "path. Use 'retract' (default) or 'in_place'."
         )
 
+    generate_timeouts = [
+        float(cfg.session_server.generate_timeout_s),
+        *(
+            float(settings.generate_timeout_s)
+            for settings in cfg.session_server.per_task.values()
+        ),
+    ]
+    component_placement: Optional[ModelParallelComponentPlacement] = None
+    colocate_pause_s = 0.0
+    if OmegaConf.select(cfg, "cluster.component_placement", default=None) is not None:
+        component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+        if component_placement.is_collocated:
+            colocate_pause_s = float(cfg.session_server.colocate_max_pause_s)
+    required_router_timeout = max(generate_timeouts) + colocate_pause_s
+    default_router_timeout = max(1800, math.ceil(required_router_timeout))
+
     # Router defaults: the values validated below are also the ones the
     # session path runs with when the user sets nothing.
     with open_dict(cfg):
@@ -4177,7 +4269,10 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             else router_cfg.get("disable_retries")
         )
         router_cfg.request_timeout_secs = _coerce_cfg_int(
-            router_cfg, "request_timeout_secs", 1800, path="rollout.router"
+            router_cfg,
+            "request_timeout_secs",
+            default_router_timeout,
+            path="rollout.router",
         )
         # int, not float: the router CLI's argparse declares type=int for
         # max-idle-secs, and str(600.0) would make the process exit at
@@ -4222,14 +4317,17 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "tokens, and engine liveness is already watched by the rollout "
             "worker."
         )
-    generate_timeouts = [
-        float(cfg.session_server.generate_timeout_s),
-        *(
-            float(settings.generate_timeout_s)
-            for settings in cfg.session_server.per_task.values()
-        ),
-    ]
-    if max(generate_timeouts) > float(cfg.rollout.router.request_timeout_secs):
+    if required_router_timeout > float(cfg.rollout.router.request_timeout_secs):
+        if colocate_pause_s > 0:
+            raise ValueError(
+                f"rollout.router.request_timeout_secs "
+                f"({cfg.rollout.router.request_timeout_secs}) must be >= "
+                f"max(generate_timeout_s) + session_server.colocate_max_pause_s "
+                f"({max(generate_timeouts)} + {colocate_pause_s} = "
+                f"{required_router_timeout}) in collocated async runs so the "
+                "router does not drop retracted requests parked across GPU "
+                "training phases."
+            )
         raise ValueError(
             f"rollout.router.request_timeout_secs "
             f"({cfg.rollout.router.request_timeout_secs}) must be >= "
@@ -4284,7 +4382,8 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             f"must both be >= 1, found {cfg.session_server.num_servers} and "
             f"{cfg.session_server.payload_shards}."
         )
-    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if component_placement is None:
+        component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -4485,6 +4584,9 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
+        session_cfg.colocate_max_pause_s = _coerce_cfg_float(
+            session_cfg, "colocate_max_pause_s", 1800.0, path="session_server"
+        )
         raw_max_concurrent = session_cfg.get("max_concurrent_requests", None)
         session_cfg.max_concurrent_requests = (
             None
@@ -4575,6 +4677,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         )
     if not cfg.session_server.enable:
         return cfg
+
+    if (
+        not math.isfinite(cfg.session_server.colocate_max_pause_s)
+        or cfg.session_server.colocate_max_pause_s < 0
+    ):
+        raise ValueError(
+            "session_server.colocate_max_pause_s must be finite and >= 0, "
+            f"found {cfg.session_server.colocate_max_pause_s!r}."
+        )
 
     if cfg.session_server.transport not in ("channel", "http"):
         raise ValueError(

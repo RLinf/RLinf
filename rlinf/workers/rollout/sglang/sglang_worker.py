@@ -605,12 +605,28 @@ class SGLangWorker(Worker):
                     if self._cfg_rollout.validate_weight:
                         await self._validate_weight_at_first()
                     if self._placement.is_collocated:
-                        await self.offload_engine()
+                        if self._session_server_enabled and (
+                            self._cfg_rollout is self._cfg.rollout
+                        ):
+                            self.log_info(
+                                "Deferring initial collocated offload until "
+                                "session router registration completes."
+                            )
+                        else:
+                            await self.offload_engine()
                     if self._use_auto_scheduler:
                         asyncio.create_task(self._scheduler.main_loop())
                 elif self.weight_reload == "cpu":
                     if self._placement.is_collocated:
-                        await self.offload_engine()
+                        if self._session_server_enabled and (
+                            self._cfg_rollout is self._cfg.rollout
+                        ):
+                            self.log_info(
+                                "Deferring initial collocated offload until "
+                                "session router registration completes."
+                            )
+                        else:
+                            await self.offload_engine()
             else:
                 if self.enable_offload and not self.only_eval:
                     await self.offload_model()

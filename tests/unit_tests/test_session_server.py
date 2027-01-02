@@ -13583,6 +13583,7 @@ class TestTieredPayloadOffload:
         for fail_in_stop_rollouts in (False, True):
             events: list[str] = []
             runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+            runner.is_collocated = False
             runner._checkpoint_manager = CheckpointManager()
             runner._env_server = RunnerEnvServer(OmegaConf.create({}), split="train")
             runner.global_steps = 0
@@ -13663,3 +13664,464 @@ class TestTieredPayloadOffload:
                 with pytest.raises(RuntimeError, match="boom"):
                     runner.run()
                 assert events == ["stop_residents", "stop_rollouts"]
+
+
+class TestCollocatedAsyncSessionServer:
+    """Pure-CPU tests for collocated async config, forwarding gate, scheduler park, and runner."""
+
+    @staticmethod
+    def _base_coloc_cfg() -> Any:
+        return OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 1,
+                    "component_placement": {"actor,rollout,reward": "0-7"},
+                },
+                "runner": {
+                    "task_type": "reasoning",
+                    "async_mode": True,
+                    "seq_length": 2048,
+                    "max_steps": 10,
+                },
+                "algorithm": {
+                    "group_size": 4,
+                    "n_minibatches": 2,
+                    "sampling_params": {
+                        "do_sample": True,
+                        "temperature": 1.0,
+                        "top_k": -1,
+                        "top_p": 1.0,
+                        "repetition_penalty": 1.0,
+                        "max_new_tokens": 256,
+                    },
+                },
+                "data": {
+                    "rollout_batch_size": 16,
+                    "max_prompt_length": 1024,
+                },
+                "agentloop": {
+                    "task_name": "searchr1",
+                    "is_dynamic_rollout_batch": True,
+                    "max_actor_accept_staleness": 2,
+                },
+                "actor": {
+                    "training_backend": "megatron",
+                    "offload_weight": True,
+                    "offload_grad": True,
+                    "offload_optimizer": True,
+                    "model": {
+                        "tensor_model_parallel_size": 1,
+                        "pipeline_model_parallel_size": 1,
+                        "context_parallel_size": 1,
+                    },
+                },
+                "rollout": {
+                    "rollout_backend": "sglang",
+                    "tensor_parallel_size": 1,
+                    "pipeline_parallel_size": 1,
+                    "max_running_requests": 64,
+                    "return_logprobs": True,
+                    "pause_mode": "retract",
+                    "model": {"model_path": None},
+                    "sglang": {"backend_type": "server"},
+                },
+                "rollout_buffer": {},
+                "session_server": {"enable": True},
+            }
+        )
+
+    def test_collocated_async_config_validation_contracts(self, monkeypatch):
+        from test_placement import create_fake_cluster
+
+        from rlinf.config import validate_async_agent_cfg, validate_session_server_cfg
+
+        fake_cluster = create_fake_cluster(1, accelerators_per_node=8)
+        monkeypatch.setattr("rlinf.config.Cluster", lambda *a, **kw: fake_cluster)
+
+        cfg = self._base_coloc_cfg()
+        cfg = validate_async_agent_cfg(cfg)
+        cfg = validate_session_server_cfg(cfg)
+        assert cfg.rollout.colocate_drain_timeout_s == 15.0
+        assert cfg.rollout_buffer.colocate_prewarm_groups == 0
+        assert cfg.session_server.colocate_max_pause_s == 1800.0
+        assert cfg.rollout.router.request_timeout_secs == 2400
+
+        # Rejects router request_timeout_secs smaller than generate + colocate_max_pause_s.
+        too_short_router = self._base_coloc_cfg()
+        too_short_router.rollout.router = {"request_timeout_secs": 1800}
+        too_short_router = validate_async_agent_cfg(too_short_router)
+        with pytest.raises(ValueError, match="session_server.colocate_max_pause_s"):
+            validate_session_server_cfg(too_short_router)
+
+        # Rejects session_server.enable=False in collocated async mode.
+        cfg_no_ss = self._base_coloc_cfg()
+        cfg_no_ss.session_server.enable = False
+        with pytest.raises(ValueError, match="session_server.enable=True"):
+            validate_async_agent_cfg(cfg_no_ss)
+
+        # Rejects missing Megatron offload flags.
+        for flag in ("offload_weight", "offload_grad", "offload_optimizer"):
+            bad = self._base_coloc_cfg()
+            bad.actor[flag] = False
+            with pytest.raises(ValueError, match="offload_weight=True"):
+                validate_async_agent_cfg(bad)
+
+        # Rejects pause_mode="in_place" in collocated async mode.
+        bad_pause = self._base_coloc_cfg()
+        bad_pause.rollout.pause_mode = "in_place"
+        with pytest.raises(ValueError, match="rollout.pause_mode='retract'"):
+            validate_async_agent_cfg(bad_pause)
+
+        # Rejects FSDP in Phase 1 with an explicit message.
+        bad_fsdp = self._base_coloc_cfg()
+        bad_fsdp.actor.training_backend = "fsdp"
+        with pytest.raises(ValueError, match="actor.training_backend='megatron'"):
+            validate_async_agent_cfg(bad_fsdp)
+
+    def test_searchr1_collocated_yaml_composes_and_validates(self, monkeypatch):
+        from hydra import compose, initialize_config_dir
+        from test_placement import create_fake_cluster
+
+        from rlinf.config import validate_async_agent_cfg, validate_session_server_cfg
+
+        fake_cluster = create_fake_cluster(1, accelerators_per_node=8)
+        monkeypatch.setattr("rlinf.config.Cluster", lambda *a, **kw: fake_cluster)
+
+        cfg_dir = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "../../examples/agent/searchr1/config",
+            )
+        )
+        with initialize_config_dir(version_base="1.1", config_dir=cfg_dir):
+            cfg = compose(config_name="train_qwen2.5_coloc_async_session_server")
+        cfg = validate_async_agent_cfg(cfg)
+        cfg = validate_session_server_cfg(cfg)
+        assert cfg.cluster.num_nodes == 1
+        assert cfg.session_server.enable is True
+        assert cfg.rollout.pause_mode == "retract"
+        assert cfg.rollout.sglang.enable_weights_cpu_backup is False
+
+    def test_agentic_entry_pause_drain_restamps_version_and_leaves_close_open(self):
+        """pause_forwarding drains active turns, blocks new /generate, leaves /close+/reward open, and re-stamps version_start on resume."""
+
+        async def run():
+            loaded_version = 0
+            first_started = asyncio.Event()
+            release_first = asyncio.Event()
+            forwarded_calls: list[int] = []
+            forwarded_timeouts: list[Optional[float]] = []
+
+            class _FakeBackendClient:
+                async def async_post(self, path, body, headers=None, timeout_s=None):
+                    assert path == "/generate"
+                    call_idx = len(forwarded_calls)
+                    forwarded_calls.append(loaded_version)
+                    forwarded_timeouts.append(timeout_s)
+                    if call_idx == 0:
+                        first_started.set()
+                        await release_first.wait()
+                    return {
+                        "text": "ok",
+                        "output_ids": [42, 43],
+                        "meta_info": {
+                            "finish_reason": {"type": "stop"},
+                            "weight_version": loaded_version,
+                            "output_token_logprobs": [
+                                [-0.1, 42, None],
+                                [-0.2, 43, None],
+                            ],
+                            "prompt_tokens": len(body["input_ids"]),
+                            "cached_tokens": 0,
+                        },
+                    }
+
+            class _FakeChannel:
+                def __init__(self, name: str):
+                    self.name = name
+                    self.items: list[Any] = []
+
+                def put(self, item, key=None, async_op=False, weight=0):
+                    self.items.append((key, item))
+
+                    async def _wait():
+                        return None
+
+                    return SimpleNamespace(async_wait=_wait)
+
+                def remove_key(self, key, async_op=False):
+                    async def _wait():
+                        return None
+
+                    return SimpleNamespace(async_wait=_wait)
+
+            cfg = OmegaConf.create(
+                {
+                    "runner": {"task_type": "reasoning", "seq_length": 128},
+                    "algorithm": {
+                        "group_size": 1,
+                        "sampling_params": {"do_sample": False, "max_new_tokens": 8},
+                    },
+                    "rollout": {
+                        "return_logprobs": True,
+                        "detokenize": True,
+                        "router": {"max_idle_secs": 60.0},
+                        "model": {"model_path": None},
+                    },
+                    "session_server": {
+                        "enable": True,
+                        "per_task": {},
+                        "verify_assembly": False,
+                        "topk_log_probs": 0,
+                        "use_media_urls": False,
+                        "chat_template_kwargs": {},
+                    },
+                }
+            )
+            client = _FakeBackendClient()
+            entry = AgenticEntry(
+                cfg,
+                rank=0,
+                select_backend_client=lambda _rk: client,
+                get_min_loaded_version=lambda: loaded_version,
+                record_forward=lambda _dt, _n: None,
+                fail_serving=lambda ctx, exc: (_ for _ in ()).throw(exc),
+                metrics={},
+                generate_timeout_s=0.05,
+                colocate_pause_s=5.0,
+            )
+            agent_out = _FakeChannel("AgentOut")
+            payload_ch = _FakeChannel("Payload0")
+            writer = PayloadWriter(
+                [payload_ch],
+                max_pending_bytes=64 * 1024 * 1024,
+                put_timeout_s=10.0,
+                on_write_failure=entry.note_write_failure,
+                on_peer_failure=lambda exc: (_ for _ in ()).throw(exc),
+            )
+            entry.bind_runtime(agent_output_channel=agent_out, payload_writer=writer)
+
+            # Group 0 starts turn 0 on version 0; Group 1 opens its session too.
+            r0 = await entry.create_session(
+                {
+                    "group_id": 0,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": "searchr1",
+                }
+            )
+            sid0 = r0.content["session_id"]
+            r1 = await entry.create_session(
+                {
+                    "group_id": 1,
+                    "traj_index": 0,
+                    "group_size": 1,
+                    "task_name": "searchr1",
+                }
+            )
+            sid1 = r1.content["session_id"]
+
+            turn0_task = asyncio.create_task(
+                entry.generate(sid0, {"input_ids": [1, 2, 3]})
+            )
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            assert entry.inflight_forward_count == 1
+
+            # Start pause_forwarding with drain=True; release turn0 after 30ms so drain succeeds.
+            pause_task = asyncio.create_task(
+                entry.pause_forwarding(drain=True, drain_timeout_s=5.0)
+            )
+            await asyncio.sleep(0.02)
+            assert entry.is_forwarding_paused()
+            assert not pause_task.done()
+
+            # Group 1 sends /generate while paused -> must park at _forward_gate!
+            parked_gen_task = asyncio.create_task(
+                entry.generate(sid1, {"input_ids": [10, 11]})
+            )
+            await asyncio.sleep(0.02)
+            assert forwarded_calls == [0]
+            assert not parked_gen_task.done()
+
+            # Let Group 0's in-flight forward finish -> pause_forwarding drains to 0!
+            release_first.set()
+            remaining = await asyncio.wait_for(pause_task, timeout=5)
+            assert remaining == 0
+            resp0 = await asyncio.wait_for(turn0_task, timeout=5)
+            assert resp0.status_code == 200
+
+            # While still paused (simulating Megatron GPU training), Group 0 closes & rewards!
+            close0 = await asyncio.wait_for(
+                entry.close_session(sid0, {"kept_lens": {}, "is_end": {"0": True}}),
+                timeout=5,
+            )
+            assert close0.status_code == 200
+            rew0 = await asyncio.wait_for(
+                entry.reward(sid0, {"reward": 1.0}),
+                timeout=5,
+            )
+            assert rew0.status_code == 200
+            assert len(agent_out.items) == 1
+            assert agent_out.items[0][1].group_id == 0
+            assert agent_out.items[0][1].earliest_version == 0
+
+            # Simulate Megatron finishing training and syncing version 1 BEFORE resume_forwarding().
+            loaded_version = 1
+            entry.resume_forwarding()
+            resp1 = await asyncio.wait_for(parked_gen_task, timeout=5)
+            assert resp1.status_code == 200
+            assert resp1.content["weight_version"] == 1
+            await entry.close_session(sid1, {"kept_lens": {}, "is_end": {"0": True}})
+            await entry.reward(sid1, {"reward": 0.5})
+            assert len(agent_out.items) == 2
+            # Because version_start was re-stamped after _forward_gate opened, Group 1's earliest_version is 1 (not 0)!
+            assert agent_out.items[1][1].group_id == 1
+            assert agent_out.items[1][1].earliest_version == 1
+            assert forwarded_timeouts == [
+                pytest.approx(5.05),
+                pytest.approx(5.05),
+            ]
+            await writer.aclose()
+
+        asyncio.run(run())
+
+    def test_session_server_client_timeout_includes_colocate_pause_budget(
+        self, monkeypatch
+    ):
+        from test_placement import create_fake_cluster
+
+        monkeypatch.setattr(
+            "rlinf.workers.rollout.session_server.server_worker.Cluster",
+            lambda *a, **kw: create_fake_cluster(1, accelerators_per_node=8),
+        )
+        coloc_cfg = self._base_coloc_cfg()
+        coloc_cfg.session_server.generate_timeout_s = 600.0
+        coloc_cfg.session_server.payload_put_timeout_s = 300.0
+        coloc_cfg.session_server.colocate_max_pause_s = 1200.0
+
+        worker = SessionServerWorker.__new__(SessionServerWorker)
+        worker._cfg = coloc_cfg
+        worker._server_index = 0
+        worker.task_type = "agentic"
+        worker._generate_timeout_s = 600.0
+        worker._payload_put_timeout_s = 300.0
+        assert worker._client_request_timeout_s() == pytest.approx(
+            600.0 + 300.0 + 1200.0 + 30.0
+        )
+
+        # Disaggregated mode does not add colocate_max_pause_s.
+        disagg_cfg = self._base_coloc_cfg()
+        disagg_cfg.cluster.num_nodes = 2
+        disagg_cfg.cluster.component_placement = {
+            "actor": "0-7",
+            "rollout,reward": "8-15",
+        }
+        monkeypatch.setattr(
+            "rlinf.workers.rollout.session_server.server_worker.Cluster",
+            lambda *a, **kw: create_fake_cluster(2, accelerators_per_node=8),
+        )
+        worker._cfg = disagg_cfg
+        assert worker._client_request_timeout_s() == pytest.approx(600.0 + 300.0 + 30.0)
+
+    @_requires_session_server_deps
+    def test_sgl_scheduler_parks_and_restores_retracted_requests_across_split_onload(
+        self, monkeypatch
+    ):
+        """Paused Scheduler parks retracted requests on release_memory_occupation and restores them only after all tags resume."""
+        from sglang.srt.managers.io_struct import (
+            ReleaseMemoryOccupationReqInput,
+            ResumeMemoryOccupationReqInput,
+        )
+        from sglang.srt.managers.schedule_batch import (
+            Modality,
+            MultimodalDataItem,
+            MultimodalInputs,
+        )
+
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
+            GPU_MEMORY_ALL_TYPES,
+            Scheduler,
+        )
+
+        sched = Scheduler.__new__(Scheduler)
+        sched.offloaded_tags = dict.fromkeys(GPU_MEMORY_ALL_TYPES, False)
+        sched.is_weight_offloaded = False
+        sched._parked_requests = None
+        sched._sync_draft_model = None
+        sched._draft_static_state = None
+        sched.weight_reload = "sync"
+        sched._engine_paused = True
+        sched.enable_overlap = False
+        sched.model_config = SimpleNamespace(is_multimodal=False)
+        sched._rlinf_worker = SimpleNamespace(
+            torch_platform=SimpleNamespace(synchronize=lambda: None)
+        )
+
+        mm_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=torch.zeros((2, 4)),
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 2]])},
+        )
+        mm_inputs = MultimodalInputs(
+            mm_items=[mm_item],
+            mrope_positions=torch.zeros((3, 5), dtype=torch.long),
+        )
+        retracted_req = SimpleNamespace(
+            rid="req-1",
+            origin_input_ids=[10, 11, 12],
+            logprob_start_len=4,
+            is_retracted=False,
+            kv_allocated_len=5,
+            req_pool_idx=7,
+            multimodal_inputs=mm_inputs,
+            finished=lambda: False,
+        )
+        reset_called = []
+        retracted_req.reset_for_retract = lambda: reset_called.append(True)
+
+        sched.waiting_queue = [retracted_req]
+        sched.chunked_req = None
+        sched.last_batch = None
+        sched.cur_batch = None
+        sched.running_batch = SimpleNamespace(
+            reqs=[],
+            filter_batch=lambda keep_indices: None,
+            is_empty=lambda: True,
+        )
+        sched.flush_cache = lambda: True
+        sched.is_fully_idle = lambda: len(sched.waiting_queue) == 0
+        sched._invoke_memory_occupation = lambda op, req: {"op": op}
+
+        from sglang.srt.managers.scheduler import Scheduler as BaseScheduler
+
+        monkeypatch.setattr(BaseScheduler, "pause_generation", lambda self, req: None)
+        restored: list[tuple[Any, bool]] = []
+        monkeypatch.setattr(
+            BaseScheduler,
+            "_add_request_to_queue",
+            lambda self, req, is_retracted=False: (
+                restored.append((req, is_retracted)) or self.waiting_queue.append(req)
+            ),
+        )
+
+        # Offload all tags while a retracted request sits in waiting_queue.
+        sched.release_memory_occupation(ReleaseMemoryOccupationReqInput(tags=None))
+        assert reset_called == [True]
+        assert retracted_req.logprob_start_len == -1
+        assert retracted_req.req_pool_idx is None
+        assert mm_inputs.mrope_positions.shape == (3, 3)
+        assert sched.waiting_queue == []
+        assert list(sched._parked_requests.keys()) == ["req-1"]
+
+        # Split onload step 1: weights only -> parked requests stay parked until KV/CUDAGraph return!
+        sched.resume_memory_occupation(ResumeMemoryOccupationReqInput(tags=["weights"]))
+        assert sched._parked_requests is not None
+        assert restored == []
+
+        # Split onload step 2: kv_cache + cuda_graph -> all tags onloaded -> restores parked requests!
+        sched.resume_memory_occupation(
+            ResumeMemoryOccupationReqInput(tags=["kv_cache", "cuda_graph"])
+        )
+        assert sched._parked_requests is None
+        assert restored == [(retracted_req, True)]
+        assert sched.waiting_queue == [retracted_req]

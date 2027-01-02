@@ -65,7 +65,9 @@ class AsyncAgentRunner(AgentRunner):
     through a `SessionProxy` against the session server group, which forwards
     to the engines through the router and writes the payload itself, so no
     `rollout_serverless` loop runs and the buffer worker and actor consume
-    payload channels instead of inline results.
+    payload channels instead of inline results. In collocated placement, the
+    runner time-shares GPUs across rollout and Megatron training while keeping
+    tool calls and session settlement active on CPU.
     """
 
     def __init__(
@@ -85,11 +87,20 @@ class AsyncAgentRunner(AgentRunner):
         session_server: Optional["SessionServerGroup"] = None,
         session_router: Optional["SGLangRouterWorker"] = None,
     ):
-        assert placement.is_disaggregated, (
-            "AsyncAgentRunner: rollout and actor must be deployed "
-            "separately (disaggregated placement); with a shared placement "
-            "the runner does not manage weight offload / onload."
+        is_collocated = bool(placement.is_collocated)
+        assert placement.is_disaggregated or is_collocated, (
+            "AsyncAgentRunner requires disaggregated or collocated placement; "
+            f"found {placement.placement_mode}."
         )
+        if is_collocated:
+            assert session_server is not None, (
+                "AsyncAgentRunner: collocated async training requires "
+                "session_server.enable=True, found session_server=None."
+            )
+            assert not solid_rollouts, (
+                "AsyncAgentRunner: solid_rollouts are not supported in "
+                f"collocated async mode, found solid_rollouts={sorted(solid_rollouts)}."
+            )
         assert reward is None, (
             "AsyncAgentRunner: reward workers are invoked once per training "
             "step by the synchronous runner and are not supported here; "
@@ -112,8 +123,13 @@ class AsyncAgentRunner(AgentRunner):
             tool_workers,
             solid_rollouts,
         )
+        self.is_collocated = is_collocated
         self.rollout_buffer = rollout_buffer
         self.pause_mode = cfg.rollout.pause_mode
+        self._rollout_paused = False
+        self._colocate_drain_timeout_s = float(cfg.rollout.colocate_drain_timeout_s)
+        self._colocate_prewarm_groups = int(cfg.rollout_buffer.colocate_prewarm_groups)
+        self._last_retracted_forwards = 0
         # With the session server: the entry script (which owns placement)
         # launches a single multi-rank SessionServerGroup plus the router
         # group. Per-rank payload channels are created on each rank's node
@@ -154,19 +170,42 @@ class AsyncAgentRunner(AgentRunner):
         ]
         return self.rollout.execute_on(*ranks)
 
+    def _pause_and_offload_collocated(self) -> None:
+        """Freeze admission, gate & drain SessionServer, then pause & offload SGLang."""
+        assert self._session_server is not None, (
+            "Collocated async pause requires an initialized session server, found None."
+        )
+        # 1. Freeze new prompt admission while letting CPU tool/close work continue.
+        self.rollout_buffer.pause_admission(
+            prewarm_groups=self._colocate_prewarm_groups
+        ).wait()
+        # 2. Gate outbound /generate forwards, drain up to timeout, then retract stragglers.
+        with self.timer("rollout_pause"):
+            remaining = self._session_server.pause_forwarding(
+                drain=True,
+                drain_timeout_s=self._colocate_drain_timeout_s,
+            ).wait()
+            self._last_retracted_forwards = sum(int(count) for count in remaining)
+            self.rollout.pause_generation(self.pause_mode).wait()
+            self._rollout_paused = True
+        # 3. Park retracted requests on CPU and release SGLang GPU memory before training.
+        with self.timer("rollout_offload"):
+            self.rollout.offload_engine().wait()
+
     def _sync_weights_for_instances(
         self,
         version: int,
         instance_ids: Optional[set[int]] = None,
         pause_generation: bool = True,
     ):
-        """Pause generation, sync actor weights to rollout, then resume.
+        """Pause generation (if not already paused), sync actor weights, then resume.
 
-        Order: pause -> transfer (actor pushes, rollout pulls with `version`,
-        actor drops the reshard buffers) -> continue. `instance_ids` selects
-        the rollout instances to sync; pause and continue target the same
-        ones. `pause_generation=False` skips the pause/continue pair: before
-        the rollout serverless loop starts there is no generation to pause.
+        Order: pause (skipped when collocated training already paused rollout) ->
+        transfer (actor pushes, rollout pulls with ``version``, actor drops the
+        reshard buffers, collocated rollout restores KV cache and CUDA graph) ->
+        continue. ``instance_ids`` selects the rollout instances to sync; pause
+        and continue target the same ones. ``pause_generation=False`` skips the
+        pause/continue pair before serving starts.
         """
         assert instance_ids is None, (
             "Syncing a subset of rollout instances is not supported: the "
@@ -174,20 +213,25 @@ class AsyncAgentRunner(AgentRunner):
             "sync_model_to_rollout call, so a subset sync needs the actor "
             "side to change first."
         )
-        if pause_generation:
+        if pause_generation and not self._rollout_paused:
             with self.timer("sync/pause"):
                 self._rollout_target(instance_ids).pause_generation(
                     self.pause_mode
                 ).wait()
+                self._rollout_paused = True
         with self.timer("sync/transfer"):
-            self.actor.sync_model_to_rollout()
+            actor_sync_handle = self.actor.sync_model_to_rollout()
             self._rollout_target(instance_ids).sync_model_from_actor(
                 version=version
             ).wait()
+            actor_sync_handle.wait()
             self.actor.del_reshard_state_dict().wait()
-        if pause_generation:
+            if self.is_collocated:
+                self._rollout_target(instance_ids).onload_kv_cudagraph().wait()
+        if pause_generation and self._rollout_paused:
             with self.timer("sync/continue"):
                 self._rollout_target(instance_ids).continue_generation().wait()
+                self._rollout_paused = False
         for instance_id in self._synced_instances(instance_ids):
             self._rollout_loaded_versions[instance_id] = version
 
@@ -220,9 +264,22 @@ class AsyncAgentRunner(AgentRunner):
             )
             for server_index, node_rank in enumerate(node_ranks)
         ]
-        router_url = attach_workers_to_router(
-            self._session_router, self.rollout, init_router=True
-        )
+        try:
+            router_url = attach_workers_to_router(
+                self._session_router, self.rollout, init_router=True
+            )
+        except BaseException:
+            if self.is_collocated:
+                try:
+                    self.rollout.offload_engine().wait()
+                except Exception as offload_err:
+                    logging.warning(
+                        "Rollout offload after router startup failure raised: "
+                        f"{offload_err}"
+                    )
+            raise
+        if self.is_collocated:
+            self.rollout.offload_engine().wait()
         self._session_server.serve(
             router_url,
             self.agent_output_channel,
@@ -380,35 +437,64 @@ class AsyncAgentRunner(AgentRunner):
                 payload_channels=payload_channels,
             )
             while self.global_steps < self.max_steps:
+                if self._session_server is None:
+                    watched_handles = [agent_handle, buffer_handle, rollout_handle]
+                else:
+                    # The per-rank liveness handles replace the rollout
+                    # serverless handle: any dead session server must end
+                    # the run immediately.
+                    watched_handles = [
+                        agent_handle,
+                        buffer_handle,
+                        *self._session_serve_handles,
+                    ]
                 with self.timer("step"):
-                    # The buffer worker releases the oldest finished
-                    # groups as soon as they form a batch; no need to
-                    # wait for the release to land.
-                    self.rollout_buffer.release_batch(version=self.global_steps)
-
-                    actor_handle: Handle = self.actor.run_training(
-                        input_channel=self.rollout_channel,
-                        version=self.global_steps,
-                        payload_channels=payload_channels,
-                    )
-                    step_start = time.perf_counter()
-                    if self._session_server is None:
-                        watched_handles = [agent_handle, buffer_handle, rollout_handle]
+                    if self.is_collocated:
+                        # Phase 1: keep rollout serving until a full valid batch dispatches.
+                        with self.timer("wait_data"):
+                            release_handle = self.rollout_buffer.release_batch(
+                                version=self.global_steps,
+                                wait_for_dispatch=True,
+                            )
+                            self._wait_actor(release_handle, watched_handles)
+                        # Phase 2: gate SessionServer, drain/retract active turns, offload SGLang.
+                        self._pause_and_offload_collocated()
+                        # Phase 3: train Megatron on shared GPUs while CPU tool I/O continues.
+                        actor_handle: Handle = self.actor.run_training(
+                            input_channel=self.rollout_channel,
+                            version=self.global_steps,
+                            payload_channels=payload_channels,
+                        )
+                        metrics = self._wait_actor(actor_handle, watched_handles)
+                        actor_wait_time = None
                     else:
-                        # The per-rank liveness handles replace the rollout
-                        # serverless handle: any dead session server must end
-                        # the run immediately.
-                        watched_handles = [
-                            agent_handle,
-                            buffer_handle,
-                            *self._session_serve_handles,
-                        ]
-                    metrics = self._wait_actor(actor_handle, watched_handles)
-                    actor_wait_time = time.perf_counter() - step_start
+                        # The buffer worker releases the oldest finished
+                        # groups as soon as they form a batch; no need to
+                        # wait for the release to land.
+                        self.rollout_buffer.release_batch(version=self.global_steps)
+
+                        actor_handle: Handle = self.actor.run_training(
+                            input_channel=self.rollout_channel,
+                            version=self.global_steps,
+                            payload_channels=payload_channels,
+                        )
+                        step_start = time.perf_counter()
+                        metrics = self._wait_actor(actor_handle, watched_handles)
+                        actor_wait_time = time.perf_counter() - step_start
 
                     actor_rollout_metrics = metrics[0][0]
                     actor_training_metrics = metrics[0][1]
                     self.global_steps += 1
+
+                    run_time_exceeded = self.run_timer.is_finished()
+                    _, save_model, is_train_end = check_progress(
+                        self.global_steps,
+                        self.max_steps,
+                        self.cfg.runner.val_check_interval,
+                        self.cfg.runner.save_interval,
+                        1.0,
+                        run_time_exceeded=run_time_exceeded,
+                    )
 
                     # Agent loop idle time since the last step, sampled while
                     # the sync has not yet replaced any rollout weights.
@@ -418,18 +504,26 @@ class AsyncAgentRunner(AgentRunner):
                         for idle_seconds, window_seconds in idle_stats_list
                         if window_seconds > 0
                     ]
-                    with self.timer("sync_weights"):
-                        num_inflight = self.agent_loop.num_inflight_groups().wait()
-                        # The buffer is a single-worker group; wait() returns
-                        # one result per worker.
-                        buffer_metrics = self.rollout_buffer.get_metrics().wait()[0]
-                        self._sync_weights_for_instances(
-                            version=self.global_steps,
-                        )
-                        self.rollout_buffer.set_loaded_versions(
-                            self._rollout_loaded_versions
-                        ).wait()
-                        self._push_loaded_versions_to_session_servers()
+                    num_inflight = self.agent_loop.num_inflight_groups().wait()
+                    # The buffer is a single-worker group; wait() returns
+                    # one result per worker.
+                    buffer_metrics = self.rollout_buffer.get_metrics().wait()[0]
+                    if self.is_collocated:
+                        # Save checkpoints while SGLang is still offloaded from GPUs.
+                        self._maybe_save_checkpoint(save_model)
+                    if not (self.is_collocated and (is_train_end or run_time_exceeded)):
+                        with self.timer("sync_weights"):
+                            # Phase 4: split-onload weight sync, then push v_{t+1} before opening gates.
+                            self._sync_weights_for_instances(
+                                version=self.global_steps,
+                            )
+                            self._push_loaded_versions_to_session_servers()
+                            self.rollout_buffer.set_loaded_versions(
+                                self._rollout_loaded_versions
+                            ).wait()
+                            if self.is_collocated:
+                                self._session_server.resume_forwarding().wait()
+                                self.rollout_buffer.resume_admission().wait()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value
@@ -457,24 +551,18 @@ class AsyncAgentRunner(AgentRunner):
                                 "session_server/forward_time_avg_s"
                             ] = forward_time_total_s / forward_count
 
-                    run_time_exceeded = self.run_timer.is_finished()
-                    _, save_model, is_train_end = check_progress(
-                        self.global_steps,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=run_time_exceeded,
-                    )
-
-                    self._maybe_save_checkpoint(save_model)
+                    if not self.is_collocated:
+                        self._maybe_save_checkpoint(save_model)
 
                 time_metrics = self.timer.consume_durations()
                 time_metrics["training"] = actor_handle.consume_duration()
-                # Wall-clock wait minus the actor's training time: how long
-                # the actor spent waiting for rollout data. The synchronous
-                # runner's time/rollout has no source here.
-                time_metrics["wait_data"] = actor_wait_time - time_metrics["training"]
+                if actor_wait_time is not None:
+                    # Wall-clock wait minus the actor's training time: how long
+                    # the actor spent waiting for rollout data. The synchronous
+                    # runner's time/rollout has no source here.
+                    time_metrics["wait_data"] = (
+                        actor_wait_time - time_metrics["training"]
+                    )
                 logging_steps = (
                     self.global_steps - 1
                 ) * self.cfg.algorithm.n_minibatches
@@ -517,6 +605,14 @@ class AsyncAgentRunner(AgentRunner):
                 rollout_metrics["rollout/buffer/admission_wait_inflight_limit"] = (
                     buffer_metrics["admission_wait_inflight_limit"]
                 )
+                if "admission_wait_training_pause" in buffer_metrics:
+                    rollout_metrics["rollout/buffer/admission_wait_training_pause"] = (
+                        buffer_metrics["admission_wait_training_pause"]
+                    )
+                if self.is_collocated:
+                    rollout_metrics[
+                        "rollout/session_server/colocate_retracted_forwards"
+                    ] = self._last_retracted_forwards
                 rollout_metrics["rollout/buffer/dropped_groups"] = buffer_metrics[
                     "dropped_groups"
                 ]

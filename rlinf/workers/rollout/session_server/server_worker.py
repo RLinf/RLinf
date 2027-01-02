@@ -315,6 +315,7 @@ class SessionServerWorker(Worker):
             metrics=self._metrics,
             generate_timeout_s=self._generate_timeout_s,
             payload_put_timeout_s=self._payload_put_timeout_s,
+            colocate_pause_s=self._colocate_pause_budget_s(),
             get_media_base_url=self._get_media_base_url,
         )
 
@@ -366,6 +367,78 @@ class SessionServerWorker(Worker):
         """Return the cluster node rank hosting this session server worker."""
         return max(0, int(self._cluster_node_rank))
 
+    _colocate_pause_cache: Optional[tuple[int, float]] = None
+
+    def _is_collocated_async(self) -> bool:
+        """Whether this session server runs in a collocated async training layout."""
+        if not bool(OmegaConf.select(self._cfg, "runner.async_mode", default=False)):
+            return False
+        if (
+            OmegaConf.select(self._cfg, "cluster.component_placement", default=None)
+            is None
+        ):
+            return False
+        from rlinf.utils.placement import ModelParallelComponentPlacement
+
+        placement = ModelParallelComponentPlacement(self._cfg, Cluster())
+        return bool(placement.is_collocated)
+
+    def _colocate_pause_budget_s(self) -> float:
+        """Return the cached extra HTTP timeout budget for collocated async pauses."""
+        cached = self._colocate_pause_cache
+        cfg_id = id(self._cfg)
+        if cached is not None and cached[0] == cfg_id:
+            return cached[1]
+        pause_s = 0.0
+        if self._is_collocated_async():
+            pause_s = max(
+                0.0,
+                float(
+                    OmegaConf.select(
+                        self._cfg,
+                        "session_server.colocate_max_pause_s",
+                        default=1800.0,
+                    )
+                    or 0.0
+                ),
+            )
+        self._colocate_pause_cache = (cfg_id, pause_s)
+        return pause_s
+
+    async def pause_forwarding(
+        self,
+        drain: bool = True,
+        drain_timeout_s: Optional[float] = 15.0,
+    ) -> int:
+        """Gate new generation forwards and optionally wait for active ones to drain.
+
+        Args:
+            drain: Whether to wait for active backend ``/generate`` calls to finish.
+            drain_timeout_s: Maximum seconds to wait before returning the remaining
+                in-flight count (``None`` waits indefinitely; ``<= 0`` skips waiting).
+
+        Returns:
+            Number of generation forwards still in flight upon return.
+        """
+        if self._agentic_entry is None:
+            raise RuntimeError(
+                "pause_forwarding requires an initialized agentic session server, "
+                "found _agentic_entry=None"
+            )
+        return await self._agentic_entry.pause_forwarding(
+            drain=drain,
+            drain_timeout_s=drain_timeout_s,
+        )
+
+    async def resume_forwarding(self) -> None:
+        """Re-open generation forwarding after collocated training and weight sync."""
+        if self._agentic_entry is None:
+            raise RuntimeError(
+                "resume_forwarding requires an initialized agentic session server, "
+                "found _agentic_entry=None"
+            )
+        self._agentic_entry.resume_forwarding()
+
     def _client_request_timeout_s(self) -> float:
         """Compute the client-side request timeout advertised in endpoint specs."""
         if self.task_type == "agentic":
@@ -376,9 +449,15 @@ class SessionServerWorker(Worker):
             generate_timeouts = [self._generate_timeout_s] + [
                 float(settings.generate_timeout_s) for settings in per_task.values()
             ]
+            colocate_pause_s = self._colocate_pause_budget_s()
             # Cover the longest engine generate plus payload write backpressure
-            # plus local server overhead between router response and HTTP return.
-            return max(generate_timeouts) + self._payload_put_timeout_s + 30.0
+            # plus optional collocated training pause plus local server overhead.
+            return (
+                max(generate_timeouts)
+                + self._payload_put_timeout_s
+                + colocate_pause_s
+                + 30.0
+            )
         if self._only_eval:
             if self._embodied_entry is None:
                 raise RuntimeError(
@@ -805,6 +884,9 @@ class SessionServerWorker(Worker):
         self._stopping = True
         first_error: Optional[BaseException] = None
 
+        if self._agentic_entry is not None:
+            self._agentic_entry.notify_stopping()
+
         if self._channel_server_task is not None:
             channel_task = self._channel_server_task
             self._channel_server_task = None
@@ -832,6 +914,18 @@ class SessionServerWorker(Worker):
                     if first_error is None:
                         first_error = exc
             self._active_tasks.clear()
+
+        if (
+            self._agentic_entry is not None
+            and self._agentic_entry.inflight_forward_count > 0
+        ):
+            # Stranded /generate forwards (e.g. parked on an offloaded collocated
+            # engine at final-step shutdown) would otherwise block http_server.close().
+            try:
+                await self._close_backend_clients()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
 
         if self._http_server_task is not None or self._http_server is not None:
             http_task = self._http_server_task

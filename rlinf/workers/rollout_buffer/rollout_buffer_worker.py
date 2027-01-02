@@ -91,6 +91,7 @@ class RolloutBuffer:
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "training_pause": 0.0,
         }
         # The wait currently in progress (start time and block reason),
         # None while admission is not suspended. get_step_metrics charges
@@ -103,6 +104,8 @@ class RolloutBuffer:
         self._metrics_window_start = time.monotonic()
         self._admission_event = asyncio.Event()
         self._admission_event.set()
+        self._admission_paused: bool = False
+        self._prewarm_budget: int = 0
         # Weight version each rollout instance has loaded; None before
         # the first sync. Release-time staleness checks run against the
         # minimum; admission does not depend on it.
@@ -215,16 +218,38 @@ class RolloutBuffer:
     def _buffered_groups(self) -> int:
         return sum(len(task["buffer"]) for task in self.tasks.values())
 
+    def pause_admission(self, prewarm_groups: int = 0) -> None:
+        """Freeze new prompt admission while collocated GPUs train.
+
+        Args:
+            prewarm_groups: Number of additional groups permitted to start
+                pre-inference CPU work before suspending admission.
+        """
+        if prewarm_groups < 0:
+            raise ValueError(f"prewarm_groups must be >= 0, got {prewarm_groups!r}")
+        self._admission_paused = True
+        self._prewarm_budget = int(prewarm_groups)
+        if self._prewarm_budget > 0:
+            self._admission_event.set()
+
+    def resume_admission(self) -> None:
+        """Re-open prompt admission after collocated training finishes."""
+        self._admission_paused = False
+        self._prewarm_budget = 0
+        self._admission_event.set()
+
     def _admission_block_reason(self) -> Optional[str]:
         """Why admission is blocked right now, or None when it is not.
 
         Checked again after every wake-up: a wake does not imply a slot
-        freed. Reports the in-flight limit first so a caller blocked by
-        both learns the capacity reason. The second condition counts
-        in-flight groups too: they enter the buffer on completion, so
-        `buffer_full` means the buffer would be full once every in-flight
-        group finishes.
+        freed. Reports training pause first, then the in-flight limit so a
+        caller blocked by both capacity limits learns the capacity reason.
+        The final condition counts in-flight groups too: they enter the
+        buffer on completion, so `buffer_full` means the buffer would be
+        full once every in-flight group finishes.
         """
+        if self._admission_paused and self._prewarm_budget <= 0:
+            return "training_pause"
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
         if self.inflight_groups() + self._buffered_groups() >= (
@@ -264,6 +289,8 @@ class RolloutBuffer:
         the prompt onto the dataloader channel: the slot is taken even
         while the prompt is still queued.
         """
+        if self._admission_paused and self._prewarm_budget > 0:
+            self._prewarm_budget -= 1
         group_id = self.next_group_id
         self.next_group_id += 1
         task = self._task(task_name)
@@ -484,6 +511,11 @@ class RolloutBuffer:
                 if window > 0
                 else 0.0
             ),
+            "admission_wait_training_pause": (
+                self._step_admission_wait["training_pause"] / window
+                if window > 0
+                else 0.0
+            ),
             "repeatedly_dropped_prompts": sum(
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
@@ -516,6 +548,7 @@ class RolloutBuffer:
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
+            "training_pause": 0.0,
         }
         self._step_batch_issue_versions = 0
         self._step_batch_oldest_issue_version_ratio = 0.0
@@ -563,6 +596,8 @@ class RolloutBufferWorker(Worker):
         self._payload_channels: list[Channel] = []
         self._blob_cleaner = AsyncPayloadBlobCleaner()
         self._pending_fetch: Optional[asyncio.Future] = None
+        self._ready_event: asyncio.Event = asyncio.Event()
+        self._release_waiter: Optional[asyncio.Future[None]] = None
 
     async def run_continuously(
         self,
@@ -586,6 +621,7 @@ class RolloutBufferWorker(Worker):
         self._resident_task = asyncio.current_task()
         self._rollout_channel = rollout_channel
         self._payload_channels = list(payload_channels or [])
+        self._ready_event.set()
         admission = asyncio.create_task(self._run_admission(dataloader_channel))
         receive = asyncio.create_task(
             self._run_receive(agent_output_channel, rollout_channel)
@@ -595,8 +631,19 @@ class RolloutBufferWorker(Worker):
         except asyncio.CancelledError:
             # stop(): in-flight prompts are dropped, the run is ending.
             return
+        except BaseException as exc:
+            waiter = self._release_waiter
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(exc)
+            self._release_waiter = None
+            raise
         finally:
             self._resident_task = None
+            self._ready_event.clear()
+            waiter = self._release_waiter
+            if waiter is not None and not waiter.done():
+                waiter.cancel()
+            self._release_waiter = None
             for task in (admission, receive):
                 task.cancel()
             await asyncio.gather(admission, receive, return_exceptions=True)
@@ -760,6 +807,11 @@ class RolloutBufferWorker(Worker):
                 await rollout_channel.put(delivery, async_op=True).async_wait()
             else:
                 await rollout_channel.put(result, async_op=True).async_wait()
+        waiter = self._release_waiter
+        if waiter is not None:
+            if not waiter.done():
+                waiter.set_result(None)
+            self._release_waiter = None
 
     async def _release_payload(self, metadata: GroupMetadata) -> None:
         """Drop a discarded group's payload from its channel.
@@ -778,13 +830,18 @@ class RolloutBufferWorker(Worker):
         if ref.blob_locator:
             await self._blob_cleaner.release_locator(ref.blob_locator)
 
-    async def release_batch(self, version: int):
+    async def release_batch(
+        self, version: int, wait_for_dispatch: bool = False
+    ) -> None:
         """Request a training batch of the oldest buffered groups.
 
-        If the buffer already holds a full batch it is dispatched from
-        here; otherwise the request is held and dispatched by the receive
-        coroutine once enough groups have arrived.
+        Args:
+            version: Actor weight version consuming the released batch.
+            wait_for_dispatch: When True, await until every group of the batch
+                has been written to ``rollout_channel`` before returning.
         """
+        if wait_for_dispatch and self._rollout_channel is None:
+            await self._ready_event.wait()
         assert self.buffer.pending_release_version is None, (
             "a release request is already pending; the runner must wait "
             "for the actor to consume the previous batch before releasing "
@@ -794,12 +851,66 @@ class RolloutBufferWorker(Worker):
             "release_batch was called before run_continuously wired the "
             "rollout channel."
         )
-        self.buffer.pending_release_version = version
-        if self.buffer.can_release():
-            await self._dispatch_release(self._rollout_channel)
+        waiter: Optional[asyncio.Future[None]] = (
+            asyncio.get_running_loop().create_future() if wait_for_dispatch else None
+        )
+        self._release_waiter = waiter
+        try:
+            self.buffer.pending_release_version = version
+            if self.buffer.can_release():
+                await self._dispatch_release(self._rollout_channel)
+            if waiter is not None:
+                await waiter
+        finally:
+            if waiter is not None and self._release_waiter is waiter:
+                self._release_waiter = None
 
-    async def set_loaded_versions(self, versions: dict[int, int]):
+    async def pause_admission(self, prewarm_groups: int = 0) -> None:
+        """Suspend new prompt admission during collocated GPU training.
+
+        Args:
+            prewarm_groups: Number of additional groups permitted to start
+                pre-inference CPU work before admission suspends.
+        """
+        self.buffer.pause_admission(prewarm_groups=prewarm_groups)
+
+    async def resume_admission(self) -> None:
+        """Resume prompt admission after collocated GPU training."""
+        self.buffer.resume_admission()
+
+    async def set_loaded_versions(self, versions: dict[int, int]) -> None:
+        """Record loaded rollout weight versions and evict newly stale buffered groups."""
         self.buffer.set_loaded_versions(versions)
+        if (
+            self.max_actor_accept_staleness is not None
+            and self.buffer.min_loaded_version() is not None
+        ):
+            min_ver = self.buffer.min_loaded_version()
+            evicted_payloads: list[GroupMetadata] = []
+            drop_error: Optional[BaseException] = None
+            for task_name, task in list(self.buffer.tasks.items()):
+                for group_id in self.buffer.stale_group_ids(
+                    task, min_ver, self.max_actor_accept_staleness
+                ):
+                    metadata = task["buffer"][group_id][0]
+                    evicted_payloads.append(metadata)
+                    if drop_error is None:
+                        try:
+                            self.buffer.drop_group(
+                                group_id,
+                                "stale",
+                                self.max_dropped_groups_per_step,
+                                already_buffered=True,
+                                task_name=task_name,
+                            )
+                        except BaseException as exc:
+                            drop_error = exc
+                    else:
+                        task["buffer"].pop(group_id, None)
+            for metadata in evicted_payloads:
+                await self._release_payload(metadata)
+            if drop_error is not None:
+                raise drop_error
 
     async def get_metrics(self) -> dict:
         return self.buffer.get_step_metrics()

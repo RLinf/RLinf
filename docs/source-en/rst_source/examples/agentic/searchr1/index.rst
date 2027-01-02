@@ -229,7 +229,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
            'data.train_data_paths=["./Search-R1-Data/searchr1_train_glm.jsonl"]' \
            tools.search.server_addr=localhost:8000
 
-      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server—including a single-node 8-GPU FSDP2 example—see :doc:`Session Server </rst_source/guides/session_server>`.
+      See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for tuning ``max_inflight_groups``, ``max_buffered_groups``, ``max_actor_accept_staleness``, and ``rollout.pause_mode`` (retract, in_place, drain). To run with the session server—including single-node 8-GPU disaggregated FSDP2 and collocated Megatron setups—see :doc:`Session Server </rst_source/guides/session_server>`.
 
       .. dropdown:: Async metrics, resume, and limitations
 
@@ -237,7 +237,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          **Resume:** checkpoints save the dataloader position to ``data/data.pt`` and skip prompts already issued before saving (192 on the default Qwen config: 128 in-flight/buffered + 64 prefetched).
 
-         **Limitations:** requires a Megatron or FSDP actor, multi-turn agent loop, SGLang server backend, and disaggregated placement; uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
+         **Limitations:** requires the multi-turn agent loop, SGLang server backend, and either disaggregated placement (Megatron or FSDP actor) or collocated placement (Megatron actor with CPU offload and ``session_server.enable: true``); uses rollout logprobs directly (``algorithm.recompute_logprobs: False``); monitor ``dropped_groups`` when enabling ``reject_equal_reward`` (``max_dropped_groups_per_step`` defaults to 10 × batch size).
 
 Visualization and Results
 -------------------------

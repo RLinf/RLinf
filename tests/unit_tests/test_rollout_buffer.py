@@ -245,8 +245,11 @@ def _make_worker(
     worker._resident_task = None
     worker._data_iter = None
     worker._rollout_channel = None
+    worker._payload_channels = []
     worker._blob_cleaner = AsyncPayloadBlobCleaner()
     worker._pending_fetch = None
+    worker._ready_event = asyncio.Event()
+    worker._release_waiter = None
     return worker
 
 
@@ -1672,3 +1675,163 @@ def test_prefilter_rollout_metrics_handle_none_rewards():
     assert metrics["raw_rollout_reward_mean"] == pytest.approx(1.4)
     assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
     assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+
+
+class TestCollocatedAsyncBufferControls:
+    """Collocated async synchronization barriers, admission freeze, and version pruning."""
+
+    def test_release_batch_wait_for_dispatch_blocks_until_valid_batch_dispatched(self):
+        """wait_for_dispatch resolves only after stale pruning and full batch push."""
+
+        async def run():
+            worker = _make_worker(
+                rollout_batch_size=2,
+                max_inflight_groups=6,
+                max_buffered_groups=8,
+                max_actor_accept_staleness=1,
+                num_samples=16,
+            )
+            payload_channel = _RecordingPayloadChannel()
+            dataloader_channel = _QueueChannel()
+            agent_output_channel = _QueueChannel()
+            rollout_channel = _QueueChannel()
+            resident = asyncio.create_task(
+                worker.run_continuously(
+                    agent_output_channel,
+                    dataloader_channel,
+                    rollout_channel,
+                    [payload_channel],
+                )
+            )
+            try:
+                for _ in range(4):
+                    await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
+                # Buffer 1 stale group (v=0) and 1 fresh group (v=2).
+                agent_output_channel.put(_ref_result(0, earliest_version=0))
+                agent_output_channel.put(_ref_result(1, earliest_version=2))
+                await asyncio.sleep(0.05)
+
+                release_task = asyncio.create_task(
+                    worker.release_batch(version=2, wait_for_dispatch=True)
+                )
+                await asyncio.sleep(0.05)
+                # Group 0 was pruned as stale (2 - 0 > 1), leaving only 1 group,
+                # so release_task must still be waiting!
+                assert not release_task.done()
+                assert payload_channel.removed == [0]
+                assert rollout_channel._queue.empty()
+
+                # Second valid group arrives: batch of 2 dispatches and unblocks release_task.
+                agent_output_channel.put(_ref_result(2, earliest_version=1))
+                await asyncio.wait_for(release_task, timeout=5)
+                delivered = [
+                    rollout_channel._queue.get_nowait(),
+                    rollout_channel._queue.get_nowait(),
+                ]
+                assert [d.group_id for d in delivered] == [1, 2]
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_pause_and_resume_admission_allows_prewarm_and_inflight_settlement(self):
+        """Paused admission honors prewarm budget, blocks further prompts, and keeps buffering finished groups."""
+
+        async def run():
+            worker = _make_worker(
+                rollout_batch_size=2,
+                max_inflight_groups=8,
+                max_buffered_groups=8,
+                num_samples=16,
+            )
+            dataloader_channel = _QueueChannel()
+            agent_output_channel = _QueueChannel()
+            rollout_channel = _QueueChannel()
+
+            # Pause admission before starting with prewarm_groups=1: exactly 1 group may issue.
+            await worker.pause_admission(prewarm_groups=1)
+            resident = asyncio.create_task(
+                worker.run_continuously(
+                    agent_output_channel, dataloader_channel, rollout_channel
+                )
+            )
+            try:
+                first = await asyncio.wait_for(
+                    dataloader_channel._queue.get(), timeout=5
+                )
+                assert first.group_ids == [0]
+                await asyncio.sleep(0.05)
+                assert dataloader_channel._queue.empty()
+                assert worker.buffer._admission_block_reason() == "training_pause"
+
+                # In-flight group finishes while training is active: receive still buffers it!
+                agent_output_channel.put(_result(group_id=0, rewards=[0.0, 1.0]))
+                await asyncio.sleep(0.05)
+                assert worker.buffer._buffered_groups() == 1
+                assert dataloader_channel._queue.empty()
+
+                # Resume admission: remaining slots fill immediately and wait ratio is recorded.
+                await worker.resume_admission()
+                second = await asyncio.wait_for(
+                    dataloader_channel._queue.get(), timeout=5
+                )
+                assert second.group_ids == [1]
+                metrics = await worker.get_metrics()
+                assert 0.0 < metrics["admission_wait_training_pause"] <= 1.0
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_set_loaded_versions_proactively_prunes_stale_buffered_groups(self):
+        """Advancing loaded_versions drops over-stale buffered groups and frees their payloads."""
+
+        async def run():
+            worker = _make_worker(
+                rollout_batch_size=2,
+                max_inflight_groups=4,
+                max_buffered_groups=8,
+                max_actor_accept_staleness=1,
+                num_samples=8,
+            )
+            payload_channel = _RecordingPayloadChannel()
+            dataloader_channel = _QueueChannel()
+            agent_output_channel = _QueueChannel()
+            rollout_channel = _QueueChannel()
+            resident = asyncio.create_task(
+                worker.run_continuously(
+                    agent_output_channel,
+                    dataloader_channel,
+                    rollout_channel,
+                    [payload_channel],
+                )
+            )
+            try:
+                for _ in range(2):
+                    await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
+                await worker.set_loaded_versions({0: 0})
+                agent_output_channel.put(_ref_result(0, earliest_version=0))
+                agent_output_channel.put(_ref_result(1, earliest_version=1))
+                await asyncio.sleep(0.05)
+                assert worker.buffer._buffered_groups() == 2
+
+                # Advance loaded version to 2: group 0 (2 - 0 = 2 > 1) is pruned immediately;
+                # group 1 (2 - 1 = 1 <= 1) stays buffered.
+                await worker.set_loaded_versions({0: 2})
+                assert payload_channel.removed == [0]
+                assert set(_task_state(worker.buffer, None)["buffer"]) == {1}
+
+                # Synchronous drop-cap failure in release_batch still clears _release_waiter.
+                worker.max_dropped_groups_per_step = 0
+                agent_output_channel.put(_ref_result(2, earliest_version=1))
+                await asyncio.sleep(0.05)
+                with pytest.raises(RuntimeError, match="dropped"):
+                    await worker.release_batch(version=5, wait_for_dispatch=True)
+                assert worker._release_waiter is None
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())

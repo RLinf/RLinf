@@ -287,6 +287,7 @@ class AgenticEntry:
         metrics: dict[str, int | float],
         generate_timeout_s: float = 600.0,
         payload_put_timeout_s: float = 300.0,
+        colocate_pause_s: float = 0.0,
         sampling_params: Optional[dict] = None,
         get_media_base_url: Optional[Callable[[], str]] = None,
     ) -> None:
@@ -299,6 +300,7 @@ class AgenticEntry:
         self._metrics = metrics
         self._generate_timeout_s = float(generate_timeout_s)
         self._payload_put_timeout_s = float(payload_put_timeout_s)
+        self._colocate_pause_s = max(0.0, float(colocate_pause_s))
 
         session_server_cfg = cfg.session_server
         self._max_seq_length = int(cfg.runner.seq_length)
@@ -365,6 +367,12 @@ class AgenticEntry:
         self._next_payload_shard = 0
         self._reported_groups: dict[int, tuple[str, ...]] = {}
         self._reported_sessions: dict[str, int] = {}
+        self._forward_gate = asyncio.Event()
+        self._forward_gate.set()
+        self._inflight_forward_count: int = 0
+        self._all_forwards_drained = asyncio.Event()
+        self._all_forwards_drained.set()
+        self._stopping: bool = False
 
         for key in (
             "session_server/chat_tool_call_parse_failed",
@@ -387,6 +395,55 @@ class AgenticEntry:
             ):
                 self._image_placeholder_id = self._chat_entry.image_placeholder_id
         self._setup_visual_logit_bias()
+
+    @property
+    def inflight_forward_count(self) -> int:
+        """Number of generation requests currently in flight to backend engines."""
+        return self._inflight_forward_count
+
+    def is_forwarding_paused(self) -> bool:
+        """Whether outbound generation forwarding is currently gated."""
+        return not self._forward_gate.is_set()
+
+    async def pause_forwarding(
+        self,
+        *,
+        drain: bool = True,
+        drain_timeout_s: Optional[float] = 15.0,
+    ) -> int:
+        """Close the forwarding gate and optionally wait for in-flight turns to drain.
+
+        Args:
+            drain: Whether to wait for active backend ``/generate`` calls to finish.
+            drain_timeout_s: Maximum seconds to wait before returning the remaining
+                in-flight count (``None`` waits indefinitely; ``<= 0`` skips waiting).
+
+        Returns:
+            Number of generation forwards still in flight upon return.
+        """
+        self._forward_gate.clear()
+        if drain and self._inflight_forward_count > 0:
+            if drain_timeout_s is None:
+                await self._all_forwards_drained.wait()
+            elif drain_timeout_s > 0:
+                try:
+                    await asyncio.wait_for(
+                        self._all_forwards_drained.wait(),
+                        timeout=float(drain_timeout_s),
+                    )
+                except asyncio.TimeoutError:
+                    pass
+        return self._inflight_forward_count
+
+    def resume_forwarding(self) -> None:
+        """Re-open the forwarding gate so parked turn requests proceed."""
+        if not self._stopping:
+            self._forward_gate.set()
+
+    def notify_stopping(self) -> None:
+        """Unblock any requests parked on the forwarding gate during shutdown."""
+        self._stopping = True
+        self._forward_gate.set()
 
     def _get_text_tokenizer(self) -> Any:
         """Lazily load the model tokenizer for text-only incremental generate calls."""
@@ -1049,9 +1106,25 @@ class AgenticEntry:
                 else:
                     forwarded.pop("image_data", None)
 
+        await self._forward_gate.wait()
+        if self._stopping:
+            return None, (503, "the session server is stopping")
+
         group = self._groups.get(session.group_id)
         if group is None or group.discard_reason is not None:
             return None, (410, f"group {session.group_id} was discarded")
+        refusal = self._turn_refusal(session)
+        if refusal is not None:
+            return None, refusal
+        # Re-sample version_start after waking: a collocated weight sync pushes
+        # v_{t+1} while the gate is closed, before resume_forwarding() sets it.
+        version_start = self._get_min_loaded_version()
+        if version_start is None:
+            return None, (
+                500,
+                "no loaded weight versions were recorded; the runner must "
+                "call set_loaded_versions before the first generate",
+            )
 
         if image_hashes is not None:
             placeholder_err = self._validate_image_placeholders(
@@ -1120,9 +1193,16 @@ class AgenticEntry:
             if group.discard_reason is not None:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
-                result = await self._forward_generate(
-                    forwarded, routing_key, group.task_name
-                )
+                self._inflight_forward_count += 1
+                self._all_forwards_drained.clear()
+                try:
+                    result = await self._forward_generate(
+                        forwarded, routing_key, group.task_name
+                    )
+                finally:
+                    self._inflight_forward_count -= 1
+                    if self._inflight_forward_count == 0:
+                        self._all_forwards_drained.set()
             except Exception as exc:
                 logger.error(
                     "Session server generate forward failed (group %d, traj %d): %r",
@@ -1341,8 +1421,9 @@ class AgenticEntry:
         """
         import aiohttp
 
-        timeout_s = self._per_task_generate_timeout_s.get(
-            task_name, self._generate_timeout_s
+        timeout_s = (
+            self._per_task_generate_timeout_s.get(task_name, self._generate_timeout_s)
+            + self._colocate_pause_s
         )
         headers = {"X-SMG-Routing-Key": str(routing_key)}
         max_retries = 3

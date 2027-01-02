@@ -3,12 +3,12 @@ Session Server 架构
 
 在 RLinf 中，session server 是多轮 Agent 与具身 SGLang 工作流统一的 rollout 数据面。在多轮 Agent 训练中，它通过 HTTP（``/generate`` 与 OpenAI 兼容的 ``/v1/chat/completions``）代理 SGLang server，将同组轨迹固定路由到同一个服务实例以复用前缀 KV Cache，并把大体积轨迹数据保存在 rollout 节点本地，不经主节点中转。
 
-session server 数据面与调度方式、placement 相互独立，同步或共置（collocated）Runner 同样可以复用这套服务组与本地 Payload Channel。多轮 Agent 训练在分离式异步 Runner（``runner.async_mode: true``）与 Megatron 或 FSDP Actor 上使用 HTTP 传输（``session_server.transport: http``），下文即按这一端到端流程展开；具身 SGLang 评测与 RL 训练复用同一套 worker 组并走 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。如需接入其他自定义 Runner，见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+session server 数据面与调度方式、placement 相互独立，同步或自定义 Runner 同样可以复用这套服务组与本地 Payload Channel（见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`）。多轮 Agent 训练在内置异步 Runner（``runner.async_mode: true``）上使用 HTTP 传输（``session_server.transport: http``），支持分离式 placement（Megatron 或 FSDP Actor）与分时共享 GPU 的共置式 placement（Megatron Actor）；具身 SGLang 评测与训练通过 RLinf channel 传输（``session_server.transport: channel``，见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`）。
 
 端到端架构
 ----------
 
-在 RLinf 内置的异步配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
+在分离式异步配置下，Actor 与 Rollout 放置在互不重叠的 GPU 上，Actor 更新权重期间采样持续运行（共置异步配置则在同一组 GPU 上分时运行这三个平面）。主节点负责任务调度与过滤（**控制面**），rollout 节点负责推理生成、多轮或具身交互与轨迹本地暂存（**统一数据面**），Actor 节点负责拉取轨迹并更新权重（**训练面**）。
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/agentic_rl/session_server_architecture_v2_zh.svg
    :align: center
@@ -65,7 +65,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
      - 在独立进程中封装外部检索或有状态代码沙箱与环境，避免 I/O 阻塞推理。
    * - **数据集与配置**
      - 必选
-     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并为 Actor 与 Rollout 分配独立 GPU。
+     - 提供任务 prompt 或初始状态数据集，在 YAML 中开启 ``runner.async_mode: true`` 与 ``session_server.enable: true``，设置 ``agentloop.task_name``，并配置分离式 GPU placement 或共置式 Megatron placement。
 
 内置配置支持使用 Megatron 或 FSDP Actor 运行多轮文本与工具调用 Agent。多模态 Agent 训练支持 FSDP 与 Megatron-Bridge Qwen3-VL / Qwen3.5-VL Actor，通过共享 SGLang Router 转发多模态 TITO ``input_ids + image_data`` 并以内容寻址 ``/media/<sha256>`` URL 缓存历史图像；其他 Megatron 模型在收到多模态 payload 时会直接报错退出。白盒与黑盒的代码接入边界见 :doc:`新增 Agent <../extending/agents/index>`。如果工作流需要不同的执行调度循环，可按下一节方式在自定义 Runner 中复用同一套数据面。
 
@@ -74,7 +74,7 @@ Runner、Rollout Buffer、session server、Payload Channel、SGLang Server 与 A
 在其他 Runner 中复用数据面
 --------------------------
 
-如需采用其他执行循环（如同步或共置 Runner、自定义多阶段调度，或拥有独立 Runner 的有状态环境工作流），可以将支持 HTTP 或 RLinf channel 的 session server 代理与本地 Payload Channel 直接接入目标 Runner。
+如需采用其他执行循环（如同步 Runner、自定义多阶段调度，或拥有独立 Runner 的有状态环境工作流），可以将支持 HTTP 或 RLinf channel 的 session server 代理与本地 Payload Channel 直接接入目标 Runner。
 
 接入 session server 的自定义 Runner 需满足两项契约：
 
