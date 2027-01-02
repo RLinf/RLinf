@@ -4238,6 +4238,190 @@ def test_streaming_keeps_aborted_and_unfinished_takes_but_not_discards(tmp_path)
     assert takes == [(2, False), (2, True), (2, False)]
 
 
+class _RollingFakeEpisode:
+    """Small episode view used to exercise rolling index bookkeeping."""
+
+    def __init__(self, frames):
+        self.frames = frames
+        self.column_names = ["state", "intervene_flag"]
+        self.flags = np.asarray(
+            [bool(frame["intervene_flag"]) for frame in frames], dtype=np.bool_
+        )
+
+    def __len__(self):
+        return len(self.frames)
+
+
+class _RollingFakeStore:
+    """In-memory store substitute that keeps the public frame access contract."""
+
+    def __init__(self):
+        self.frames = []
+        self.num_episodes = 0
+
+    def _prepare_episode_dataset(self, ep_frames, base=None, episode_index=None):
+        del base, episode_index
+        return {"dataset": _RollingFakeEpisode(ep_frames), "base": len(self.frames)}
+
+    def _commit_prepared_episode(self, prepared_episode):
+        self.frames.extend(prepared_episode["dataset"].frames)
+        self.num_episodes += 1
+        return len(prepared_episode["dataset"].frames)
+
+    def __len__(self):
+        return len(self.frames)
+
+    def __getitem__(self, index):
+        return self.frames[index]
+
+
+def _rolling_fake_dataset(monkeypatch, tmp_path, **kwargs):
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+    monkeypatch.setattr(
+        RollingLeRobotDataset,
+        "_new_in_memory_store",
+        lambda self: _RollingFakeStore(),
+    )
+    return RollingLeRobotDataset(
+        root_dir=tmp_path,
+        min_frames=0,
+        in_memory_mode=True,
+        **kwargs,
+    )
+
+
+def test_rolling_lerobot_window_rebases_shards_and_sampling(monkeypatch, tmp_path):
+    dataset = _rolling_fake_dataset(monkeypatch, tmp_path, window_size=3)
+    for shard_id in range(4):
+        dataset.append_episode_to_memory(
+            tmp_path / f"id_{shard_id}",
+            [
+                {
+                    "state": np.asarray([shard_id * 2 + offset]),
+                    "intervene_flag": True,
+                }
+                for offset in range(2)
+            ],
+        )
+
+    assert len(dataset) == 3
+    assert dataset._physical_base_offset == 4
+    assert dataset._sub_datasets == [tmp_path / "id_2", tmp_path / "id_3"]
+    assert dataset._cumulative_lengths == [0, 2, 4]
+    assert [int(dataset[index]["state"][0]) for index in range(len(dataset))] == [
+        5,
+        6,
+        7,
+    ]
+    assert dataset._logical_to_physical(0) == 5
+
+    stats = dataset.get_stats()
+    assert stats["physical_frames"] == 8
+    assert stats["total_logical_samples"] == 8
+    assert stats["logical_samples"] == 3
+    assert stats["total_frames"] == 3
+    assert stats["num_sub_datasets"] == 2
+    assert stats["shard_cache_shards"] == 2
+
+
+def test_rolling_lerobot_window_crops_intervene_indices(monkeypatch, tmp_path):
+    from rlinf.data.datasets.dagger import dataset as dataset_module
+
+    monkeypatch.setattr(
+        dataset_module,
+        "_hf_column_to_numpy_bool_1d",
+        lambda episode, key: episode.flags,
+    )
+    dataset = _rolling_fake_dataset(
+        monkeypatch,
+        tmp_path,
+        chunk_size=2,
+        require_all_intervene=True,
+        window_size=3,
+    )
+    for shard_id in range(4):
+        dataset.append_episode_to_memory(
+            tmp_path / f"id_{shard_id}",
+            [
+                {
+                    "state": np.asarray([shard_id * 3 + offset]),
+                    "intervene_flag": offset < 2,
+                }
+                for offset in range(3)
+            ],
+        )
+
+    assert len(dataset) == 3
+    assert dataset._valid_physical_indices == [3, 6, 9]
+    assert dataset._window_valid_slice_lo == 0
+    assert dataset._physical_base_offset == 3
+    assert dataset._sub_datasets == [
+        tmp_path / "id_1",
+        tmp_path / "id_2",
+        tmp_path / "id_3",
+    ]
+    assert dataset._cumulative_lengths == [0, 3, 6, 9]
+    assert [int(dataset[index]["state"][0]) for index in range(len(dataset))] == [
+        3,
+        6,
+        9,
+    ]
+    stats = dataset.get_stats()
+    assert stats["total_logical_samples"] == 4
+    assert stats["logical_samples"] == 3
+    assert stats["physical_frames"] == 12
+
+
+def test_rolling_lerobot_window_preserves_active_video_window_shard_and_rebases(
+    monkeypatch, tmp_path
+):
+    dataset = _rolling_fake_dataset(
+        monkeypatch,
+        tmp_path,
+        chunk_size=2,
+        video_window_size=3,
+        window_size=2,
+    )
+
+    def _make_frames(start, count):
+        return [
+            {"state": np.asarray([start + offset]), "intervene_flag": True}
+            for offset in range(count)
+        ]
+
+    # Active shard with no complete video window yet must stay retained so further
+    # episodes can append to it.
+    dataset.append_episode_to_memory(tmp_path / "id_0", _make_frames(0, 2))
+    assert len(dataset) == 0
+    assert dataset._sub_datasets == [tmp_path / "id_0"]
+    assert dataset.get_stats()["shard_cache_shards"] == 1
+
+    # Appending to the same active shard produces 2 eligible starts (indices 2, 3).
+    dataset.append_episode_to_memory(tmp_path / "id_0", _make_frames(2, 4))
+    assert len(dataset) == 2
+    assert dataset._valid_physical_indices == [2, 3]
+    assert [int(dataset[index]["state"][0]) for index in range(len(dataset))] == [2, 3]
+
+    # New shard with 6 frames produces 4 eligible starts (6, 7, 8, 9); window_size=2
+    # evicts id_0, rebases shard metadata, and trims _valid_physical_indices to [8, 9].
+    dataset.append_episode_to_memory(tmp_path / "id_1", _make_frames(6, 6))
+    assert len(dataset) == 2
+    assert dataset._physical_base_offset == 6
+    assert dataset._sub_datasets == [tmp_path / "id_1"]
+    assert dataset._cumulative_lengths == [0, 6]
+    assert dataset._valid_physical_indices == [8, 9]
+    assert dataset._window_valid_slice_lo == 0
+    assert [int(dataset[index]["state"][0]) for index in range(len(dataset))] == [8, 9]
+
+    stats = dataset.get_stats()
+    assert stats["physical_frames"] == 12
+    assert stats["total_logical_samples"] == 6
+    assert stats["logical_samples"] == 2
+    assert stats["num_sub_datasets"] == 1
+    assert stats["shard_cache_shards"] == 1
+
+
 def test_lerobot_v2_resumes_with_null_episode_length(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
