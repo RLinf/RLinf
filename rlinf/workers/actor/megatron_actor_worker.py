@@ -32,6 +32,7 @@ from rlinf.utils.distributed import (
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
+from rlinf.utils.metric_utils import EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -164,7 +165,15 @@ class MegatronActor(MegatronWorker):
                 "return 'actor/ratio' in metrics_data."
             )
         dp_group = parallel_state.get_data_parallel_group()
-        token_weight = mask.bool().sum().to(device=ratio.device, dtype=torch.float32)
+        eff_weight = metrics_data.get(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY)
+        if eff_weight is not None:
+            token_weight = eff_weight.detach().to(
+                device=ratio.device, dtype=torch.float32
+            )
+        else:
+            token_weight = (
+                mask.bool().sum().to(device=ratio.device, dtype=torch.float32)
+            )
         weighted_ratio = torch.where(
             token_weight > 0.0,
             ratio.detach().float() * token_weight,
@@ -205,7 +214,9 @@ class MegatronActor(MegatronWorker):
             padding_seqlen = None
             if self.variable_seq_lengths is False:
                 if self.enable_dynamic_batch_size:
-                    padding_seqlen = self.max_tokens_per_mbs
+                    padding_seqlen = self._max_tokens_per_mbs(
+                        forward_only=not self.return_loss
+                    )
                 else:
                     padding_seqlen = self.encoder_seq_length
 

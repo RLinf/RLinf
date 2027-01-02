@@ -67,11 +67,12 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
+    EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
     TOKEN_METRIC_WEIGHT_KEY,
-    TOKEN_WEIGHTED_METRIC_KEYS,
     attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
     finalize_token_weighted_metrics,
+    is_token_weighted_metric_key,
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
@@ -155,6 +156,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
         self.max_tokens_per_mbs = self.cfg.runner.max_tokens_per_mbs
+        self.logprob_max_tokens_per_mbs = self.cfg.runner.get(
+            "logprob_max_tokens_per_mbs", None
+        )
         self.offload_optimizer = self.role_cfg.offload_optimizer
         self.offload_weight = self.role_cfg.offload_weight
         self.offload_grad = self.role_cfg.offload_grad
@@ -539,9 +543,12 @@ class MegatronWorker(MegatronModelManager, Worker):
         loss_ctx: Optional[MicrobatchLossContext],
     ) -> None:
         """Reduce microbatch metrics across DP ranks, summing sufficient statistics."""
-        if loss_ctx is not None and loss_ctx.weight_token_metrics:
-            attach_token_weighted_metrics(metrics_data, mask)
+        attach_token_weighted_metrics(
+            metrics_data,
+            mask if loss_ctx is not None and loss_ctx.weight_token_metrics else None,
+        )
         has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics_data
+        has_eff_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in metrics_data
         dp_group = parallel_state.get_data_parallel_group()
         for k in sorted(metrics_data.keys()):
             v = metrics_data[k]
@@ -549,8 +556,11 @@ class MegatronWorker(MegatronModelManager, Worker):
                 continue
             is_sum_stat = (
                 k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
-                or k == TOKEN_METRIC_WEIGHT_KEY
-                or (has_token_weight and k in TOKEN_WEIGHTED_METRIC_KEYS)
+                or is_token_weighted_metric_key(
+                    k,
+                    has_token_weight=has_token_weight,
+                    has_eff_weight=has_eff_weight,
+                )
             )
             if is_sum_stat:
                 v = v.detach().clone()
@@ -562,6 +572,29 @@ class MegatronWorker(MegatronModelManager, Worker):
                 metrics_data[k] = v
             else:
                 metrics_data[k] = average_losses_across_data_parallel_group([v])
+
+    def _max_tokens_per_mbs(self, forward_only: bool) -> int:
+        if forward_only and self.logprob_max_tokens_per_mbs is not None:
+            return self.logprob_max_tokens_per_mbs
+        return self.max_tokens_per_mbs
+
+    def _dummy_row_len(self) -> int:
+        """Minimum padded dummy-row length compatible with CP and sequence parallelism."""
+        tp = (
+            parallel_state.get_tensor_model_parallel_world_size()
+            if torch.distributed.is_initialized()
+            else 1
+        )
+        cp = (
+            parallel_state.get_context_parallel_world_size()
+            if torch.distributed.is_initialized()
+            else 1
+        )
+        if cp > 1:
+            return tp * cp * 2
+        if self.transformer_config.sequence_parallel:
+            return tp
+        return 1
 
     def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
         """Run the forward and backward pass on the model.
@@ -578,7 +611,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=self._max_tokens_per_mbs(forward_only),
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                 )
             )
@@ -702,6 +735,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 )
                 token_weighted_metrics = {}
                 has_token_metric_weight = TOKEN_METRIC_WEIGHT_KEY in keys
+                has_eff_token_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in keys
                 for key in keys:
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
@@ -713,9 +747,10 @@ class MegatronWorker(MegatronModelManager, Worker):
                         and has_explained_variance_stats
                     ):
                         continue
-                    if has_token_metric_weight and (
-                        key == TOKEN_METRIC_WEIGHT_KEY
-                        or key in TOKEN_WEIGHTED_METRIC_KEYS
+                    if is_token_weighted_metric_key(
+                        key,
+                        has_token_weight=has_token_metric_weight,
+                        has_eff_weight=has_eff_token_weight,
                     ):
                         token_weighted_metrics[key] = torch.stack(
                             [loss_reduced[key] for loss_reduced in forward_outputs]
@@ -1649,6 +1684,7 @@ class DynamicMegatronBatchMixin:
             self.num_train_steps * self.role_cfg.micro_batch_size,
             parallel_state.get_data_parallel_group(),
             self.torch_platform.current_device(),
+            min_row_len=self._dummy_row_len(),
         )
 
     def _get_num_microbatches(
@@ -1683,6 +1719,7 @@ class DynamicMegatronBatchMixin:
                 divisor,
                 parallel_state.get_data_parallel_group(),
                 self.torch_platform.current_device(),
+                min_row_len=self._dummy_row_len(),
             )
         cp_size = parallel_state.get_context_parallel_world_size()
         alignment = parallel_state.get_tensor_model_parallel_world_size() * (
@@ -1697,7 +1734,7 @@ class DynamicMegatronBatchMixin:
             split_ragged_microbatches(
                 batch,
                 enable_dynamic_batch_size=self.enable_dynamic_batch_size,
-                max_tokens_per_mbs=self.max_tokens_per_mbs,
+                max_tokens_per_mbs=self._max_tokens_per_mbs(forward_only),
                 split_num=split_num,
                 cp_world_size=cp_size,
                 vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
