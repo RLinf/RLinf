@@ -48,6 +48,12 @@
 
       优化大规模多机训练中的集合通信吞吐。
 
+   .. grid-item-card:: 在昇腾 950 上用 FP8 训练投影层
+      :link: ../fp8_projection
+      :link-type: doc
+
+      FSDP actor 可以用 FP8 计算部分线性层。
+
 .. toctree::
    :hidden:
 
@@ -58,3 +64,4 @@
    实时控制（RTC） <../rtc>
    MPS GPU 共享与自动调优 <../mps_tuning>
    FUSCO 集合通信加速 <../../examples/system/fusco>
+   在昇腾 950 上用 FP8 训练投影层 <../fp8_projection>

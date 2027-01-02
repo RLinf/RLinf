@@ -47,6 +47,7 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+from rlinf.hybrid_engines.fsdp.low_precision import apply_low_precision
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
     StreamedAdamW,
@@ -326,6 +327,7 @@ class FSDPModelManager:
 
         # Enable gradient checkpointing if configured
         self._configure_gradient_checkpointing(module)
+        self._apply_low_precision(module)
 
         # here record the original trainable parameters' names before FSDP wrapping
         # persist buffers' names are also recorded, which will be used for weight syncing.
@@ -361,6 +363,21 @@ class FSDPModelManager:
                 kwargs[key] = value
         self.grad_scaler = self.build_grad_scaler(
             self._cfg.fsdp_config.grad_scaler.get("enabled", False), **kwargs
+        )
+
+    def _apply_low_precision(self, module: nn.Module) -> None:
+        """Wrap configured projections before FSDP wrapping and sync-list capture."""
+        low_precision = self._cfg.fsdp_config.get("low_precision", None)
+        if not low_precision or not low_precision.get("enabled", False):
+            return
+        from rlinf.scheduler.hardware import AcceleratorUtil
+
+        apply_low_precision(
+            module,
+            self._cfg.fsdp_config,
+            device_type=Worker.torch_device_type,
+            device_name=AcceleratorUtil.get_accelerator_model(Worker.accelerator_type),
+            logger=self._logger,
         )
 
     def _configure_gradient_checkpointing(self, module: nn.Module) -> None:

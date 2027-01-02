@@ -48,6 +48,12 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
 
       Accelerate collective communication in large-scale multi-node runs.
 
+   .. grid-item-card:: Train with FP8 Projections on Ascend 950
+      :link: ../fp8_projection
+      :link-type: doc
+
+      Use FP8 for selected linear operations in an FSDP actor.
+
 .. toctree::
    :hidden:
 
@@ -58,3 +64,4 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
    Real-Time Control (RTC) <../rtc>
    MPS GPU Sharing and Auto-Tuning <../mps_tuning>
    FUSCO Communication <../../examples/system/fusco>
+   Train with FP8 Projections on Ascend 950 <../fp8_projection>

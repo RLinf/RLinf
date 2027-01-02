@@ -983,6 +983,10 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
             )
 
+        from rlinf.hybrid_engines.fsdp.low_precision import validate_low_precision_cfg
+
+        validate_low_precision_cfg(cfg)
+
     return cfg
 
 
