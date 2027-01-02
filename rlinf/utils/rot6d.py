@@ -58,6 +58,56 @@ def matrix_to_rot6d(R_mat: np.ndarray) -> np.ndarray:
     return np.concatenate([col0, col1], axis=-1).astype(np.float32)
 
 
+def _gram_schmidt_columns(
+    r6: np.ndarray,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Run Gram-Schmidt on flat ``(N, 6)`` float64 rows into 9 contiguous ``(N,)`` columns."""
+    flat = np.ascontiguousarray(r6.reshape(-1, 6), dtype=np.float64)
+    r1 = np.ascontiguousarray(flat[:, :3].T)
+    r2 = np.ascontiguousarray(flat[:, 3:].T)
+
+    n1 = np.sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2])
+    if np.any(n1 < 1e-8):
+        raise ValueError(
+            f"rot6d_to_matrix: |r1| underflow (min={float(n1.min()):.2e}); "
+            "r1 ≈ 0, cannot form orthonormal frame."
+        )
+    inv_n1 = 1.0 / n1
+    b10 = r1[0] * inv_n1
+    b11 = r1[1] * inv_n1
+    b12 = r1[2] * inv_n1
+
+    dot = b10 * r2[0] + b11 * r2[1] + b12 * r2[2]
+    p0 = r2[0] - dot * b10
+    p1 = r2[1] - dot * b11
+    p2 = r2[2] - dot * b12
+    n2 = np.sqrt(p0 * p0 + p1 * p1 + p2 * p2)
+    if np.any(n2 < 1e-8):
+        raise ValueError(
+            f"rot6d_to_matrix: |r2_perp| underflow (min={float(n2.min()):.2e}); "
+            "r1 and r2 collinear, cannot form orthonormal frame."
+        )
+    inv_n2 = 1.0 / n2
+    b20 = p0 * inv_n2
+    b21 = p1 * inv_n2
+    b22 = p2 * inv_n2
+
+    b30 = b11 * b22 - b12 * b21
+    b31 = b12 * b20 - b10 * b22
+    b32 = b10 * b21 - b11 * b20
+    return b10, b11, b12, b20, b21, b22, b30, b31, b32
+
+
 def rot6d_to_matrix(r6: np.ndarray) -> np.ndarray:
     """Decode a 6D rotation vector to a valid ``SO(3)`` matrix via Gram-Schmidt.
 
@@ -72,32 +122,23 @@ def rot6d_to_matrix(r6: np.ndarray) -> np.ndarray:
     r6 = np.asarray(r6, dtype=np.float64)
     if r6.shape[-1] != 6:
         raise ValueError(f"expected trailing dim 6; got {r6.shape}")
+    orig_shape = r6.shape
+    n = int(np.prod(orig_shape[:-1])) if len(orig_shape) > 1 else 1
+    if n == 0:
+        return np.empty(orig_shape[:-1] + (3, 3), dtype=np.float32)
 
-    r1 = r6[..., :3]
-    r2 = r6[..., 3:]
-
-    n1 = np.linalg.norm(r1, axis=-1, keepdims=True)
-    if np.any(n1 < 1e-8):
-        raise ValueError(
-            f"rot6d_to_matrix: |r1| underflow (min={float(n1.min()):.2e}); "
-            "r1 ≈ 0, cannot form orthonormal frame."
-        )
-    b1 = r1 / n1
-
-    dot = np.sum(b1 * r2, axis=-1, keepdims=True)
-    r2_perp = r2 - dot * b1
-    n2 = np.linalg.norm(r2_perp, axis=-1, keepdims=True)
-    if np.any(n2 < 1e-8):
-        raise ValueError(
-            f"rot6d_to_matrix: |r2_perp| underflow (min={float(n2.min()):.2e}); "
-            "r1 and r2 collinear, cannot form orthonormal frame."
-        )
-    b2 = r2_perp / n2
-
-    b3 = np.cross(b1, b2, axis=-1)
-
-    R_mat = np.stack([b1, b2, b3], axis=-1)  # (..., 3, 3)
-    return R_mat.astype(np.float32)
+    b10, b11, b12, b20, b21, b22, b30, b31, b32 = _gram_schmidt_columns(r6)
+    out = np.empty((n, 3, 3), dtype=np.float32)
+    out[:, 0, 0] = b10
+    out[:, 1, 0] = b11
+    out[:, 2, 0] = b12
+    out[:, 0, 1] = b20
+    out[:, 1, 1] = b21
+    out[:, 2, 1] = b22
+    out[:, 0, 2] = b30
+    out[:, 1, 2] = b31
+    out[:, 2, 2] = b32
+    return out.reshape(*orig_shape[:-1], 3, 3)
 
 
 def quat_xyzw_to_rot6d(quat: np.ndarray) -> np.ndarray:
@@ -112,12 +153,98 @@ def quat_xyzw_to_rot6d(quat: np.ndarray) -> np.ndarray:
 
 
 def rot6d_to_quat_xyzw(r6: np.ndarray) -> np.ndarray:
-    """Convert 6D rotation(s) back to xyzw quaternion via matrix intermediate."""
-    r6 = np.asarray(r6)
-    mat = rot6d_to_matrix(r6)
-    flat = mat.reshape(-1, 3, 3)
-    quat = R.from_matrix(flat).as_quat()  # (N, 4), xyzw
-    return quat.reshape(*r6.shape[:-1], 4).astype(np.float32)
+    """Convert 6D rotation(s) back to xyzw quaternion via Gram-Schmidt + Shepperd's method."""
+    r6 = np.asarray(r6, dtype=np.float64)
+    if r6.shape[-1] != 6:
+        raise ValueError(f"expected trailing dim 6; got {r6.shape}")
+    orig_shape = r6.shape
+    n = int(np.prod(orig_shape[:-1])) if len(orig_shape) > 1 else 1
+    if n == 0:
+        return np.empty(orig_shape[:-1] + (4,), dtype=np.float32)
+
+    if n == 1:
+        r6_flat = r6.reshape(6)
+        r1_0, r1_1, r1_2 = float(r6_flat[0]), float(r6_flat[1]), float(r6_flat[2])
+        r2_0, r2_1, r2_2 = float(r6_flat[3]), float(r6_flat[4]), float(r6_flat[5])
+        n1 = float(np.sqrt(r1_0 * r1_0 + r1_1 * r1_1 + r1_2 * r1_2))
+        if n1 < 1e-8:
+            raise ValueError(
+                f"rot6d_to_matrix: |r1| underflow (min={n1:.2e}); "
+                "r1 ≈ 0, cannot form orthonormal frame."
+            )
+        inv1 = 1.0 / n1
+        b10, b11, b12 = r1_0 * inv1, r1_1 * inv1, r1_2 * inv1
+        dot = b10 * r2_0 + b11 * r2_1 + b12 * r2_2
+        p0, p1, p2 = r2_0 - dot * b10, r2_1 - dot * b11, r2_2 - dot * b12
+        n2 = float(np.sqrt(p0 * p0 + p1 * p1 + p2 * p2))
+        if n2 < 1e-8:
+            raise ValueError(
+                f"rot6d_to_matrix: |r2_perp| underflow (min={n2:.2e}); "
+                "r1 and r2 collinear, cannot form orthonormal frame."
+            )
+        inv2 = 1.0 / n2
+        b20, b21, b22 = p0 * inv2, p1 * inv2, p2 * inv2
+        b30 = b11 * b22 - b12 * b21
+        b31 = b12 * b20 - b10 * b22
+        b32 = b10 * b21 - b11 * b20
+        t0 = 1.0 + b10 + b21 + b32
+        t1 = 1.0 + b10 - b21 - b32
+        t2 = 1.0 - b10 + b21 - b32
+        t3 = 1.0 - b10 - b21 + b32
+        if t0 >= t1 and t0 >= t2 and t0 >= t3:
+            qx, qy, qz, qw = b22 - b31, b30 - b12, b11 - b20, t0
+        elif t1 >= t2 and t1 >= t3:
+            qx, qy, qz, qw = t1, b20 + b11, b30 + b12, b22 - b31
+        elif t2 >= t3:
+            qx, qy, qz, qw = b20 + b11, t2, b31 + b22, b30 - b12
+        else:
+            qx, qy, qz, qw = b30 + b12, b31 + b22, t3, b11 - b20
+        inv_q = 1.0 / float(np.sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+        out1 = np.array(
+            [qx * inv_q, qy * inv_q, qz * inv_q, qw * inv_q], dtype=np.float32
+        )
+        return out1.reshape(*orig_shape[:-1], 4)
+
+    b10, b11, b12, b20, b21, b22, b30, b31, b32 = _gram_schmidt_columns(r6)
+    # R = [b1 | b2 | b3], so R[:, 0, 0]=b10, R[:, 0, 1]=b20, R[:, 0, 2]=b30, etc.
+    t0 = 1.0 + b10 + b21 + b32
+    t1 = 1.0 + b10 - b21 - b32
+    t2 = 1.0 - b10 + b21 - b32
+    t3 = 1.0 - b10 - b21 + b32
+
+    cands = np.empty((4, 4, n), dtype=np.float64)
+    cands[0, 0] = b22 - b31
+    cands[0, 1] = b30 - b12
+    cands[0, 2] = b11 - b20
+    cands[0, 3] = t0
+    cands[1, 0] = t1
+    cands[1, 1] = b20 + b11
+    cands[1, 2] = b30 + b12
+    cands[1, 3] = b22 - b31
+    cands[2, 0] = b20 + b11
+    cands[2, 1] = t2
+    cands[2, 2] = b31 + b22
+    cands[2, 3] = b30 - b12
+    cands[3, 0] = b30 + b12
+    cands[3, 1] = b31 + b22
+    cands[3, 2] = t3
+    cands[3, 3] = b11 - b20
+
+    diags = np.stack((t0, t1, t2, t3), axis=0)
+    best = np.argmax(diags, axis=0)
+    cols = np.arange(n)
+    qx = cands[best, 0, cols]
+    qy = cands[best, 1, cols]
+    qz = cands[best, 2, cols]
+    qw = cands[best, 3, cols]
+    inv_norm = 1.0 / np.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+
+    out = np.empty((n, 4), dtype=np.float32)
+    out[:, 0] = qx * inv_norm
+    out[:, 1] = qy * inv_norm
+    out[:, 2] = qz * inv_norm
+    out[:, 3] = qw * inv_norm
+    return out.reshape(*orig_shape[:-1], 4)
 
 
 def rot6d_to_quat_xyzw_safe(
@@ -196,8 +323,21 @@ def se3_body_delta(T_state: np.ndarray, T_abs: np.ndarray) -> np.ndarray:
     """
     T_state = np.asarray(T_state, dtype=np.float64)
     T_abs = np.asarray(T_abs, dtype=np.float64)
-    T_state_inv = np.linalg.inv(T_state)
-    return T_state_inv @ T_abs
+    if T_state.shape[-2:] != (4, 4) or T_abs.shape[-2:] != (4, 4):
+        return np.linalg.inv(T_state) @ T_abs
+
+    R_s = T_state[..., :3, :3]
+    p_s = T_state[..., :3, 3:4]
+    R_a = T_abs[..., :3, :3]
+    p_a = T_abs[..., :3, 3:4]
+
+    batch_shape = np.broadcast_shapes(T_state.shape[:-2], T_abs.shape[:-2])
+    out = np.zeros(batch_shape + (4, 4), dtype=np.float64)
+    R_s_T = np.swapaxes(R_s, -1, -2)
+    out[..., :3, :3] = R_s_T @ R_a
+    out[..., :3, 3:4] = R_s_T @ (p_a - p_s)
+    out[..., 3, 3] = 1.0
+    return out
 
 
 def se3_body_compose(T_state: np.ndarray, T_delta: np.ndarray) -> np.ndarray:
