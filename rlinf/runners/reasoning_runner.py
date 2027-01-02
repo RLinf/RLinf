@@ -98,7 +98,7 @@ class ReasoningRunner:
         self.inference = self.actor_inference
 
         self.critic_inference = (
-            critic_inference if self.has_dedicated_actor_inference else self.critic
+            critic_inference if self.has_dedicated_critic_inference else self.critic
         )
 
         # Scheduler task
@@ -205,6 +205,7 @@ class ReasoningRunner:
             assert self.val_dataset is not None, (
                 "Validation dataset must be provided if val_rollout_batch_size is set!"
             )
+        elif self.val_dataset is not None:
             val_batch_size = len(self.val_dataset)
 
         if self.val_dataset is not None:
