@@ -66,7 +66,7 @@ class R2ReachEnv(R2Env):
     @property
     def task_description(self) -> str:
         """Natural-language task name for language-conditioned policies."""
-        return "reach a joint configuration"
+        return self.config.task_description
 
     def reset(
         self,

@@ -1,0 +1,22 @@
+# LingBot-VLA 2.0 on a Robbyant R2 (dual 7-DoF arms, grippers, base).
+# R2RobotIOAdapter translates live R2 observations (34-D with base or 28-D
+# without base) and appends zero base-velocity channels when enable_base=true.
+defaults:
+  - lingbotvlav2
+  - _self_
+
+model_path: /path/to/lingbot-vla-v2-6b
+tokenizer_path: /path/to/Qwen3-VL-4B-Instruct
+action_dim: 19
+add_value_head: false
+enable_alignment_heads: false
+lingbotvlav2:
+  io_adapter: r2
+  camera_names: [head, wrist_left, wrist_right]
+  enable_base: true
+  active_arms: [left, right]
+  end_effector_type: gripper
+  training_config_path: ${oc.env:REPO_PATH,.}/examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml
+  robot_config_path: ${oc.env:REPO_PATH,.}/examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml
+  stats_path: /path/to/r2_norm_stats.json
+  attention_implementation: eager

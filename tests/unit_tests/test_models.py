@@ -8209,13 +8209,25 @@ def test_lingbotvlav2_read_checkpoint_metadata(monkeypatch, tmp_path):
         ) == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
 
 
-def test_lingbotvlav2_sft_config_validation(monkeypatch):
+def test_lingbotvlav2_sft_config_validation(monkeypatch, tmp_path):
     from hydra import compose, initialize_config_dir
 
+    from rlinf.cli.catalog import RecipeCatalog
     from rlinf.config import validate_fsdp_cfg, validate_sft_cfg
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    monkeypatch.delenv("REPO_PATH", raising=False)
+
+    recipe_names = {spec.name for spec in RecipeCatalog(root).discover()}
+    assert "realworld_r2_sft_lingbotvlav2" in recipe_names
+    assert "robotwin_sft_lingbotvlav2" in recipe_names
+    for non_recipe in (
+        "lingbotvlav2_r2_real",
+        "lingbotvlav2_r2_robot",
+        "lingbotvlav2_r2_sim_robot",
+    ):
+        assert non_recipe not in recipe_names
 
     with initialize_config_dir(
         config_dir=str(root / "examples/sft/config"), version_base="1.1"
@@ -8269,6 +8281,9 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         ("actor.model.is_lora", True, "is_lora"),
         ("actor.model.precision", "bf16", "precision=fp32"),
         ("data.val_data_paths", "/tmp/val.txt", "val_data_paths"),
+        ("actor.model.vision_lr_multiplier", 0.0, "vision_lr_multiplier"),
+        ("actor.model.vision_lr_multiplier", None, "vision_lr_multiplier"),
+        ("actor.model.vision_lr_multiplier", True, "vision_lr_multiplier"),
         ("actor.enable_offload", True, "enable_offload"),
         ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
         ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
@@ -8287,6 +8302,535 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         OmegaConf.update(bad_cfg, dotted_key, bad_value)
         with pytest.raises(ValueError, match=match):
             validate_sft_cfg(bad_cfg)
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        real_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(real_cfg)
+    assert real_cfg.actor.model.action_dim == 16
+    assert real_cfg.actor.model.enable_alignment_heads is False
+    assert real_cfg.actor.model.vision_lr_multiplier == 0.1
+    assert real_cfg.actor.model.enable_expert_lr_multiplier is False
+    assert real_cfg.actor.model.lingbotvlav2.data_name == "r2"
+    assert (
+        real_cfg.actor.model.lingbotvlav2.training_config_path
+        == "./examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml"
+    )
+    for non_hydra_name in (
+        "lingbotvlav2_r2_robot.yaml",
+        "lingbotvlav2_r2_sim_robot.yaml",
+        "lingbotvlav2_r2_real.yaml",
+    ):
+        assert (
+            root / "examples/embodiment/config/lingbotvlav2" / non_hydra_name
+        ).is_file()
+        assert not (root / "examples/embodiment/config/model" / non_hydra_name).exists()
+        assert not (root / "examples/sft/config/model" / non_hydra_name).exists()
+    assert (
+        real_cfg.actor.model.lingbotvlav2.robot_config_root
+        == "/path/to/r2_robot_configs"
+    )
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_training_config
+
+    r2_train_cfg = load_training_config(
+        root / real_cfg.actor.model.lingbotvlav2.training_config_path
+    )
+    assert r2_train_cfg["train"]["enable_full_shard"] is True
+    assert r2_train_cfg["train"]["use_compile"] is False
+    validate_sft_cfg(real_cfg)
+    validate_fsdp_cfg(real_cfg.actor)
+    assert real_cfg.actor.model.is_sft is True
+
+    # Invoking from outside the repo root with REPO_PATH set (matching rlinf CLI)
+    # resolves training_config_path to the repo-tracked YAML.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        oot_sft_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(oot_sft_cfg)
+    assert Path(oot_sft_cfg.actor.model.lingbotvlav2.training_config_path).is_file()
+
+    monkeypatch.setenv("LINGBOT_VLA_V2_PATH", "/tmp/lingbot-vla-v2")
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/sft"), version_base="1.1"
+    ):
+        e2e_sft_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(e2e_sft_cfg)
+    assert Path(e2e_sft_cfg.actor.model.lingbotvlav2.training_config_path).is_file()
+    assert e2e_sft_cfg.runner.logger.log_path.startswith("../results/")
+    validate_sft_cfg(e2e_sft_cfg)
+    validate_fsdp_cfg(e2e_sft_cfg.actor)
+
+
+def test_lingbotvlav2_realworld_r2_eval_config_composes(monkeypatch, tmp_path):
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+    from rlinf.config import validate_embodied_cfg
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-r2-node",
+        node_ip="127.0.0.1",
+        num_cpus=16,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")],
+            ),
+            HardwareResource(
+                type="R2",
+                infos=[HardwareInfo(type="R2", model="R2")],
+            ),
+        ],
+    )
+    r2_group = NodeGroupInfo(label="r2", nodes=[node], hardware_type="R2")
+    default_group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: r2_group if label == "r2" else default_group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/realworld"), version_base="1.1"
+    ):
+        cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
+    OmegaConf.resolve(cfg)
+    assert cfg.runner.ckpt_path == "/path/to/full_weights.pt"
+    assert "sft_ckpt_path" not in cfg.rollout.model.lingbotvlav2
+    assert "execute_steps" not in cfg.env.eval
+    assert cfg.rollout.model.num_action_chunks == 30
+    assert cfg.env.eval.override_cfg.policy_max_joint_step == 0.03
+    assert list(cfg.env.eval.override_cfg.camera_image_size) == [256, 256]
+    assert cfg.env.eval.override_cfg.camera_center_crop is False
+    assert list(cfg.env.eval.override_cfg.hold_arms) == []
+    assert cfg.rollout.model.action_dim == 19
+    assert cfg.rollout.model.enable_alignment_heads is False
+    assert cfg.rollout.model.lingbotvlav2.io_adapter == "r2"
+    assert list(cfg.rollout.model.lingbotvlav2.camera_names) == [
+        "head",
+        "wrist_left",
+        "wrist_right",
+    ]
+    assert cfg.rollout.model.lingbotvlav2.enable_base is True
+    assert "env_state_dim" not in cfg.rollout.model.lingbotvlav2
+    assert "pad_action_dim" not in cfg.rollout.model.lingbotvlav2
+    assert cfg.rollout.model.lingbotvlav2.eval_zero_noise is True
+    assert (root / cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert (root / cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
+    validate_embodied_cfg(cfg)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/realworld"), version_base="1.1"
+    ):
+        oot_eval_cfg = compose(config_name="realworld_r2_lingbotvlav2_eval")
+    OmegaConf.resolve(oot_eval_cfg)
+    assert Path(oot_eval_cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert Path(oot_eval_cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
+
+    with initialize_config_dir(
+        config_dir=str(root / "tests/e2e_tests/evaluations"), version_base="1.1"
+    ):
+        mock_cfg = compose(config_name="realworld_r2_lingbotvlav2_mock_eval")
+    OmegaConf.resolve(mock_cfg)
+    assert mock_cfg.rollout.model.num_action_chunks == 5
+    assert mock_cfg.runner.logger.log_path.startswith("../results/")
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.training_config_path).is_file()
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.robot_config_path).is_file()
+    assert Path(mock_cfg.rollout.model.lingbotvlav2.stats_path).is_file()
+    validate_embodied_cfg(mock_cfg)
+
+
+def test_lingbotvlav2_eval_zero_noise_and_chunk_slicing(monkeypatch):
+    from rlinf.models.embodiment.lingbotvlav2 import lingbotvlav2_action_model as mod
+    from rlinf.models.embodiment.lingbotvlav2.policies import (
+        GenericRobotIOAdapter,
+        RobotConfigSchema,
+    )
+
+    seen_noise = []
+
+    def fake_sample(noise, velocity_fn, times, noise_level, sde_steps):
+        seen_noise.append((noise.detach().clone(), sde_steps))
+        return (
+            noise,
+            torch.zeros((len(noise), 2, *noise.shape[1:])),
+            torch.zeros_like(noise),
+        )
+
+    monkeypatch.setattr(mod, "sample_with_one_sde_step", fake_sample)
+
+    schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=4,
+        action_column="actions",
+        decoded_action_dim=4,
+        camera_columns=("image",),
+        state_slices={},
+        action_slices={},
+    )
+    model = object.__new__(mod.LingbotVLAV2ActionModel)
+    model.horizon = 4
+    model.num_action_chunks = 4
+    model.latent_dim = 6
+    model.num_steps = 2
+    model.noise_level = 0.3
+    model.eval_noise_sampler = mod.EvalNoiseSampler(0)
+    model.decoded_action_dim = 4
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 4})
+    model.io_adapter = GenericRobotIOAdapter(
+        schema, env_action_dim=4, image_size=8, camera_names=None
+    )
+    model.transform = SimpleNamespace(
+        org_features={"actions": ["actions"]},
+        unapply=lambda item: {"actions": item["actions"][:, :4]},
+    )
+    model._device_inputs = lambda prepared: prepared
+    model._prefix = lambda inputs: (None, None, None, torch.zeros((1, 8)))
+    model._velocity = lambda latent, time, inputs, context: torch.zeros_like(latent)
+    model._times = lambda device: torch.linspace(1.0, 0.0, 3, device=device)
+    model._values = lambda features: torch.zeros((len(features), 1))
+
+    prepared = {
+        "state": torch.zeros((1, 6)),
+        "action_joint_mask": torch.tensor([[True, True, True, True, False, False]]),
+    }
+
+    model.eval_zero_noise = True
+    model._sample_actions(prepared, mode="eval")
+    assert torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is None
+
+    torch.manual_seed(0)
+    model._sample_actions(prepared, mode="train")
+    assert not torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is not None
+
+    torch.manual_seed(0)
+    model.eval_zero_noise = False
+    model._sample_actions(prepared, mode="eval")
+    assert not torch.equal(seen_noise[-1][0], torch.zeros((1, 4, 6)))
+    assert seen_noise[-1][1] is None
+
+    # Eval allows 1 <= num_action_chunks <= horizon while denoising at full horizon.
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 2})
+    sliced_actions, sliced_info = model._sample_actions(prepared, mode="eval")
+    assert tuple(seen_noise[-1][0].shape) == (1, 4, 6)
+    assert tuple(sliced_actions.shape) == (1, 2, 4)
+    assert tuple(sliced_info["prev_logprobs"].shape) == (1, 8)
+    with pytest.raises(ValueError, match="RL training requires num_action_chunks"):
+        model._sample_actions(prepared, mode="train")
+    with pytest.raises(ValueError, match="RL actor forward requires num_action_chunks"):
+        model.default_forward(
+            {"sde_states": torch.zeros((1, 2, 4, 6), dtype=torch.float32)}
+        )
+
+    # RL actor forward keeps entropy=None so entropy_bonus > 0 fails fast instead of no-op.
+    model.forward_micro_batch_size = 1
+    model.config = OmegaConf.create({"action_dim": 4, "num_action_chunks": 4})
+    monkeypatch.setattr(
+        mod,
+        "score_sde_step",
+        lambda states, velocity_fn, times, sde_steps, noise_level: torch.ones_like(
+            states[:, 0]
+        ),
+    )
+    scored = model.default_forward(
+        {
+            **prepared,
+            "sde_states": torch.zeros((1, 2, 4, 6), dtype=torch.float32),
+            "sde_steps": torch.zeros((1,), dtype=torch.long),
+        },
+        compute_values=True,
+    )
+    assert scored["entropy"] is None
+    assert tuple(scored["logprobs"].shape) == (1, 16)
+    assert tuple(scored["values"].shape) == (1, 1)
+
+
+def test_lingbotvlav2_r2_real_and_sim_robot_configs_share_canonical_slots():
+    import yaml
+
+    from toolkits.lerobot.compute_lingbotvlav2_norm_stats import assemble, feature_specs
+
+    root = Path(__file__).resolve().parents[2]
+    real_cfg = yaml.safe_load(
+        (
+            root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    sim_cfg = yaml.safe_load(
+        (
+            root
+            / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    real_states = {s["name"]: s for s in feature_specs(real_cfg["states"])}
+    sim_states = {s["name"]: s for s in feature_specs(sim_cfg["states"])}
+    real_actions = {s["name"]: s for s in feature_specs(real_cfg["actions"])}
+    sim_actions = {s["name"]: s for s in feature_specs(sim_cfg["actions"])}
+    assert set(real_states) == set(sim_states)
+    assert set(real_actions) == set(sim_actions)
+    assert real_cfg["images"] == sim_cfg["images"]
+
+    raw_34 = np.arange(34, dtype=np.float32).reshape(1, 34)
+    interleaved_16 = np.concatenate(
+        [raw_34[:, :7], raw_34[:, 20:21], raw_34[:, 7:14], raw_34[:, 21:22]], axis=-1
+    )
+    for slot_name in real_states:
+        np.testing.assert_array_equal(
+            assemble({"state": raw_34}, real_states[slot_name]["slices"]),
+            assemble({"state": interleaved_16}, sim_states[slot_name]["slices"]),
+        )
+    raw_19_action = np.arange(19, dtype=np.float32).reshape(1, 19)
+    for slot_name in real_actions:
+        np.testing.assert_array_equal(
+            assemble({"actions": raw_19_action}, real_actions[slot_name]["slices"]),
+            assemble(
+                {"actions": raw_19_action[:, :16]}, sim_actions[slot_name]["slices"]
+            ),
+        )
+
+
+def test_lingbotvlav2_robot_io_adapters_handle_r2_variants_and_camera_order():
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+    from rlinf.models.embodiment.lingbotvlav2.policies import (
+        GenericRobotIOAdapter,
+        R2RobotIOAdapter,
+        RobotConfigSchema,
+    )
+    from rlinf.models.embodiment.lingbotvlav2.utils import EvalNoiseSampler
+
+    root = Path(__file__).resolve().parents[2]
+    r2_schema = RobotConfigSchema.from_yaml(
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml"
+    )
+
+    model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    torch.nn.Module.__init__(model)
+    model._dummy = torch.nn.Parameter(torch.zeros(1))
+    model.config = OmegaConf.create({"action_dim": 19, "num_action_chunks": 3})
+    model.image_size = 8
+    model.horizon = 4
+    model.num_action_chunks = 3
+    model.latent_dim = 6
+    model.num_steps = 2
+    model.noise_level = 0.3
+    model.eval_noise_sampler = EvalNoiseSampler(0)
+    model.decoded_action_dim = 16
+    model.value_head = None
+    # Non-alphabetical wrist camera names: RealWorldEnv sorts extra_view_images as
+    # ["alpha_right", "zeta_left"], while camera_names requests left then right.
+    model.io_adapter = R2RobotIOAdapter(
+        r2_schema,
+        env_action_dim=19,
+        image_size=8,
+        camera_names=("head", "zeta_left", "alpha_right"),
+        enable_base=True,
+    )
+
+    seen_raw = []
+
+    class FakeTransform:
+        org_features = {"states": ["state"], "actions": ["actions"]}
+        images = [
+            "observation.images.camera_top",
+            "observation.images.camera_wrist_left",
+            "observation.images.camera_wrist_right",
+        ]
+        key_mapping = {
+            "observation.images.camera_top": {"origin_keys": "image"},
+            "observation.images.camera_wrist_left": {
+                "origin_keys": "extra_view_image-0"
+            },
+            "observation.images.camera_wrist_right": {
+                "origin_keys": "extra_view_image-1"
+            },
+        }
+
+        def apply(self, raw, policy_eval=True):
+            seen_raw.append(raw)
+            mask = torch.tensor([True, True, True, True, False, False])
+            return {
+                "images": torch.zeros(3, 8, 8),
+                "img_masks": torch.ones(3, dtype=torch.bool),
+                "lang_tokens": torch.ones(4, dtype=torch.long),
+                "lang_masks": torch.ones(4, dtype=torch.bool),
+                "state": torch.zeros(6),
+                "image_grid_thw": torch.ones(3, 3, dtype=torch.long),
+                "state_joint_mask": mask,
+                "action_joint_mask": mask,
+            }
+
+        def unapply(self, item):
+            return {"actions": torch.ones(4, 16)}
+
+    model.transform = FakeTransform()
+    packed_views = model.io_adapter.pack_named_frames(
+        {
+            "head": np.full((8, 8, 3), 10, dtype=np.uint8),
+            "zeta_left": np.full((8, 8, 3), 77, dtype=np.uint8),
+            "alpha_right": np.full((8, 8, 3), 199, dtype=np.uint8),
+        }
+    )
+    env_obs = {
+        "states": torch.arange(68, dtype=torch.float32).reshape(2, 34),
+        "main_images": packed_views["main_images"].expand(2, -1, -1, -1),
+        "extra_view_images": packed_views["extra_view_images"].expand(
+            2, -1, -1, -1, -1
+        ),
+        "task_descriptions": ["twist cube", "place cube"],
+    }
+    prepared = model.prepare_observations(env_obs)
+    assert len(seen_raw) == 2
+    assert set(seen_raw[0]) == {
+        "task",
+        "state",
+        "image",
+        "extra_view_image-0",
+        "extra_view_image-1",
+    }
+    assert tuple(seen_raw[0]["image"].shape) == (3, 8, 8)
+    assert seen_raw[0]["extra_view_image-0"].mean().item() == pytest.approx(77.0)
+    assert seen_raw[0]["extra_view_image-1"].mean().item() == pytest.approx(199.0)
+
+    model.decoded_action_dim = 4
+    model._prefix = lambda inputs: (None, None, None, torch.zeros(2, 4))
+    model._velocity = lambda latent, time, inputs, context: torch.zeros_like(latent)
+    actions, info = model._sample_actions(prepared, mode="eval")
+    assert tuple(actions.shape) == (2, 3, 19)
+    assert torch.all(actions[..., :16] == 1.0)
+    assert torch.all(actions[..., 16:] == 0.0)
+    assert tuple(info["prev_logprobs"].shape) == (2, 12)
+
+    # Disabling mobile base (28-D live R2 state, 16-D action): gripper_position
+    # at [14:16) scatters into [20:22) for the 34-D real-robot schema.
+    no_base_adapter = R2RobotIOAdapter(
+        r2_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    state_28 = torch.zeros((1, 28), dtype=torch.float32)
+    state_28[0, :7] = torch.arange(1, 8, dtype=torch.float32)
+    state_28[0, 7:14] = torch.arange(11, 18, dtype=torch.float32)
+    state_28[0, 14:16] = torch.tensor([0.25, 0.75])  # gripper_position
+    state_28[0, 16:28] = 99.0  # tcp_pose
+    dummy_imgs = {
+        "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
+        "extra_view_images": torch.zeros((1, 2, 8, 8, 3), dtype=torch.uint8),
+        "task_descriptions": ["grasp"],
+    }
+    no_base_raw = no_base_adapter.build_raw_samples({"states": state_28, **dummy_imgs})[
+        0
+    ]
+    assert tuple(no_base_raw["state"].shape) == (22,)
+    assert torch.equal(no_base_raw["state"][:14], state_28[0, :14])
+    assert torch.all(no_base_raw["state"][14:20] == 0.0)
+    assert torch.allclose(no_base_raw["state"][20:22], torch.tensor([0.25, 0.75]))
+    assert tuple(no_base_adapter.format_env_action(torch.ones(1, 4, 16)).shape) == (
+        1,
+        4,
+        16,
+    )
+
+    # Non-interleaved no-base R2 schema (min_state_dim == 16) must NOT interleave
+    # L_gripper into R_arm[0], and must accept offline 28-D replay states.
+    contiguous_no_base_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=16,
+        action_column="actions",
+        decoded_action_dim=16,
+        camera_columns=r2_schema.camera_columns,
+        state_slices={
+            "observation.state.arm.position": ((0, 7), (7, 14)),
+            "observation.state.effector.position": ((14, 15), (15, 16)),
+        },
+        action_slices=r2_schema.action_slices,
+    )
+    contig_no_base = R2RobotIOAdapter(
+        contiguous_no_base_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    contig_raw = contig_no_base.build_raw_samples({"states": state_28, **dummy_imgs})[0]
+    assert tuple(contig_raw["state"].shape) == (16,)
+    assert torch.equal(contig_raw["state"][:14], state_28[0, :14])
+    assert torch.allclose(contig_raw["state"][14:16], torch.tensor([0.25, 0.75]))
+
+    # R2RobotIOAdapter strictly expects live R2Env state widths (34-D with base,
+    # 28-D without base) rather than guessing offline dataset replay layouts.
+    live_with_base = R2RobotIOAdapter(
+        contiguous_no_base_schema, env_action_dim=19, image_size=8, enable_base=True
+    )
+    with pytest.raises(ValueError, match="Expected 2-D live R2 states"):
+        live_with_base.build_raw_samples({"states": state_28, **dummy_imgs})
+    with pytest.raises(ValueError, match="Expected 2-D live R2 states"):
+        contig_no_base.build_raw_samples(
+            {"states": torch.zeros((1, 34), dtype=torch.float32), **dummy_imgs}
+        )
+
+    # Interleaved sim R2 schema scatters live 28-D and 34-D states into [L_arm, L_ee, R_arm, R_ee].
+    sim_schema = RobotConfigSchema.from_yaml(
+        root / "examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml"
+    )
+    sim_no_base = R2RobotIOAdapter(
+        sim_schema, env_action_dim=16, image_size=8, enable_base=False
+    )
+    sim_raw = sim_no_base.build_raw_samples({"states": state_28, **dummy_imgs})[0]
+    assert tuple(sim_raw["state"].shape) == (16,)
+    assert torch.equal(sim_raw["state"][:7], state_28[0, :7])
+    assert torch.allclose(sim_raw["state"][7:8], torch.tensor([0.25]))
+    assert torch.equal(sim_raw["state"][8:15], state_28[0, 7:14])
+    assert torch.allclose(sim_raw["state"][15:16], torch.tensor([0.75]))
+
+    bad_overlap_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=15,
+        action_column="actions",
+        decoded_action_dim=16,
+        camera_columns=r2_schema.camera_columns,
+        state_slices={
+            "observation.state.arm.position": ((0, 7), (7, 14)),
+            "observation.state.effector.position": ((13, 15),),
+        },
+        action_slices=r2_schema.action_slices,
+    )
+    with pytest.raises(ValueError, match="Overlapping R2 state slices"):
+        R2RobotIOAdapter(
+            bad_overlap_schema, env_action_dim=16, image_size=8, enable_base=False
+        )
+
+    # Generic single-camera adapter requires no extra_view_images / wrist_images.
+    one_cam_schema = RobotConfigSchema(
+        state_column="state",
+        min_state_dim=7,
+        action_column="actions",
+        decoded_action_dim=7,
+        camera_columns=("image",),
+        state_slices={},
+        action_slices={},
+    )
+    one_cam = GenericRobotIOAdapter(one_cam_schema, env_action_dim=7, image_size=8)
+    one_cam_samples = one_cam.build_raw_samples(
+        {
+            "states": torch.zeros((1, 7)),
+            "main_images": torch.zeros((1, 8, 8, 3), dtype=torch.uint8),
+            "task_descriptions": ["push"],
+        }
+    )
+    assert set(one_cam_samples[0]) == {"task", "state", "image"}
 
 
 @pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])

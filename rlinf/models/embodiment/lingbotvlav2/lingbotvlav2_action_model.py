@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""LingBot-VLA 2.0 flow-SDE PPO with an explicit latent trajectory likelihood."""
+"""LingBot-VLA 2.0 flow-SDE PPO and evaluation policy."""
 
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +24,11 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.models.embodiment.lingbotvlav2.policies import (
+    RobotConfigSchema,
+    RobotIOAdapter,
+    build_robot_io_adapter,
+)
 from rlinf.models.embodiment.lingbotvlav2.utils import (
     EvalNoiseSampler,
     build_vla_policy,
@@ -53,12 +58,13 @@ _REQUIRED_PATHS = (
 
 
 class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
-    """Adapt the installed V2 policy and FeatureTransform to RLinf PPO.
+    """Adapt the installed V2 policy and FeatureTransform to RLinf rollout and RL.
 
     A training rollout takes the flow-SDE transition at one random denoising
-    step per sample and the ODE elsewhere; evaluation uses the ODE throughout.
-    PPO scores that step on the latent coordinates the robot transform decodes
-    into the 14 RoboTwin controls.
+    step per sample and the ODE elsewhere; evaluation uses the ODE throughout
+    and may return a chunk head ``1 <= num_action_chunks <= horizon``. Robot
+    state, camera, and action layout translation is delegated to a pluggable
+    :class:`RobotIOAdapter` selected via ``lingbotvlav2.io_adapter``.
     """
 
     _no_split_modules = ["Qwen2DecoderLayer", "Qwen3VLTextDecoderLayer"]
@@ -77,6 +83,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         "expert_final_norm",
         "value_head",
     ]
+    eval_zero_noise: bool = False
+    io_adapter: RobotIOAdapter | None = None
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
@@ -86,6 +94,7 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
         validate_model_config(config, torch_dtype, _REQUIRED_PATHS)
         self.config = config
+        self.num_action_chunks = int(config.num_action_chunks)
         self.num_steps = int(config.num_steps)
         self.forward_micro_batch_size = int(config.forward_micro_batch_size)
         if self.forward_micro_batch_size < 1:
@@ -96,11 +105,29 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             raise ValueError("V2 flow-SDE requires num_steps >= 2 and noise_level > 0")
         init_vla_parallel_state()
 
+        with (
+            Path(config.lingbotvlav2.training_config_path).expanduser().open() as source
+        ):
+            data_config = dict(yaml.safe_load(source)["data"])
+        for key in ("joints", "norm_type"):
+            data_config[key] = [
+                str(item) if isinstance(item, dict) else item
+                for item in data_config[key]
+            ]
+        data_config["img_size"] = resolve_image_size(data_config)
+        self.image_size = data_config["img_size"]
+
+        schema = RobotConfigSchema.from_yaml(config.lingbotvlav2.robot_config_path)
+        self.io_adapter = build_robot_io_adapter(
+            config, schema=schema, image_size=self.image_size
+        )
+        self.decoded_action_dim = self.io_adapter.decoded_action_dim
+
         checkpoint_dir = Path(config.model_path).expanduser()
         checkpoint_meta = read_checkpoint_metadata(
             checkpoint_dir,
             config.lingbotvlav2.training_config_path,
-            int(config.num_action_chunks),
+            self.num_action_chunks,
         )
         model_config = build_checkpoint_config(checkpoint_meta, config.tokenizer_path)
         model_config.attention_implementation = (
@@ -117,11 +144,14 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self.enable_alignment_heads = bool(
             OmegaConf.select(config, "enable_alignment_heads", default=True)
         )
+        self.eval_zero_noise = bool(config.lingbotvlav2.get("eval_zero_noise", False))
         self.vla_model, self.horizon, self.latent_dim = build_vla_policy(
             model_config,
             config,
             checkpoint_dir,
             enable_alignment_heads=self.enable_alignment_heads,
+            decoded_action_dim=self.decoded_action_dim,
+            require_full_horizon=False,
         )
         self.vla_model.to(dtype=_COMPUTE_DTYPE)
         for name, param in self.vla_model.named_parameters():
@@ -141,17 +171,6 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                 bias_last=True,
             ).to(dtype=torch_dtype)
 
-        with (
-            Path(config.lingbotvlav2.training_config_path).expanduser().open() as source
-        ):
-            data_config = dict(yaml.safe_load(source)["data"])
-        for key in ("joints", "norm_type"):
-            data_config[key] = [
-                str(item) if isinstance(item, dict) else item
-                for item in data_config[key]
-            ]
-        data_config["img_size"] = resolve_image_size(data_config)
-        self.image_size = data_config["img_size"]
         self.processor = build_processor(config.tokenizer_path)
         self.transform = FeatureTransform(
             config.lingbotvlav2.robot_config_path,
@@ -162,17 +181,46 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             norm_stats_path=config.lingbotvlav2.stats_path,
         )
         if self.transform.actions_convert_from_state:
-            raise ValueError("RoboTwin V2 needs direct qpos action commands")
+            raise ValueError("V2 here needs direct joint-position action commands")
+        for category in ("states", "actions"):
+            columns = self.transform.org_features[category]
+            if len(columns) != 1:
+                raise ValueError(
+                    f"Expected one raw {category} column in robot_config_path, "
+                    f"got {columns}."
+                )
         for name, module in self.named_modules():
             module._fsdp_wrap_name = name.rsplit(".", 1)[-1]
         self.vla_model.model.qwenvl_with_expert.qwen_expert.model.norm._fsdp_wrap_name = "expert_final_norm"
         get_logger().info(
-            "LingBot-VLA V2 loaded: trainable=%d total=%d horizon=%d latent_dim=%d",
+            "LingBot-VLA V2 loaded: trainable=%d total=%d horizon=%d "
+            "num_action_chunks=%d latent_dim=%d",
             sum(p.numel() for p in self.parameters() if p.requires_grad),
             sum(p.numel() for p in self.parameters()),
             self.horizon,
+            self.num_action_chunks,
             self.latent_dim,
         )
+
+    def _get_io_adapter(self) -> RobotIOAdapter:
+        if self.io_adapter is None:
+            schema = RobotConfigSchema.from_transform(
+                self.transform, fallback_action_dim=int(self.config.action_dim)
+            )
+            self.io_adapter = build_robot_io_adapter(
+                self.config, schema=schema, image_size=self.image_size
+            )
+        return self.io_adapter
+
+    def _resolved_num_action_chunks(self) -> int:
+        raw = OmegaConf.select(self.config, "num_action_chunks", default=None)
+        chunks = self.horizon if raw is None else int(raw)
+        if not (1 <= chunks <= self.horizon):
+            raise ValueError(
+                f"Expected 1 <= num_action_chunks <= horizon ({self.horizon}), "
+                f"got {chunks}."
+            )
+        return chunks
 
     def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
         """Recompute experts inside each decoder's FSDP ownership boundary."""
@@ -186,32 +234,9 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         return self
 
     def prepare_observations(self, env_obs: dict) -> dict[str, torch.Tensor]:
-        """Use V2's training transform once, retaining batch-major replay inputs."""
-        from torchvision.transforms.v2 import Resize
-
-        states = env_obs["states"]
-        wrists = env_obs["wrist_images"]
-        if states.ndim != 2 or states.shape[-1] != 14:
-            raise ValueError("RoboTwin states must be [batch, 14]")
-        if wrists.shape[1] != 2:
-            raise ValueError("V2 RoboTwin requires both wrist cameras")
-        resize = Resize((self.image_size, self.image_size))
-        prepared = []
-        for index in range(len(states)):
-            raw = {
-                "task": env_obs["task_descriptions"][index],
-                "observation.state": states[index].detach().float().cpu(),
-            }
-            for key, frame in (
-                ("observation.images.cam_high", env_obs["main_images"][index]),
-                ("observation.images.cam_left_wrist", wrists[index, 0]),
-                ("observation.images.cam_right_wrist", wrists[index, 1]),
-            ):
-                frame = torch.as_tensor(frame).detach().cpu()
-                if frame.ndim != 3 or frame.shape[-1] != 3:
-                    raise ValueError("RoboTwin images must be HWC RGB")
-                raw[key] = resize(frame.permute(2, 0, 1).float())
-            prepared.append(self.transform.apply(raw, policy_eval=True))
+        """Use the robot I/O adapter and V2's training transform once per batch."""
+        raw_samples = self._get_io_adapter().build_raw_samples(env_obs)
+        prepared = [self.transform.apply(raw, policy_eval=True) for raw in raw_samples]
         keys = (
             "images",
             "img_masks",
@@ -319,15 +344,24 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             }
 
     def _sample_actions(self, prepared: dict, mode: str):
+        num_chunks = self._resolved_num_action_chunks()
+        if mode == "train" and num_chunks != self.horizon:
+            raise ValueError(
+                f"V2 RL training requires num_action_chunks ({num_chunks}) "
+                f"to match the checkpoint horizon ({self.horizon})."
+            )
         inputs = self._device_inputs(prepared)
         context = self._prefix(inputs)
         device = inputs["state"].device
         shape = (len(inputs["state"]), self.horizon, self.latent_dim)
-        noise = (
-            self.eval_noise_sampler.sample(shape, device)
-            if mode == "eval"
-            else torch.randn(shape, device=device, dtype=torch.float32)
-        )
+        if mode == "eval":
+            noise = (
+                torch.zeros(shape, device=device, dtype=torch.float32)
+                if self.eval_zero_noise
+                else self.eval_noise_sampler.sample(shape, device)
+            )
+        else:
+            noise = torch.randn(shape, device=device, dtype=torch.float32)
         sde_steps = None
         if mode == "train":
             sde_steps = torch.randint(self.num_steps, (shape[0],), device=device)
@@ -338,21 +372,26 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             self.noise_level,
             sde_steps,
         )
+        action_col = self.transform.org_features["actions"][0]
         physical = []
         for index in range(len(x)):
             item = {key: value[index].cpu() for key, value in prepared.items()}
             item["actions"] = x[index].float().cpu()
-            physical.append(self.transform.unapply(item)["action"])
-        actions = torch.stack(physical).float()
-        if actions.shape != (shape[0], self.horizon, self.config.action_dim):
+            physical.append(self.transform.unapply(item)[action_col])
+        decoded_actions = torch.stack(physical).float()
+        actions = self._get_io_adapter().format_env_action(decoded_actions)
+        if actions.shape != (shape[0], self.horizon, int(self.config.action_dim)):
             raise ValueError(f"Unexpected V2 robot action shape {actions.shape}")
+        actions = actions[:, :num_chunks]
         if not torch.isfinite(actions).all():
             raise ValueError("V2 generated non-finite robot actions")
         forward_inputs = dict(prepared)
         if sde_steps is not None:
             forward_inputs.update(sde_states=sde_states, sde_steps=sde_steps)
         return actions, {
-            "prev_logprobs": self._decoded_coordinates(logprobs, inputs).flatten(1),
+            "prev_logprobs": self._decoded_coordinates(logprobs, inputs)[
+                :, :num_chunks
+            ].flatten(1),
             "prev_values": self._values(context[-1]),
             "forward_inputs": forward_inputs,
         }
@@ -361,9 +400,9 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         """Keep the latent coordinates the robot transform decodes into controls."""
         masks = inputs["action_joint_mask"]
         mask = masks[0]
-        if not (masks == mask).all() or int(mask.sum()) != self.config.action_dim:
+        if not (masks == mask).all() or int(mask.sum()) != self.decoded_action_dim:
             raise ValueError(
-                f"Expected one action_joint_mask with {self.config.action_dim} "
+                f"Expected one action_joint_mask with {self.decoded_action_dim} "
                 f"decoded coordinates, got sums {masks.sum(-1).tolist()}."
             )
         return latent[..., mask]
@@ -379,6 +418,12 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self, forward_inputs: dict, compute_values: bool = True, **kwargs: Any
     ):
         """Re-score recorded transitions; never draw noise during actor training."""
+        num_chunks = self._resolved_num_action_chunks()
+        if num_chunks != self.horizon:
+            raise ValueError(
+                f"V2 RL actor forward requires num_action_chunks ({num_chunks}) "
+                f"to match the checkpoint horizon ({self.horizon})."
+            )
         if forward_inputs["sde_states"].dtype != torch.float32:
             raise ValueError(
                 "V2 SDE samples must stay FP32; set FSDP cast_forward_inputs=false"

@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import random
 from contextlib import contextmanager
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -27,6 +27,7 @@ from typing import Any, Iterator
 import numpy as np
 import torch
 from torchdata.stateful_dataloader import StatefulDataLoader
+from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
 from rlinf.models import resolve_model_path
 from rlinf.models.embodiment.lingbotvlav2.utils import (
@@ -82,7 +83,9 @@ def _resolve_path(path: str | Path, base_dir: str | Path) -> str:
 
 
 def build_lingbotvlav2_sft_dataset(
-    cfg: Any, data_paths: Any, training_config: dict[str, Any]
+    cfg: Any,
+    data_paths: Any,
+    training_config: dict[str, Any],
 ):
     """Build the LingBot-VLA V2 SFT dataset with auxiliary alignment inputs."""
     model_cfg = cfg.actor.model
@@ -140,9 +143,16 @@ def build_lingbotvlav2_sft_dataset(
     policy_config.n_action_steps = int(model_cfg.num_action_chunks)
 
     processor = build_processor(merged_model_cfg["tokenizer_path"])
-    data_config["robot_config_root"] = _resolve_path(
-        data_config["robot_config_root"], config_path
-    )
+    if lingbotvlav2_cfg.get("robot_config_root"):
+        data_config["robot_config_root"] = _resolve_path(
+            lingbotvlav2_cfg.robot_config_root, os.getcwd()
+        )
+    else:
+        data_config["robot_config_root"] = _resolve_path(
+            data_config["robot_config_root"], config_path
+        )
+    if lingbotvlav2_cfg.get("data_name"):
+        data_config["data_name"] = str(lingbotvlav2_cfg.data_name)
     train_path = _resolve_data_path(data_paths)
     if data_config["data_name"] == "multi":
         train_path = ",".join(
@@ -170,6 +180,30 @@ def build_lingbotvlav2_sft_dataset(
             use_depth_align=bool(align_params),
         )
     return dataset
+
+
+class _StepAlignedDistributedSampler(StatefulDistributedSampler):
+    """Truncate each epoch to full per-rank steps for micro-batch workers."""
+
+    def __init__(self, *args: Any, step_batch_size: int, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._step_batch_size = int(step_batch_size)
+
+    def __len__(self) -> int:
+        return (self.num_samples // self._step_batch_size) * self._step_batch_size
+
+    def __iter__(self) -> Iterator[int]:
+        limit = len(self)
+        self.yielded = 0
+        if self.next_yielded is not None:
+            self.yielded = self.next_yielded
+            self.next_yielded = None
+        if self.yielded >= limit:
+            return
+        base_iter = torch.utils.data.distributed.DistributedSampler.__iter__(self)
+        for idx in islice(base_iter, self.yielded, limit):
+            self.yielded += 1
+            yield idx
 
 
 class _MicroBatchDataLoader(StatefulDataLoader):
@@ -227,7 +261,6 @@ def build_lingbotvlav2_sft_dataloader(
         MakeMicroBatchCollator,
         VLADataCollatorWithPacking,
     )
-    from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
     init_vla_parallel_state(world_size=world_size)
     dataset = build_lingbotvlav2_sft_dataset(cfg, data_paths, training_config)
@@ -236,23 +269,45 @@ def build_lingbotvlav2_sft_dataloader(
             f"LingBot-VLA V2 SFT requires at least {cfg.actor.global_batch_size} "
             f"samples for one update, got {len(dataset)}"
         )
+
     local_batch_size = cfg.actor.global_batch_size // world_size
-    sampler = StatefulDistributedSampler(
-        dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=cfg.actor.seed
-    )
+    num_micro_batch = local_batch_size // cfg.actor.micro_batch_size
+    if num_workers > 0 and num_micro_batch > 1:
+        sampler: StatefulDistributedSampler = _StepAlignedDistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=cfg.actor.seed,
+            step_batch_size=local_batch_size,
+        )
+        loader_batch_size = int(cfg.actor.micro_batch_size)
+        collator_micro_batches = 1
+    else:
+        sampler = StatefulDistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=cfg.actor.seed,
+        )
+        loader_batch_size = local_batch_size
+        collator_micro_batches = num_micro_batch
+
     generator = torch.Generator()
     generator.manual_seed(int(cfg.actor.seed) + int(rank))
     loader = _MicroBatchDataLoader(
         dataset,
-        batch_size=local_batch_size,
+        batch_size=loader_batch_size,
         sampler=sampler,
         collate_fn=MakeMicroBatchCollator(
-            num_micro_batch=local_batch_size // cfg.actor.micro_batch_size,
+            num_micro_batch=collator_micro_batches,
             internal_data_collator=CollatePipeline([VLADataCollatorWithPacking()]),
         ),
         num_workers=num_workers,
         drop_last=True,
         pin_memory=True,
+        persistent_workers=num_workers > 0,
         prefetch_factor=(
             training_config["data"].get("prefetch_factor", 4) if num_workers else None
         ),

@@ -1,7 +1,7 @@
 LingbotVLA 2.0 Supervised Fine-Tuning
 =====================================
 
-Run full-parameter RoboTwin supervised fine-tuning (SFT) from the LingbotVLA 2.0 Foundation Base with RLinf.
+Run full-parameter supervised fine-tuning (SFT) from the LingbotVLA 2.0 Foundation Base on RoboTwin and Robbyant R2 demonstrations with RLinf.
 
 Overview
 --------
@@ -22,14 +22,14 @@ Overview
    .. grid-item-card:: Data
       :text-align: center
 
-      RoboTwin multi-dataset manifest
+      RoboTwin · Robbyant R2 LeRobot
 
    .. grid-item-card:: Hardware
       :text-align: center
 
       1 node · 8 GPUs (80 GB)
 
-**Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LingbotVLA 2.0 environment (with source at ``./.venv/lingbot-vla-v2``) · Foundation Base, Qwen3-VL, and MoGe-2 weights · RoboTwin HDF5 demonstrations · RoboTwin repo and scene assets for Step 5 evaluation.
+**Prerequisites:** :doc:`Installation </rst_source/start/installation>` · LingbotVLA 2.0 environment (with source at ``./.venv/lingbot-vla-v2``) · Foundation Base and Qwen3-VL weights (plus MoGe-2 for RoboTwin distillation) · RoboTwin HDF5 or Robbyant R2 LeRobot demonstrations.
 
 Setup and Run
 -------------
@@ -160,6 +160,134 @@ Setup and Run
 
             If you enable ``data.image_augment`` in ``./robotwin.yaml``, set RLinf's ``data.num_workers`` to ``0`` from the start of training so checkpoint resume remains deterministic.
 
+   .. tab-item:: Robbyant R2
+
+      **1. Install**
+
+      Follow :doc:`installation </rst_source/start/installation>` and the installation step in :doc:`LingbotVLA 2.0 <lingbotvlav2>` to prepare and activate the ``lingbotvlav2`` environment on the GPU training node. Before running closed-loop hardware evaluation, set up the robot controller environment following :doc:`Robbyant R2 <r2>`.
+
+      **2. Download**
+
+      Download the Foundation Base and Qwen3-VL tokenizer weights:
+
+      .. code-block:: bash
+
+         hf download robbyant/lingbot-vla-v2-6b --local-dir ./lingbot-vla-v2-6b
+         hf download Qwen/Qwen3-VL-4B-Instruct --local-dir ./Qwen3-VL-4B-Instruct
+
+      The R2 SFT recipe sets ``actor.model.enable_alignment_heads: false`` and trains the flow-matching action objective without auxiliary depth or video teachers.
+
+      **3. Prepare the Data**
+
+      RLinf ships robot feature mappings for both real-robot teleoperation data (:doc:`Robbyant R2 <r2>`) and simulation-collected R2 LeRobot datasets. Both map into the same 14 arm-delta and 2 absolute-gripper channels so checkpoints trained on simulation data also deploy on the physical R2:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 26 42 32
+
+         * - Dataset source
+           - Robot config template
+           - Columns mapped
+         * - Real-robot teleoperation
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml``
+           - 34-D ``state``, 16-D ``actions`` (or 19-D with base), ``image`` and ``extra_view_image-{0,1}``
+         * - Simulation demonstrations
+           - ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml``
+           - 16-D interleaved ``state`` / ``actions``, ``image`` and ``extra_view_image-{0,1}``
+
+      Copy the template matching your dataset to ``./r2_robot_configs/r2.yaml`` (if your dataset comes from an external exporter with custom column names such as ``observation.state`` or ``observation.images.cam_*``, update ``origin_keys`` in ``./r2_robot_configs/r2.yaml`` accordingly) and compute action-chunked normalization statistics:
+
+      .. code-block:: bash
+
+         mkdir -p ./r2_robot_configs
+         cp examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_sim_robot.yaml ./r2_robot_configs/r2.yaml
+         PYTHONPATH="$PWD" python toolkits/lerobot/compute_lingbotvlav2_norm_stats.py \
+           --dataset-root ./r2_dataset \
+           --robot-config ./r2_robot_configs/r2.yaml \
+           --output ./r2_robot_configs/r2_norm_stats.json
+
+      Set ``norm_stats`` in ``./r2_robot_configs/r2.yaml`` to the absolute path of ``./r2_robot_configs/r2_norm_stats.json``. For real-robot teleoperation data collected with RLinf, copy ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_robot.yaml`` instead.
+
+      **4. Train**
+
+      Fill in the data and model paths in ``examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml`` (paired with ``examples/embodiment/config/lingbotvlav2/lingbotvlav2_r2_real.yaml``):
+
+      .. code-block:: yaml
+
+         data:
+           train_data_paths: ./r2_dataset
+
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               config_path: ./.venv/lingbot-vla-v2
+               robot_config_root: ./r2_robot_configs
+
+      Launch 8-GPU full-parameter SFT with Muon (32 samples per GPU, global batch size 256, 10,000 updates):
+
+      .. code-block:: bash
+
+         rlinf train realworld_r2_sft_lingbotvlav2
+
+      Checkpoints are written under ``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/``.
+
+      **5. Evaluate**
+
+      Run open-loop trajectory replay on held-out simulation or real-robot LeRobot episodes using the saved Step 4 checkpoint (``logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt``) to inspect ``MAE(all)``, ``MAE(step1)``, per-joint errors (``summary.json``), and trajectory plots:
+
+      .. code-block:: bash
+
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
+         PYTHONPATH="$PWD" python toolkits/lerobot/replay_lingbotvlav2.py \
+           --dataset ./r2_dataset \
+           --ckpt "$CKPT" \
+           --model-config examples/embodiment/config/model/lingbotvlav2_r2.yaml \
+           --model-path ./lingbot-vla-v2-6b \
+           --tokenizer-path ./Qwen3-VL-4B-Instruct \
+           --robot-config ./r2_robot_configs/r2.yaml \
+           --stats ./r2_robot_configs/r2_norm_stats.json \
+           --out ./r2_replay_out \
+           --plot
+
+      Before closed-loop execution on the physical R2, run the read-only dry-run probe on live observations (no motion is sent unless ``--execute`` is passed):
+
+      .. code-block:: bash
+
+         CKPT=$(ls -d ./logs/*-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt | tail -n 1)
+         python -m toolkits.realworld_check.test_r2_lingbotvlav2 \
+           --model-path ./lingbot-vla-v2-6b \
+           --tokenizer-path ./Qwen3-VL-4B-Instruct \
+           --ckpt "$CKPT" \
+           --stats ./r2_robot_configs/r2_norm_stats.json \
+           --rounds 5
+
+      Fill in the checkpoint, model, and normalization paths in ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` (denoises 50-step chunks, executes the first ``rollout.model.num_action_chunks: 30`` steps, and clips per-step joint motion to ``policy_max_joint_step: 0.03`` rad):
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: ./logs/<timestamp>-realworld_r2_sft_lingbotvlav2/realworld_r2_sft_lingbotvlav2/checkpoints/global_step_10000/actor/model_state_dict/full_weights.pt
+
+         rollout:
+           model:
+             model_path: ./lingbot-vla-v2-6b
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               stats_path: ./r2_robot_configs/r2_norm_stats.json
+
+      Launch closed-loop R2 evaluation:
+
+      .. code-block:: bash
+
+         export TRITON_PTXAS_BLACKWELL_PATH=/usr/local/cuda/bin/ptxas  # Jetson Thor only
+         rlinf eval realworld_r2_lingbotvlav2_eval
+
+      .. warning::
+
+         Keep the physical emergency stop within reach during closed-loop R2 evaluation. Update ``task_description`` and ``reset_joint_qpos`` in ``evaluations/realworld/realworld_r2_lingbotvlav2_eval.yaml`` to match your data collection pose.
+
 Visualization and Results
 -------------------------
 
@@ -188,4 +316,23 @@ The walkthrough above uses Click Bell. For comparison with the upstream Click Al
 
    Click Alarmclock action loss (top) and total loss (bottom). Solid lines show trailing 100-update means; the faint blue trace shows RLinf per-update loss. The vertical range is 0–0.15, so early values above 0.15 are clipped.
 
-These training curves measure optimization behavior. Use Step 5 with the matching task to measure closed-loop task success.
+On 1,000 Robbyant R2 Rubik's cube ``twist_top`` demonstrations (904 training and 96 held-out validation episodes across 8 bimanual instructions, 8 × A800 80 GB GPUs, global batch size 256, 10,000 updates, ~6.2–6.5 s/step), open-loop 50-step replay reaches consistent accuracy across training and unseen validation episodes:
+
+.. list-table:: Robbyant R2 SFT and open-loop replay (step 10,000)
+   :header-rows: 1
+   :widths: 40 20 20 20
+
+   * - Split
+     - Episodes
+     - ``MAE(all)`` (rad)
+     - ``MAE(step1)`` (rad)
+   * - Training sample (4 per task)
+     - 32
+     - 0.0124
+     - 0.0124
+   * - Held-out validation (12 per task)
+     - 96
+     - 0.0142
+     - 0.0126
+
+These offline metrics verify optimization and trajectory tracking. Use Step 5 closed-loop evaluation to measure task success.
