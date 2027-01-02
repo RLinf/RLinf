@@ -529,7 +529,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    - RL 配方保持 ``gradient_checkpointing: False``；SFT、CFG 与在线 DAgger 支持开启梯度检查点并配合 ``gradient_checkpointing_use_reentrant: False``\ （见 :doc:`sft_openpi`）。
    - RLinf 原生 PyTorch ``Pi0`` 主干暂不支持 PEFT LoRA；如需冻结 VLM，请设置 ``actor.model.openpi.train_expert_only: True``。
-   - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
+   - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op``、``full_shard`` 和 ``hybrid_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置；节点内分片、节点间复制的混合分片配置见 :ref:`跨节点混合分片 <openpi-hybrid-sharding>`。
 
    **最小测试配置与 OOM 排查**
 

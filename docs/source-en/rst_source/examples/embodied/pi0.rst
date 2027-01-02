@@ -532,7 +532,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    - Keep ``gradient_checkpointing: False`` in RL recipes; SFT, CFG, and online DAgger support enabling it alongside ``gradient_checkpointing_use_reentrant: False`` (see :doc:`sft_openpi`).
    - PEFT LoRA is not supported on RLinf's PyTorch ``Pi0`` backbone; set ``actor.model.openpi.train_expert_only: True`` to freeze the VLM instead.
-   - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
+   - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, ``full_shard``, and ``hybrid_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings. To shard within each node and replicate across nodes, see :ref:`Hybrid sharding across nodes <openpi-hybrid-sharding>`.
 
    **Minimum test case and OOM tuning**
 
