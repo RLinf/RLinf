@@ -12,14 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import asyncio
 import copy
 from typing import Any
 
 from omegaconf import DictConfig
 
 from rlinf.agents.tokenization import get_agentic_tokenizer
-from rlinf.agents.tool_call.schema import ToolResponse
 from rlinf.algorithms.rewards.searchr1 import compute_score
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
@@ -192,20 +190,11 @@ class Searchr1AgentLoopWorker(MultiAgentLoopWorker):
             llm_response_ids[generate_context["content_start"] :]
         )
         _, tool_requests = await self.toolcall_parser(content_text)
-        if tool_requests == []:
+        if not tool_requests:
             return False, None
 
-        # Execute tools in parallel with history propagation
-        tasks = []
-        for tool_request in tool_requests:
-            tasks.append(self.tool_call(tool_request))
-        tool_responses: list[ToolResponse] = await asyncio.gather(*tasks)
-
-        # Convert tool responses to messages and tokenize
-        tool_messages = []
-        for tool_response in tool_responses:
-            message = {"role": "tool", "content": tool_response.text}
-            tool_messages.append(message)
+        env = self.get_trajectory_env(generate_context)
+        tool_messages = await self.call_env_tools(env, tool_requests)
         assert len(tool_messages) == 1, (
             "search-r1 expects exactly one tool response per turn; "
             f"got {len(tool_messages)}. A multi-call toolcall_parser changes "

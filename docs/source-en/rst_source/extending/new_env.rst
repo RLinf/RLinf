@@ -54,6 +54,9 @@ Interfaces to Implement
    * - ``required_sandboxes`` / ``sandbox_mode``
      - Optional
      - Declare injected sandbox role names (for example ``("app", "db")``, which sets ``SandboxMode.INJECT``) or override ``sandbox_mode`` explicitly (``HOST``, ``INJECT``, or ``NONE``).
+   * - ``max_clients``
+     - Optional
+     - Defaults to ``None`` on ``AgentEnv`` so concurrent rollouts share each hosted instance (for example retrieval or stateless code tools). Set ``max_clients = 1`` for stateful per-episode environments or per-episode sandboxes to enable exclusive ownership, warm pools, and ``fork(n)``.
    * - ``list_tools()`` / ``call_tool()``
      - Optional
      - Override to expose dynamic or externally composed toolkits and return multimodal ``ToolResult`` values.
@@ -74,6 +77,7 @@ Subclass ``AgentEnv``, declare ``required_sandboxes`` when the task needs inject
 
 
    class AppDbAgentEnv(AgentEnv):
+       max_clients = 1
        required_sandboxes = ("app", "db")
 
        async def setup(self, sample: dict) -> str:
@@ -124,7 +128,7 @@ Call Flow
 1. ``EnvServer`` allocates the environment (and any configured sandboxes, waiting for readiness probes) and exposes published ports in ``env.endpoints``.
 2. ``reset(options=sample)`` runs ``setup(sample)`` and refreshes ``env.openai_tools``, ``env.tools``, and ``env.mcp_url``.
 3. During the episode, white-box agents call ``env.call_tool()`` (or ``self.call_env_tools()``) over binary RPC and black-box MCP clients call ``POST /mcp/{client_id}``; grading stays on the trusted server side.
-4. Exiting the client context (or discarding a rollout group) cancels active calls, closes dirty service containers, and recycles clean instances into the warm pool.
+4. Exiting the client context (or discarding a rollout group) cancels active calls; for exclusive environments (``max_clients = 1``), it also closes dirty service containers and recycles clean instances into the warm pool, while shared environments (``max_clients = None``) keep the hosted instance warm for other clients.
 
 .. dropdown:: Dynamic and multimodal tools (``list_tools``, ``call_tool``, and ``ToolResult``)
 
@@ -577,6 +581,8 @@ In-tree simulators use the same ``@register_env`` decorator inside ``rlinf/envs/
 
 ``EnvRegistry`` discovers every package under ``rlinf/envs/sim/`` automatically. Keep ``__init__.py`` free of simulator or ``torch`` top-level imports.
 
+For a lazy-registered shared ``AgentEnv``, pass ``max_clients=None`` alongside ``lazy=True`` so the manifest matches the class before loading.
+
 Config and Launch
 ~~~~~~~~~~~~~~~~~
 
@@ -612,6 +618,7 @@ Verify your environment locally on CPU before launching a Ray job:
          from rlinf.envs import AgentEnv, EnvServer, EvalResult, LocalSandbox, tool
 
          class DemoAgentEnv(AgentEnv):
+             max_clients = 1
              required_sandboxes = ("app",)
              async def setup(self, sample):
                  return str(sample.get("prompt", "write solve.py"))

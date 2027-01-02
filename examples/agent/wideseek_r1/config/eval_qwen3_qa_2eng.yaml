@@ -32,8 +32,9 @@ rollout_fixed_worker:
   model:
     model_path: /PATH/TO/MODEL # TODO:(USER) Replace with the actual path to the model checkpoint
 
-tools:
-  online: False
+env:
+  eval:
+    online: False
 
 data:
   type: wideseek_r1

@@ -31,7 +31,7 @@ from typing import Any, ClassVar, TypeVar
 
 from rlinf.utils.ext_module import load_user_extension_module
 
-from .env import EnvConfigPolicy
+from .env import Env, EnvConfigPolicy
 from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 logger = logging.getLogger(__name__)
@@ -175,23 +175,46 @@ class EnvRegistry:
         with cls._LOCK:
             base = cls._MANIFESTS.get(manifest.name)
         raw_loader = raw.get("loader")
+        base_serialized = (
+            EnvManifest.serialize_loader(base.loader) if base is not None else None
+        )
         same_as_base_loader = (
             base is not None
             and raw_loader is not None
-            and raw_loader == EnvManifest.serialize_loader(base.loader)
+            and (
+                raw_loader == base_serialized
+                or (
+                    isinstance(raw_loader, Mapping)
+                    and isinstance(base_serialized, Mapping)
+                    and raw_loader.get("lazy_resolver") is not None
+                    and raw_loader.get("lazy_resolver")
+                    == base_serialized.get("lazy_resolver")
+                )
+            )
         )
         if base is not None and (not raw_loader or same_as_base_loader):
             # Minimal or installed manifests for registered environments may only
             # override install metadata (e.g. deps/sandbox/python); inherit omitted
             # fields and keep live in-process loader objects when unchanged.
             overrides: dict[str, Any] = {}
-            special_fields = frozenset({"name", "loader", "sandbox", "env_vars"})
+            special_fields = frozenset(
+                {"name", "loader", "sandbox", "env_vars", "max_clients"}
+            )
             for f in dataclass_fields(EnvManifest):
                 if f.name in special_fields:
                     continue
                 if f.name not in raw or raw[f.name] is None:
                     overrides[f.name] = getattr(base, f.name)
-            overrides["loader"] = base.loader
+            if "max_clients" not in raw:
+                overrides["max_clients"] = base.max_clients
+                overrides["loader"] = base.loader
+            elif (
+                isinstance(base.loader, LazyEnvLoader)
+                and not base.loader.explicit_max_clients
+            ):
+                overrides["loader"] = replace(base.loader, explicit_max_clients=True)
+            else:
+                overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
                 overrides["sandbox"] = (
                     dict(base.sandbox)
@@ -286,6 +309,9 @@ class EnvRegistry:
         return sorted(names)
 
 
+_UNSET: Any = object()
+
+
 def register_env(
     name: str,
     *,
@@ -293,6 +319,7 @@ def register_env(
     lazy: bool = False,
     sandbox: str | Mapping[str, str] | None = None,
     physical: bool = False,
+    max_clients: int | None = _UNSET,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
     deps: tuple[str, ...] = (),
@@ -329,7 +356,11 @@ def register_env(
             resolved_batched = issubclass(target_cls, VectorEnv)
         else:
             resolved_batched = False
-        loader: Any = LazyEnvLoader(target_obj) if lazy else target_obj
+        loader: Any = (
+            LazyEnvLoader(target_obj, explicit_max_clients=(max_clients is not _UNSET))
+            if lazy
+            else target_obj
+        )
         resolved_physical = bool(
             physical
             or (
@@ -338,12 +369,19 @@ def register_env(
                 and getattr(target_cls, "physical", False)
             )
         )
+        if max_clients is not _UNSET:
+            resolved_max_clients: int | None = max_clients
+        elif not lazy and isinstance(target_cls, type) and issubclass(target_cls, Env):
+            resolved_max_clients = target_cls.max_clients
+        else:
+            resolved_max_clients = 1
         manifest = EnvManifest(
             name=name,
             batched=resolved_batched,
             sandbox=dict(sandbox) if isinstance(sandbox, Mapping) else sandbox,
             loader=loader,
             physical=resolved_physical,
+            max_clients=resolved_max_clients,
             image=image,
             deps=tuple(deps),
             env_vars=dict(env_vars or {}),

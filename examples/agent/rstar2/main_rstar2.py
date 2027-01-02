@@ -18,7 +18,6 @@ import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
-from rlinf.agents.rstar2.http_tool_worker import HttpToolWorker
 from rlinf.agents.rstar2.rstar2_agent_loop import Rstar2AgentLoopWorker
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
@@ -28,7 +27,6 @@ from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor import get_actor_worker
-from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.inference.megatron_inference_worker import MegatronInference
 from rlinf.workers.reward.reward_worker import RewardWorker
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
@@ -108,19 +106,6 @@ def main(cfg) -> None:
     tokenizer = hf_tokenizer(cfg.actor.tokenizer.tokenizer_model)
     train_ds, val_ds = create_reasoning_datasets(cfg, tokenizer)
 
-    # Tool workers group
-    singleton_tool_placement = NodePlacementStrategy([0])
-    tool_workers = {
-        HttpToolWorker.create_group(cfg).launch(
-            cluster,
-            name="HttpToolWorker",
-            placement_strategy=singleton_tool_placement,
-        ): ToolWorkerInfo(
-            tool_names=[tool_cls.name for tool_cls in HttpToolWorker.TOOL_SET_CLS],
-            has_session=True,
-        ),
-    }
-
     runner = AgentRunner(
         cfg=cfg,
         placement=component_placement,
@@ -131,7 +116,6 @@ def main(cfg) -> None:
         actor=actor_group,
         reward=reward_group,
         agent_loop=agentloop_group,
-        tool_workers=tool_workers,
     )
 
     runner.init_workers()

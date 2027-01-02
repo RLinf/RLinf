@@ -36,6 +36,8 @@ from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
 
 logger = logging.getLogger(__name__)
 
+ALLOCATION_NOT_FOUND_CODE = "allocation_not_found"
+
 _ResultT = TypeVar("_ResultT")
 
 
@@ -64,7 +66,7 @@ class _HostedEnv:
     sandbox_caps_map: dict[str, SandboxCapabilities] = field(default_factory=dict)
     executor: ThreadPoolExecutor | None = None
     state: _EnvState = _EnvState.FREE
-    owner_id: str | None = None
+    owners: set[str] = field(default_factory=set)
     step_count: int = 0
     _paused: bool = field(default=False, repr=False)
     last_options: dict[str, Any] | None = None
@@ -72,6 +74,7 @@ class _HostedEnv:
     is_forked: bool = False
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _active_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    _client_tasks: dict[str, set[asyncio.Task[Any]]] = field(default_factory=dict)
     _cleanup_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     _active_thread_futs: set[ConcurrentFuture[Any]] = field(default_factory=set)
     _idle_event: asyncio.Event | None = None
@@ -100,17 +103,18 @@ class _HostedEnv:
 
     @property
     def is_free(self) -> bool:
-        """Return whether this instance is idle and available for allocation."""
+        """Return whether this instance has no active owners or pending work."""
         return (
             self.state is _EnvState.FREE
+            and not self.owners
             and not self.is_busy
             and not self.op_lock.locked()
         )
 
     @property
     def is_active(self) -> bool:
-        """Return whether this instance is currently allocated to a live client."""
-        return self.state is _EnvState.ALLOCATED and self.owner_id is not None
+        """Return whether at least one live client owns this instance."""
+        return bool(self.owners) and not self.is_releasing
 
     @property
     def is_releasing(self) -> bool:
@@ -124,34 +128,45 @@ class _HostedEnv:
             self._active_tasks or self._cleanup_tasks or self._active_thread_futs
         )
 
-    def allocate(self, client_id: str) -> None:
-        """Transition this hosted environment from ``FREE`` to ``ALLOCATED``."""
-        if not self.is_free:
+    def add_owner(self, client_id: str) -> None:
+        """Record ``client_id`` as an active owner of this hosted environment."""
+        if self.is_releasing:
             raise RuntimeError(
                 f"Cannot allocate env[{self.env_index}] in state {self.state.value!r}."
             )
+        self.owners.add(client_id)
         self.state = _EnvState.ALLOCATED
-        self.owner_id = client_id
 
     def _notify_idle_if_ready(self) -> None:
-        if (
-            not self._active_tasks
-            and not self._cleanup_tasks
-            and not self._active_thread_futs
-            and self._idle_event is not None
-        ):
+        if not self.is_busy and self._idle_event is not None:
             self._idle_event.set()
 
-    def register_task(self, task: asyncio.Task[Any]) -> None:
+    def register_task(
+        self, task: asyncio.Task[Any], *, client_id: str | None = None
+    ) -> None:
         """Record an active child operation task running on this hosted environment."""
         self._active_tasks.add(task)
+        if client_id:
+            self._client_tasks.setdefault(client_id, set()).add(task)
         if self._idle_event is not None:
             self._idle_event.clear()
 
-    def unregister_task(self, task: asyncio.Task[Any]) -> None:
+    def unregister_task(
+        self, task: asyncio.Task[Any], *, client_id: str | None = None
+    ) -> None:
         """Remove a finished child operation task and notify waiters when idle."""
         self._active_tasks.discard(task)
+        if client_id:
+            tasks = self._client_tasks.get(client_id)
+            if tasks is not None:
+                tasks.discard(task)
+                if not tasks:
+                    self._client_tasks.pop(client_id, None)
         self._notify_idle_if_ready()
+
+    def pop_client_tasks(self, client_id: str) -> list[asyncio.Task[Any]]:
+        """Detach and return active operation tasks belonging to ``client_id``."""
+        return list(self._client_tasks.pop(client_id, ()))
 
     def register_cleanup_task(self, task: asyncio.Task[Any]) -> None:
         """Record a non-cancellable cleanup task blocking reuse until completion."""
@@ -270,6 +285,7 @@ class _Allocation:
     env_index: int
     group_id: str | None = None
     last_heartbeat: float = field(default_factory=time.monotonic)
+    ephemeral: bool = False
 
 
 @dataclass(frozen=True)
@@ -335,10 +351,12 @@ class EnvPool:
         *,
         name: str,
         manifest_physical: bool,
+        max_clients: int | None = None,
         idle_timeout_s: float | None = None,
     ) -> None:
         self.name: str = name
         self.manifest_physical: bool = manifest_physical
+        self.max_clients: int | None = max_clients
         self.idle_timeout_s: float | None = idle_timeout_s
 
         self.lock: asyncio.Lock = asyncio.Lock()
@@ -349,6 +367,24 @@ class EnvPool:
         self.reaper_task: asyncio.Task[None] | None = None
         self.closed: bool = False
         self.on_entry_freed: Callable[[], None] | None = None
+
+    @property
+    def is_shared(self) -> bool:
+        """Whether each hosted instance may serve multiple concurrent clients."""
+        return self.max_clients != 1
+
+    @property
+    def is_exclusive(self) -> bool:
+        """Whether each hosted instance is restricted to one exclusive client."""
+        return self.max_clients == 1
+
+    def entry_has_capacity(self, entry: _HostedEnv) -> bool:
+        """Return whether ``entry`` can accept another client allocation."""
+        if self.is_exclusive:
+            return entry.is_free
+        if entry.is_releasing:
+            return False
+        return self.max_clients is None or len(entry.owners) < self.max_clients
 
     def mark_entry_free_locked(self, entry: _HostedEnv) -> None:
         """Transition ``entry`` to ``FREE`` under ``lock`` and notify any listener."""
@@ -394,7 +430,7 @@ class EnvPool:
         """Return live instance counts for ``GET /health``."""
         return {
             "active_envs": sum(1 for e in self.envs if e.is_active),
-            "free_envs": sum(1 for e in self.envs if e.is_free),
+            "free_envs": sum(1 for e in self.envs if self.entry_has_capacity(e)),
             "unhealthy_envs": sum(
                 1
                 for e in self.envs
@@ -450,11 +486,11 @@ class EnvPool:
         return gid_str
 
     def is_allocation_live_locked(self, alloc: _Allocation, entry: _HostedEnv) -> bool:
-        """Return whether ``alloc`` is still the exact live ownership record on ``entry``."""
+        """Return whether ``alloc`` is still an active ownership record on ``entry``."""
         return (
             self.allocations.get(alloc.client_id) is alloc
-            and entry.state is _EnvState.ALLOCATED
-            and entry.owner_id == alloc.client_id
+            and not entry.is_releasing
+            and alloc.client_id in entry.owners
         )
 
     def allocate_locked(
@@ -464,6 +500,7 @@ class EnvPool:
         *,
         group_id: Any = None,
         require_initialized: bool = False,
+        ephemeral: bool = False,
     ) -> tuple[_Allocation, _HostedEnv]:
         """Allocate or confirm one hosted environment for ``client_id`` under ``lock``."""
         if self.closed:
@@ -494,10 +531,10 @@ class EnvPool:
 
         if env_index is not None:
             candidate = self.envs[env_index]
-            if not candidate.is_free:
+            if not self.entry_has_capacity(candidate):
                 raise RPCError(
                     409,
-                    f"Environment index {env_index} is already allocated to another client.",
+                    f"Environment index {env_index} is already at client capacity.",
                 )
             if (
                 require_initialized
@@ -510,13 +547,13 @@ class EnvPool:
                 )
             chosen = candidate
         else:
-            free_entries = [e for e in self.envs if e.is_free]
+            eligible = [e for e in self.envs if self.entry_has_capacity(e)]
             if require_initialized:
-                ready_free = [
-                    e for e in free_entries if e.env is not None or bool(e.sandboxes)
+                ready_eligible = [
+                    e for e in eligible if e.env is not None or bool(e.sandboxes)
                 ]
-                if not ready_free:
-                    if not free_entries:
+                if not ready_eligible:
+                    if not eligible:
                         raise RPCError(
                             409,
                             f"Requested 1 env but 0 of {len(self.envs)} are free.",
@@ -525,20 +562,21 @@ class EnvPool:
                         404,
                         "No initialized environment available; call reset() first.",
                     )
-                chosen = ready_free[0]
+                chosen = min(ready_eligible, key=lambda e: (len(e.owners), e.env_index))
             else:
-                if not free_entries:
+                if not eligible:
                     raise RPCError(
                         409,
                         f"Requested 1 env but 0 of {len(self.envs)} are free.",
                     )
-                chosen = free_entries[0]
+                chosen = min(eligible, key=lambda e: (len(e.owners), e.env_index))
 
-        chosen.allocate(client_id)
+        chosen.add_owner(client_id)
         alloc = _Allocation(
             client_id=client_id,
             env_index=chosen.env_index,
             group_id=gid_str,
+            ephemeral=ephemeral,
         )
         self.allocations[client_id] = alloc
         return alloc, chosen
@@ -571,6 +609,8 @@ class EnvPool:
         effective_group_id = group_id
         effective_match_num_envs: int | None = None
         if source_client_id is not None:
+            if self.is_shared:
+                raise RPCError(400, f"Cannot fork shared environment {self.name!r}.")
             source_alloc, source_entry = self.resolve_allocated_env_locked(
                 source_client_id, source_env_index
             )
@@ -597,14 +637,14 @@ class EnvPool:
         free_entries = [
             e
             for e in self.envs
-            if e.is_free
+            if self.entry_has_capacity(e)
             and (
                 effective_match_num_envs is None
                 or e.num_envs == effective_match_num_envs
             )
         ]
         count = len(normalized_ids)
-        if len(free_entries) < count:
+        if self.is_exclusive and len(free_entries) < count:
             if effective_match_num_envs is not None:
                 raise RPCError(
                     409,
@@ -617,11 +657,25 @@ class EnvPool:
                 f"Requested {count} env(s) but only {len(free_entries)} of "
                 f"{len(self.envs)} are free.",
             )
+        if self.max_clients is not None:
+            available = sum(self.max_clients - len(e.owners) for e in free_entries)
+            if available < count:
+                raise RPCError(
+                    409,
+                    f"Requested {count} env(s) exceeds available instance client "
+                    f"capacity ({available}).",
+                )
+        elif not free_entries:
+            raise RPCError(409, f"Requested {count} env(s) but 0 are available.")
 
         now = time.monotonic()
         allocated: list[tuple[_Allocation, _HostedEnv]] = []
-        for cid, entry in zip(normalized_ids, free_entries[:count]):
-            entry.allocate(cid)
+        for cid in normalized_ids:
+            entry = min(
+                (e for e in free_entries if self.entry_has_capacity(e)),
+                key=lambda e: (len(e.owners), e.env_index),
+            )
+            entry.add_owner(cid)
             alloc = _Allocation(
                 client_id=cid,
                 env_index=entry.env_index,
@@ -644,6 +698,7 @@ class EnvPool:
                 404,
                 f"Client {client_id!r} has no active allocation; "
                 "call allocate() or reset() first.",
+                code=ALLOCATION_NOT_FOUND_CODE,
             )
         if env_index is not None and env_index != alloc.env_index:
             raise RPCError(
@@ -669,8 +724,8 @@ class EnvPool:
                     f"env_index {idx} out of range [0, {len(self.envs)}).",
                 )
             entry = self.envs[idx]
-            if (not allow_releasing and entry.is_releasing) or (
-                entry.owner_id is not None and entry.owner_id != client_id
+            if (not allow_releasing and entry.is_releasing) or any(
+                owner != client_id for owner in entry.owners
             ):
                 raise RPCError(
                     409,
@@ -698,7 +753,10 @@ class EnvPool:
         if entry.state is _EnvState.RELEASING:
             return None
         was_forked = entry.is_forked
-        entry.owner_id = None
+        for cid in list(entry.owners):
+            self.allocations.pop(cid, None)
+        entry.owners.clear()
+        entry._client_tasks.clear()
         entry.step_count = 0
         entry.last_options = None
         entry.sandbox_task = None
@@ -778,8 +836,20 @@ class EnvPool:
         if alloc is None:
             return 0, []
         entry = self.envs[alloc.env_index]
-        if entry.owner_id != client_id:
+        if client_id not in entry.owners:
             return 0, []
+        entry.owners.discard(client_id)
+
+        if self.is_shared:
+            # Shared instances stay warm across clients; cancel only this client's tasks.
+            client_tasks = entry.pop_client_tasks(client_id)
+            self.server_cancelled_tasks.update(client_tasks)
+            for task in client_tasks:
+                if not task.done():
+                    task.cancel()
+            if not entry.owners and not entry.is_releasing:
+                entry.state = _EnvState.FREE
+            return 1, []
 
         proc_env = (
             _EnvInspector.find_process_env(entry.env, layers=entry.env_layers)
@@ -881,7 +951,7 @@ class EnvPool:
         op_task: asyncio.Task[_ResultT] = asyncio.create_task(coro)  # type: ignore[arg-type]
         tracked = (entry, *extra_entries)
         for tracked_entry in tracked:
-            tracked_entry.register_task(op_task)
+            tracked_entry.register_task(op_task, client_id=client_id)
         try:
             return await op_task
         except asyncio.CancelledError:
@@ -902,7 +972,7 @@ class EnvPool:
         finally:
             self.server_cancelled_tasks.discard(op_task)
             for tracked_entry in tracked:
-                tracked_entry.unregister_task(op_task)
+                tracked_entry.unregister_task(op_task, client_id=client_id)
 
     def start_reaper(
         self,
@@ -941,7 +1011,7 @@ class EnvPool:
                 expired = [
                     cid
                     for cid, alloc in self.allocations.items()
-                    if (now - alloc.last_heartbeat) > timeout
+                    if not alloc.ephemeral and (now - alloc.last_heartbeat) > timeout
                 ]
                 for cid in expired:
                     logger.warning(

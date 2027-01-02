@@ -21,7 +21,7 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 from uuid import uuid4
 
 from omegaconf import DictConfig
@@ -230,6 +230,9 @@ class AgentLoopWorker(Worker):
         self._group_id_binding: contextvars.ContextVar[Optional[Union[str, int]]] = (
             contextvars.ContextVar("rlinf_agent_group_id", default=None)
         )
+        # Per-run namespace prefix so independent jobs sharing a resident EnvServer
+        # never collide on integer group_id values (which start at 0 per run).
+        self._env_group_namespace: str = uuid4().hex[:12]
         # Idle-time accounting for the continuous loop: seconds with no
         # in-flight group, accumulated over the window since the last
         # pop_idle_stats call.
@@ -253,6 +256,7 @@ class AgentLoopWorker(Worker):
                 Mapping[str, Union[str, Sequence[str]]],
             ]
         ] = None,
+        env_group_namespace: Optional[str] = None,
     ):
         self.generate_input_channel = generate_input_channel
         self.generate_output_channel = generate_output_channel
@@ -269,6 +273,8 @@ class AgentLoopWorker(Worker):
         self.env_endpoint = (
             dict(env_endpoint) if isinstance(env_endpoint, Mapping) else env_endpoint
         )
+        if env_group_namespace is not None:
+            self._env_group_namespace = str(env_group_namespace)
         if self.session_proxy is not None:
             self.session_proxy.bind_caller(
                 rank=self._rank,
@@ -359,6 +365,10 @@ class AgentLoopWorker(Worker):
             loop_map[key] = root
         return root
 
+    def _format_env_group_id(self, group_id: Union[str, int]) -> str:
+        """Scope a runner group ID under this run's unique namespace."""
+        return f"{self._env_group_namespace}:{group_id}"
+
     def open_env(
         self,
         *,
@@ -378,13 +388,22 @@ class AgentLoopWorker(Worker):
 
         target = self._resolve_env_target(endpoint=endpoint, env_name=env_name)
         active_group_id = self.current_group_id
-        bound_group_id = group_id if group_id is not None else active_group_id
-        # Only track targets for active group-runner groups (cleaned in their finally:),
-        # avoiding leaks when callers pass ad-hoc group_id outside a group runner.
-        if active_group_id is not None and bound_group_id == active_group_id:
+        # Scope and track allocations belonging to the active rollout group so
+        # _cancel_env_group() always cancels the exact namespaced group_id.
+        if active_group_id is not None and (
+            group_id is None
+            or (
+                not isinstance(group_id, bool) and str(group_id) == str(active_group_id)
+            )
+        ):
+            bound_group_id: Optional[Union[str, int]] = self._format_env_group_id(
+                active_group_id
+            )
             self._group_env_targets.setdefault(active_group_id, set()).add(
                 self._normalize_env_urls(target)
             )
+        else:
+            bound_group_id = group_id
         root = self._get_env_root_client(target, transport)
         if root is not None:
             return root.new_session(
@@ -399,6 +418,58 @@ class AgentLoopWorker(Worker):
             default_group_id=bound_group_id,
             allocate_wait_s=0.0 if allocate_wait_s is None else allocate_wait_s,
         )
+
+    def get_trajectory_env(
+        self,
+        generate_context: dict[str, Any],
+        *,
+        env_name: Optional[str] = None,
+    ) -> "EnvClient[Any]":
+        """Return a trajectory-scoped :class:`EnvClient` cached in ``generate_context``.
+
+        Reuses one session per ``env_name`` across all tool turns of the same
+        trajectory; :meth:`run_one_query` closes all open sessions automatically
+        on exit or cancellation.
+        """
+        cache_key = env_name
+        if (
+            cache_key is None
+            and isinstance(self.env_endpoint, Mapping)
+            and len(self.env_endpoint) == 1
+        ):
+            cache_key = next(iter(self.env_endpoint))
+        sessions: dict[Optional[str], EnvClient[Any]] = generate_context.setdefault(
+            "_env_sessions", {}
+        )
+        env = sessions.get(cache_key)
+        if env is None or env.closed:
+            env = self.open_env(env_name=cache_key)
+            sessions[cache_key] = env
+        return env
+
+    async def _close_trajectory_envs(self, generate_context: dict[str, Any]) -> None:
+        """Close all trajectory-scoped :class:`EnvClient` sessions in ``generate_context``."""
+        sessions = generate_context.pop("_env_sessions", None)
+        if not sessions:
+            return
+
+        async def _close_all() -> None:
+            await asyncio.gather(
+                *(env_session.close() for env_session in list(sessions.values())),
+                return_exceptions=True,
+            )
+
+        close_task = asyncio.create_task(_close_all())
+        cancelled = False
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            with contextlib.suppress(Exception):
+                close_task.result()
+            raise asyncio.CancelledError
 
     async def aclose_env_clients(self) -> None:
         """Close worker-scoped root :class:`EnvClient` transport pools for the active loop."""
@@ -422,6 +493,7 @@ class AgentLoopWorker(Worker):
         tool_requests: Sequence[Union[ToolRequest, ToolResponse, Mapping[str, Any]]],
         *,
         max_response_chars: Optional[int] = None,
+        truncate_side: Literal["left", "right", "middle"] = "left",
         timeout_s: Optional[float] = None,
         parallel: bool = True,
     ) -> list[dict[str, Any]]:
@@ -429,10 +501,12 @@ class AgentLoopWorker(Worker):
 
         Accepts :class:`ToolRequest`, :class:`ToolResponse` (pass-through parse
         errors), or OpenAI-style tool-call dicts. Pass ``parallel=False`` for
-        stateful sequential tools (such as physical robot actions). Argument
-        validation and tool-body exceptions are returned as text tool messages
-        so the LLM can recover, while infrastructure and cancellation errors
-        still propagate.
+        stateful sequential tools (such as physical robot actions), and
+        ``truncate_side`` (``"left"`` keeps prefix, ``"right"`` keeps suffix,
+        ``"middle"`` keeps both ends) to control how responses exceeding
+        ``max_response_chars`` are trimmed. Argument validation and tool-body
+        exceptions are returned as text tool messages so the LLM can recover,
+        while infrastructure and cancellation errors still propagate.
         """
         from rlinf.envs.agent_env import ToolResult
 
@@ -444,14 +518,29 @@ class AgentLoopWorker(Worker):
             raise ValueError(
                 f"Expected positive int max_response_chars or None, got {max_response_chars!r}."
             )
+        if truncate_side not in ("left", "right", "middle"):
+            raise ValueError(
+                f"Expected truncate_side in ('left', 'right', 'middle'), got {truncate_side!r}."
+            )
+
+        def _trim_text(text: str, limit: int) -> str:
+            if len(text) <= limit:
+                return text
+            if truncate_side == "left":
+                return text[:limit] + "...(truncated)"
+            if truncate_side == "right":
+                return "(truncated)..." + text[-limit:]
+            half = limit // 2
+            if half <= 0:
+                return text[:limit] + "...(truncated)"
+            return text[:half] + "...(truncated)..." + text[-half:]
 
         def _truncate(msg: dict[str, Any]) -> dict[str, Any]:
             if max_response_chars is None:
                 return msg
             content = msg.get("content")
             if isinstance(content, str):
-                if len(content) > max_response_chars:
-                    msg["content"] = content[:max_response_chars] + "...(truncated)"
+                msg["content"] = _trim_text(content, max_response_chars)
             elif isinstance(content, list):
                 remaining = max_response_chars
                 for part in content:
@@ -461,7 +550,7 @@ class AgentLoopWorker(Worker):
                     if remaining <= 0:
                         part["text"] = ""
                     elif len(text) > remaining:
-                        part["text"] = text[:remaining] + "...(truncated)"
+                        part["text"] = _trim_text(text, remaining)
                         remaining = 0
                     else:
                         remaining -= len(text)
@@ -544,13 +633,14 @@ class AgentLoopWorker(Worker):
                             break
                 if root is None:
                     root = self._get_env_root_client(target, "auto")
+                env_gid = self._format_env_group_id(group_id)
                 if root is not None:
-                    await root.cancel_group(group_id)
+                    await root.cancel_group(env_gid)
                 else:
                     from rlinf.envs.serving.client import EnvClient
 
                     async with EnvClient(target) as ctrl:
-                        await ctrl.cancel_group(group_id)
+                        await ctrl.cancel_group(env_gid)
             except Exception as exc:
                 self.log_warning(
                     f"Failed to cancel EnvServer group {group_id!r} on {target!r}: {exc!r}"
@@ -1053,38 +1143,41 @@ class AgentLoopWorker(Worker):
         response_logprobs = None
         if self.return_logprobs:
             response_logprobs = []
-        while True:
-            (
-                is_continue,
-                append_ids,
-                append_mask,
-                append_logprobs,
-            ) = await self.run_one_query_turn(
-                generate_context,
-                trace_prints,
-                problem_prompt_ids,
-                prompt_ids,
+        try:
+            while True:
+                (
+                    is_continue,
+                    append_ids,
+                    append_mask,
+                    append_logprobs,
+                ) = await self.run_one_query_turn(
+                    generate_context,
+                    trace_prints,
+                    problem_prompt_ids,
+                    prompt_ids,
+                )
+                prompt_ids += append_ids
+                response_mask += append_mask
+                if self.return_logprobs:
+                    response_logprobs += append_logprobs
+                if not is_continue:
+                    break
+
+            # Separate prompt and response
+            response_ids = prompt_ids[len(problem_prompt_ids) :]
+
+            output = AgentLoopOutput(
+                prompt_ids=problem_prompt_ids,
+                prompt_text=self.tokenizer.decode(problem_prompt_ids),
+                response_ids=response_ids,
+                response_text=self.tokenizer.decode(response_ids),
+                response_mask=response_mask,
+                trace_prints=trace_prints,
+                response_logprobs=response_logprobs,
             )
-            prompt_ids += append_ids
-            response_mask += append_mask
-            if self.return_logprobs:
-                response_logprobs += append_logprobs
-            if not is_continue:
-                break
-
-        # Separate prompt and response
-        response_ids = prompt_ids[len(problem_prompt_ids) :]
-
-        output = AgentLoopOutput(
-            prompt_ids=problem_prompt_ids,
-            prompt_text=self.tokenizer.decode(problem_prompt_ids),
-            response_ids=response_ids,
-            response_text=self.tokenizer.decode(response_ids),
-            response_mask=response_mask,
-            trace_prints=trace_prints,
-            response_logprobs=response_logprobs,
-        )
-        return await self.post_process(generate_context, output)
+            return await self.post_process(generate_context, output)
+        finally:
+            await self._close_trajectory_envs(generate_context)
 
 
 class MultiAgentLoopWorker(AgentLoopWorker):
@@ -1685,23 +1778,26 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         problem_prompt_ids = copy.deepcopy(prompt_ids)
         output_buffer = []
         trace_prints = []
-        while True:
-            (
-                is_continue,
-                prompt_ids,
-            ) = await self.run_one_query_turn(
-                output_buffer,
-                generate_context,
-                trace_prints,
-                problem_prompt_ids,
-                prompt_ids,
+        try:
+            while True:
+                (
+                    is_continue,
+                    prompt_ids,
+                ) = await self.run_one_query_turn(
+                    output_buffer,
+                    generate_context,
+                    trace_prints,
+                    problem_prompt_ids,
+                    prompt_ids,
+                )
+                if not is_continue:
+                    break
+
+            output = MultiAgentLoopOutput(
+                single_turn_outputs=output_buffer,
+                trace_prints=trace_prints,
             )
-            if not is_continue:
-                break
 
-        output = MultiAgentLoopOutput(
-            single_turn_outputs=output_buffer,
-            trace_prints=trace_prints,
-        )
-
-        return await self.post_process_query(generate_context, output)
+            return await self.post_process_query(generate_context, output)
+        finally:
+            await self._close_trajectory_envs(generate_context)

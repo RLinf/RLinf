@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,6 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""Dense text encoder for Qdrant and FAISS retrieval backends."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
 from types import ModuleType
 from typing import Any
 
@@ -20,7 +26,7 @@ from transformers import AutoModel, AutoTokenizer
 
 
 def get_device_module(device_type: str) -> ModuleType:
-    """Return the torch backend, registering Ascend only when requested."""
+    """Return the torch backend module, registering Ascend only when requested."""
     if device_type == "npu":
         import torch_npu  # noqa: F401
 
@@ -37,12 +43,17 @@ def get_devices(device_type: str) -> list[str]:
 
 
 def load_model(
-    model_path: str, use_fp16: bool = False, device=torch.device("cuda")
+    model_path: str,
+    use_fp16: bool = False,
+    device: str | torch.device = "cpu",
 ) -> tuple[Any, Any]:
+    """Load an AutoModel and tokenizer onto ``device`` in eval mode."""
+    get_device_module(str(device).split(":")[0])
+    target_device = torch.device(device)
     model = AutoModel.from_pretrained(model_path, trust_remote_code=True)
     model.eval()
-    model = model.to(device=device)
-    if use_fp16:
+    model = model.to(device=target_device)
+    if use_fp16 and target_device.type != "cpu":
         model = model.half()
     tokenizer = AutoTokenizer.from_pretrained(
         model_path, use_fast=True, trust_remote_code=True
@@ -51,62 +62,76 @@ def load_model(
 
 
 def pooling(
-    pooler_output, last_hidden_state, attention_mask=None, pooling_method="mean"
-):
+    pooler_output: torch.Tensor | None,
+    last_hidden_state: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    pooling_method: str = "mean",
+) -> torch.Tensor:
+    """Pool transformer token embeddings using ``mean``, ``cls``, or ``pooler``."""
     if pooling_method == "mean":
+        assert attention_mask is not None, (
+            "Expected attention_mask for mean pooling, got None."
+        )
         last_hidden = last_hidden_state.masked_fill(
             ~attention_mask[..., None].bool(), 0.0
         )
         return last_hidden.sum(dim=1) / attention_mask.sum(dim=1)[..., None]
-    elif pooling_method == "cls":
+    if pooling_method == "cls":
         return last_hidden_state[:, 0]
-    elif pooling_method == "pooler":
+    if pooling_method == "pooler":
+        assert pooler_output is not None, (
+            "Expected pooler_output for pooler pooling, got None."
+        )
         return pooler_output
-    else:
-        raise NotImplementedError("Pooling method not implemented!")
+    raise NotImplementedError(f"Pooling method {pooling_method!r} not implemented!")
 
 
-class Encoder:
+class DenseEncoder:
+    """Dense query/passage encoder supporting CPU, CUDA, and NPU devices."""
+
     def __init__(
-        self, model_name, model_path, pooling_method, max_length, use_fp16, device
-    ):
+        self,
+        model_name: str,
+        model_path: str,
+        pooling_method: str = "mean",
+        max_length: int = 256,
+        use_fp16: bool = True,
+        device: str | torch.device = "cpu",
+    ) -> None:
         self.model_name = model_name
         self.model_path = model_path
         self.pooling_method = pooling_method
-        self.max_length = max_length
-        self.use_fp16 = use_fp16
-        # Register the backend before constructing an NPU device in each child.
+        self.max_length = int(max_length)
         self.torch_platform = get_device_module(str(device).split(":")[0])
         self.device = torch.device(device)
+        self.use_fp16 = bool(use_fp16) and self.device.type != "cpu"
         if self.device.type != "cpu" and self.device.index is not None:
             self.torch_platform.set_device(self.device)
 
         self.model, self.tokenizer = load_model(
-            model_path=model_path, use_fp16=use_fp16, device=self.device
+            model_path=model_path, use_fp16=self.use_fp16, device=self.device
         )
         self.model.eval()
 
     @torch.no_grad()
-    def encode(self, query_list: list[str], is_query=True) -> np.ndarray:
-        # processing query for different encoders
-        if isinstance(query_list, str):
-            query_list = [query_list]
+    def encode(
+        self, query_list: str | Sequence[str], is_query: bool = True
+    ) -> np.ndarray:
+        """Encode one or more queries/passages into L2-normalized float32 vectors."""
+        texts = [query_list] if isinstance(query_list, str) else list(query_list)
 
-        if "e5" in self.model_name.lower():
-            if is_query:
-                query_list = [f"query: {query}" for query in query_list]
-            else:
-                query_list = [f"passage: {query}" for query in query_list]
-
-        if "bge" in self.model_name.lower():
-            if is_query:
-                query_list = [
-                    f"Represent this sentence for searching relevant passages: {query}"
-                    for query in query_list
-                ]
+        lower_name = self.model_name.lower()
+        if "e5" in lower_name:
+            prefix = "query: " if is_query else "passage: "
+            texts = [f"{prefix}{query}" for query in texts]
+        elif "bge" in lower_name and is_query:
+            texts = [
+                f"Represent this sentence for searching relevant passages: {query}"
+                for query in texts
+            ]
 
         inputs = self.tokenizer(
-            query_list,
+            texts,
             max_length=self.max_length,
             padding=True,
             truncation=True,
@@ -114,11 +139,15 @@ class Encoder:
         )
         inputs = {k: v.to(device=self.device) for k, v in inputs.items()}
 
-        if "T5" in type(self.model).__name__:
-            # T5-based retrieval model
+        if (
+            self.model.config.model_type == "t5"
+            and self.model.config.is_encoder_decoder
+        ):
             decoder_input_ids = torch.zeros(
-                (inputs["input_ids"].shape[0], 1), dtype=torch.long
-            ).to(inputs["input_ids"].device)
+                (inputs["input_ids"].shape[0], 1),
+                dtype=torch.long,
+                device=inputs["input_ids"].device,
+            )
             output = self.model(
                 **inputs, decoder_input_ids=decoder_input_ids, return_dict=True
             )
@@ -131,14 +160,21 @@ class Encoder:
                 inputs["attention_mask"],
                 self.pooling_method,
             )
-            if "dpr" not in self.model_name.lower():
+            if "dpr" not in lower_name:
                 query_emb = torch.nn.functional.normalize(query_emb, dim=-1)
 
-        query_emb = query_emb.detach().cpu().numpy()
-        query_emb = query_emb.astype(np.float32, order="C")
-
+        emb_np = query_emb.detach().cpu().numpy().astype(np.float32, order="C")
         del inputs, output
-        if self.device.type != "cpu":
-            self.torch_platform.empty_cache()
+        return emb_np
 
-        return query_emb
+
+Encoder = DenseEncoder
+
+__all__ = [
+    "DenseEncoder",
+    "Encoder",
+    "get_device_module",
+    "get_devices",
+    "load_model",
+    "pooling",
+]

@@ -868,30 +868,51 @@ class AgentEnv(Env):
     on injected exec sandboxes declare :attr:`required_sandboxes` (e.g.
     ``("desktop",)``) or ``sandbox_mode = SandboxMode.INJECT``, and
     :class:`EnvMeta` injects :attr:`sandboxes` before ``__init__`` runs.
+    ``AgentEnv`` defaults to ``max_clients = None`` so concurrent rollouts share
+    each hosted instance; subclasses with per-episode mutable state or
+    per-episode sandboxes declare ``max_clients = 1``.
     """
 
+    max_clients: ClassVar[int | None] = None
     required_sandboxes: ClassVar[tuple[str, ...]] = ()
+    optional_sandboxes: ClassVar[tuple[str, ...]] = ()
 
-    def __init_subclass__(cls, **kwargs: Any) -> None:
-        raw_req = cls.required_sandboxes
-        if isinstance(raw_req, (str, bytes)) or not isinstance(raw_req, Sequence):
+    @classmethod
+    def _normalize_sandbox_roles(
+        cls, raw_roles: Any, *, attr_name: str
+    ) -> tuple[str, ...]:
+        if isinstance(raw_roles, (str, bytes)) or not isinstance(raw_roles, Sequence):
             raise TypeError(
-                f"{cls.__name__}.required_sandboxes must be a sequence of role name "
-                f"strings (for example ('app',)), got {raw_req!r}."
+                f"{cls.__name__}.{attr_name} must be a sequence of role name "
+                f"strings (for example ('app',)), got {raw_roles!r}."
             )
-        normalized_req: list[str] = []
-        for role in raw_req:
+        normalized: list[str] = []
+        for role in raw_roles:
             if not isinstance(role, str) or not role.strip():
                 raise TypeError(
-                    f"{cls.__name__}.required_sandboxes entries must be non-empty "
+                    f"{cls.__name__}.{attr_name} entries must be non-empty "
                     f"strings, got {role!r}."
                 )
             role_name = role.strip()
             EnvManifest.validate_safe_name(
-                role_name, field_name=f"{cls.__name__}.required_sandboxes role"
+                role_name, field_name=f"{cls.__name__}.{attr_name} role"
             )
-            normalized_req.append(role_name)
-        cls.required_sandboxes = tuple(normalized_req)
+            normalized.append(role_name)
+        return tuple(normalized)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        cls.required_sandboxes = cls._normalize_sandbox_roles(
+            cls.required_sandboxes, attr_name="required_sandboxes"
+        )
+        cls.optional_sandboxes = cls._normalize_sandbox_roles(
+            cls.optional_sandboxes, attr_name="optional_sandboxes"
+        )
+        overlap = sorted(set(cls.required_sandboxes) & set(cls.optional_sandboxes))
+        if overlap:
+            raise TypeError(
+                f"{cls.__name__} cannot list sandbox roles {overlap} in both "
+                "required_sandboxes and optional_sandboxes."
+            )
 
         explicit_raw = cls.__dict__.get("sandbox_mode")
         explicit_mode: SandboxMode | None = None
@@ -923,27 +944,44 @@ class AgentEnv(Env):
                     f"sandbox_mode={explicit_mode.value!r}; use SandboxMode.INJECT."
                 )
             cls.sandbox_mode = SandboxMode.INJECT
+        elif cls.optional_sandboxes:
+            if explicit_mode is SandboxMode.NONE:
+                raise TypeError(
+                    f"{cls.__name__} declares optional_sandboxes="
+                    f"{cls.optional_sandboxes!r} and cannot set "
+                    "sandbox_mode='none'."
+                )
         cls._sandbox_init_param = (
-            "sandboxes" if cls.sandbox_mode is SandboxMode.INJECT else None
+            "sandboxes"
+            if (cls.sandbox_mode is SandboxMode.INJECT or cls.optional_sandboxes)
+            else None
         )
         super().__init_subclass__(**kwargs)
 
     @classmethod
+    def _sandbox_param_optional(cls) -> bool:
+        return bool(cls.optional_sandboxes and not cls.required_sandboxes)
+
+    @classmethod
     def _bind_sandboxes(cls, kwargs: dict[str, Any]) -> dict[str, Sandbox]:
-        if cls.sandbox_mode is not SandboxMode.INJECT:
+        accepts_inject = cls.sandbox_mode is SandboxMode.INJECT or bool(
+            cls.optional_sandboxes
+        )
+        if not accepts_inject:
             return super()._bind_sandboxes(kwargs)
         if kwargs.pop("sandbox", None) is not None:
-            roles_hint = (
-                f" (required roles: {list(cls.required_sandboxes)})"
-                if cls.required_sandboxes
-                else ""
-            )
+            declared_roles = [*cls.required_sandboxes, *cls.optional_sandboxes]
+            roles_hint = f" (roles: {declared_roles})" if declared_roles else ""
             raise TypeError(
                 f"{cls.__name__} accepts sandboxes={{role: Sandbox, ...}}{roles_hint}, "
                 "not sandbox=..."
             )
         sandboxes = kwargs.pop("sandboxes", None)
-        if not isinstance(sandboxes, Mapping) or not sandboxes:
+        if sandboxes is None and not cls.required_sandboxes and cls.optional_sandboxes:
+            return {}
+        if not isinstance(sandboxes, Mapping) or (
+            not sandboxes and not cls.optional_sandboxes
+        ):
             raise TypeError(
                 f"{cls.__name__} requires a non-empty sandboxes mapping "
                 f"(pass sandboxes={{...}}), got {sandboxes!r}."
@@ -971,6 +1009,14 @@ class AgentEnv(Env):
                 f"{cls.__name__} missing required sandbox roles {missing}; "
                 f"got {sorted(validated)}."
             )
+        allowed_roles = set(cls.required_sandboxes) | set(cls.optional_sandboxes)
+        if allowed_roles:
+            unknown = sorted(set(validated) - allowed_roles)
+            if unknown:
+                raise ValueError(
+                    f"{cls.__name__} got unknown sandbox role(s) {unknown}; "
+                    f"allowed roles: {sorted(allowed_roles)}."
+                )
         return validated
 
     @classmethod
@@ -983,19 +1029,30 @@ class AgentEnv(Env):
         env_name: str | None = None,
     ) -> tuple[dict[str, Sandbox], SandboxMode]:
         """Resolve sandboxes according to this class's declared :attr:`sandbox_mode`."""
-        if cls.sandbox_mode is not SandboxMode.INJECT:
+        has_optional_only = bool(cls.optional_sandboxes) and not cls.required_sandboxes
+        if cls.sandbox_mode is not SandboxMode.INJECT and not has_optional_only:
             return super().resolve_sandboxes(sandboxes, caps_map, env_name=env_name)
         label = env_name or cls.__name__
         if not sandboxes:
+            if has_optional_only:
+                return {}, SandboxMode.NONE
             raise ValueError(
                 f"Environment {label!r} uses injected mode (SandboxMode.INJECT) and "
                 "requires at least one injected sandbox; pass sandbox=..."
             )
         normalized = dict(sandboxes)
-        if (
+        if has_optional_only and len(normalized) == 1 and "default" in normalized:
+            sole_sb = normalized["default"]
+            sole_caps = cls._lookup_sandbox_caps("default", sole_sb, caps_map)
+            if not sole_caps.supports_exec and sole_caps.supports_env_host:
+                return normalized, SandboxMode.HOST
+            if len(cls.optional_sandboxes) == 1:
+                normalized = {cls.optional_sandboxes[0]: sole_sb}
+        elif (
             len(normalized) == 1
             and "default" in normalized
             and len(cls.required_sandboxes) == 1
+            and not cls.optional_sandboxes
         ):
             normalized = {cls.required_sandboxes[0]: normalized["default"]}
         else:
@@ -1006,6 +1063,15 @@ class AgentEnv(Env):
                 raise ValueError(
                     f"Environment {label!r} requires sandbox roles {missing}; "
                     f"configured roles: {sorted(normalized)}."
+                )
+
+        allowed_roles = set(cls.required_sandboxes) | set(cls.optional_sandboxes)
+        if allowed_roles:
+            unknown = sorted(set(normalized) - allowed_roles)
+            if unknown:
+                raise ValueError(
+                    f"Environment {label!r} got unknown sandbox role(s) {unknown}; "
+                    f"allowed roles: {sorted(allowed_roles)}."
                 )
 
         for role, sb in normalized.items():
@@ -1024,14 +1090,18 @@ class AgentEnv(Env):
         cls, sandboxes: Mapping[str, Sandbox] | None
     ) -> dict[str, Any]:
         """Pass the sandbox mapping as ``sandboxes=...`` for injected ``AgentEnv`` subclasses."""
-        if cls.sandbox_mode is not SandboxMode.INJECT:
+        if cls.sandbox_mode is not SandboxMode.INJECT and not cls.optional_sandboxes:
             return {}
         return {"sandboxes": dict(sandboxes)} if sandboxes else {}
 
     @property
     def sandboxes(self) -> Mapping[str, Sandbox]:
         """Read-only mapping of ``{role_name: Sandbox}`` bound to this instance."""
-        if self.sandbox_mode is SandboxMode.INJECT and not self._sandboxes:
+        if (
+            self.sandbox_mode is SandboxMode.INJECT
+            and not self._sandboxes
+            and not self.optional_sandboxes
+        ):
             raise RuntimeError(
                 f"{type(self).__name__}.sandboxes is not initialized; "
                 "pass sandboxes={...} when constructing this environment."
@@ -1063,8 +1133,9 @@ class AgentEnv(Env):
         """Reset any injected sandboxes, call :meth:`setup`, and return ``(instruction, info)``."""
         del seed
         sample = dict(options) if isinstance(options, Mapping) else {}
-        for name in sorted(self._sandboxes):
-            await self._sandboxes[name].reset()
+        if self.max_clients == 1:
+            for name in sorted(self._sandboxes):
+                await self._sandboxes[name].reset()
         instruction = self.setup(sample)
         if inspect.isawaitable(instruction):
             instruction = await instruction

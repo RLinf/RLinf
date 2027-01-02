@@ -126,13 +126,17 @@ agentloop:
   max_tool_response_length: 256
 
 
-# Tools configuration for AgentLoop
-tools:
-  mcp_file_system: null
-  codejudge:
-    host_addr: 127.0.0.1
-    host_port: 8000
-    concurrency_limit: 128
+sandboxes:
+  python_exec:
+    type: bwrap
+
+env:
+  train:
+    env_type: rstar2_code
+    sandbox: python_exec
+    timeout_s: 10.0
+    max_concurrency: 128
+    endpoint: null
 
 
 rollout:

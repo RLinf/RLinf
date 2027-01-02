@@ -24,6 +24,7 @@ skip when those are absent.
 
 import asyncio
 import contextvars
+import uuid
 import weakref
 from types import SimpleNamespace
 from unittest import mock
@@ -73,6 +74,7 @@ def _make_worker() -> AgentLoopWorker:
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker._agentloop_task = None
     worker._agent_metric_channel = None
     worker._producer_error = None
@@ -103,6 +105,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker.print_outputs = False
     worker.return_logprobs = False
     worker.cfg = OmegaConf.create(
@@ -443,6 +446,7 @@ class TestGroupDiscarded:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
         worker.print_outputs = False
         worker.return_logprobs = False
         worker.cfg = OmegaConf.create(
@@ -649,6 +653,7 @@ def _make_multi_worker():
     worker._group_id_binding = contextvars.ContextVar(
         "rlinf_agent_group_id_test", default=None
     )
+    worker._env_group_namespace = uuid.uuid4().hex[:12]
     worker.print_outputs = False
     worker.return_logprobs = True
     return worker
@@ -722,6 +727,7 @@ class TestIdleStats:
         worker._group_id_binding = contextvars.ContextVar(
             "rlinf_agent_group_id_test", default=None
         )
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
         worker._agentloop_task = None
         worker._agent_metric_channel = None
         worker._producer_error = None
@@ -947,17 +953,9 @@ class TestTaskNamePassthrough:
 
 
 def test_agent_http_clients_use_pooled_http_client(monkeypatch):
-    """Search-R1, WideSeek-R1, and rStar2 HTTP tool clients reuse HTTPClient and bypass proxies."""
+    """WideSeek judge client reuses InferenceHTTPClient and bypasses env proxies."""
     from aiohttp import web
-    from omegaconf import OmegaConf
 
-    from rlinf.agents.rstar2.http_tool_worker import HttpToolWorker
-    from rlinf.agents.searchr1.search_tool_worker import (
-        AsyncSearchClient as SearchR1Client,
-    )
-    from rlinf.agents.wideseek_r1.tools import (
-        AsyncSearchClient as WideSeekSearchClient,
-    )
     from rlinf.agents.wideseek_r1.wideseek_r1 import WideSeekR1AgentLoopWorker
     from rlinf.utils.http_client import InferenceHTTPClient
 
@@ -965,32 +963,6 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
     async def run():
-        async def handle_retrieve(request):
-            body = await request.json()
-            return web.json_response(
-                {
-                    "result": [
-                        [
-                            {
-                                "contents": f"doc for {q}",
-                                "url": f"https://example.com/{i}",
-                            }
-                            for i, q in enumerate(body["queries"])
-                        ]
-                    ]
-                }
-            )
-
-        async def handle_access(request):
-            body = await request.json()
-            return web.json_response(
-                {"result": [{"contents": f"page:{u}"} for u in body["urls"]]}
-            )
-
-        async def handle_judge(request):
-            body = await request.json()
-            return web.json_response({"results": [{"echo": body["type"]}]})
-
         async def handle_chat(request):
             body = await request.json()
             return web.json_response(
@@ -1006,55 +978,17 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
             )
 
         app = web.Application()
-        app.router.add_post("/retrieve", handle_retrieve)
-        app.router.add_post("/access", handle_access)
-        app.router.add_post("/run/long-batch", handle_judge)
         app.router.add_post("/v1/chat/completions", handle_chat)
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         port = runner.addresses[0][1]
 
-        cfg = OmegaConf.create(
-            {
-                "tools": {
-                    "search": {"server_addr": f"127.0.0.1:{port}", "topk": 2},
-                    "codejudge": {
-                        "host_addr": "127.0.0.1",
-                        "host_port": port,
-                        "concurrency_limit": 4,
-                    },
-                }
-            }
-        )
-        search_r1 = SearchR1Client(cfg)
-        wideseek = WideSeekSearchClient(cfg)
-        http_worker = HttpToolWorker.__new__(HttpToolWorker)
-        http_worker._http_clients = {}
-        http_worker.concurrency_limit = 4
-        http_worker.active_tasks = set()
-        http_worker.request_processor_task = None
-        http_worker._logger = None
-        http_worker._stacklevel = 1
-        http_worker.is_running = False
         ws_agent = WideSeekR1AgentLoopWorker.__new__(WideSeekR1AgentLoopWorker)
         ws_agent._agentloop_task = None
         ws_agent.llm_type = "qwen3-judge"
         ws_agent.sgl_client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
         try:
-            r1 = await search_r1.query_async({"queries": ["q1"]})
-            assert r1[0]["documents"] == ["doc for q1"]
-
-            ws_q = await wideseek.query_async({"queries": ["q2"]})
-            assert ws_q[0]["documents"] == ["doc for q2"]
-            ws_a = await wideseek.access_async(["https://example.com/0"])
-            assert ws_a[0]["page"] == "page:https://example.com/0"
-
-            judge_resp = await http_worker._send_request(
-                f"http://127.0.0.1:{port}/run/long-batch", {"type": "batch"}
-            )
-            assert judge_resp == {"results": [{"echo": "batch"}]}
-
             chat_reply = await ws_agent._call_judge_api(
                 [{"role": "user", "content": "score"}]
             )
@@ -1065,9 +999,6 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
             await asyncio.sleep(0)
             assert judge_client.closed
         finally:
-            await search_r1.aclose()
-            await wideseek.aclose()
-            http_worker.stop_server()
             await asyncio.sleep(0)
             await runner.cleanup()
 
@@ -1085,6 +1016,7 @@ class TestAgentLoopEnvServerIntegration:
         from rlinf.scheduler.connection.http import RPCError
 
         class _CodeTaskEnv(AgentEnv):
+            max_clients = 1
             required_sandboxes = ("code",)
 
             async def setup(self, sample: dict) -> str:
@@ -1290,6 +1222,8 @@ class TestAgentLoopEnvServerIntegration:
         from rlinf.scheduler.connection.http import RPCError
 
         class _WhiteBoxSearchEnv(AgentEnv):
+            max_clients = 1
+
             def setup(self, sample: dict) -> str:
                 self._trace: list[str] = []
                 return str(sample.get("question", ""))
@@ -1698,3 +1632,198 @@ class TestAgentLoopEnvServerIntegration:
         finally:
             EnvRegistry.unregister(alpha_name)
             EnvRegistry.unregister(beta_name)
+
+
+def test_call_env_tools_truncate_sides_and_migrated_agent_envs():
+    """call_env_tools supports right/left/middle truncation and drives migrated stateless agent envs."""
+    import contextvars
+    import weakref
+
+    from rlinf.agents.tool_call.parsers import (
+        Rstar2QwenToolCallParser,
+        Searchr1QwenToolCallParser,
+        WideSeekQwenToolCallParser,
+    )
+    from rlinf.agents.tool_call.schema import ToolRequest
+    from rlinf.envs import EnvServer, LocalSandbox
+    from rlinf.workers.agent.agent_loop import AgentLoopWorker
+
+    def _make_worker(endpoint: str) -> AgentLoopWorker:
+        worker = AgentLoopWorker.__new__(AgentLoopWorker)
+        worker.env_endpoint = endpoint
+        worker._env_root_clients = weakref.WeakKeyDictionary()
+        worker._group_env_targets = {}
+        worker._group_id_binding = contextvars.ContextVar("test_gid", default=None)
+        worker._env_group_namespace = uuid.uuid4().hex[:12]
+        return worker
+
+    async def _run():
+        # 1. rStar2 parser -> call_env_tools with middle/left/right truncation.
+        async with EnvServer.from_name(
+            "rstar2_code",
+            sandbox=LocalSandbox(),
+            env_cfg={"timeout_s": 5.0},
+        ) as srv:
+            worker = _make_worker(srv.url)
+            try:
+                parser = Rstar2QwenToolCallParser()
+                _, reqs = await parser(
+                    '<tool_call>{"name": "python_code_with_standard_io", '
+                    '"arguments": {"code": "print(\'0123456789ABCDEF\')", "input": ""}}'
+                    "</tool_call>"
+                )
+                async with worker.open_env() as env:
+                    msgs_mid = await worker.call_env_tools(
+                        env, reqs, max_response_chars=20, truncate_side="middle"
+                    )
+                    msgs_right = await worker.call_env_tools(
+                        env, reqs, max_response_chars=20, truncate_side="right"
+                    )
+                    msgs_left = await worker.call_env_tools(
+                        env, reqs, max_response_chars=20, truncate_side="left"
+                    )
+                assert "...(truncated)..." in msgs_mid[0]["content"]
+                assert msgs_mid[0]["content"].startswith("Tool call ")
+                assert msgs_left[0]["content"].endswith("...(truncated)")
+                assert msgs_right[0]["content"].startswith("(truncated)...")
+                async with worker.open_env() as env:
+                    err_msgs = await worker.call_env_tools(
+                        env,
+                        [
+                            ToolRequest(name="unknown_tool", arguments={}),
+                            ToolRequest(
+                                name="python_code_with_standard_io",
+                                arguments={"bad_arg": 1},
+                            ),
+                        ],
+                    )
+                assert all("error" in m["content"].lower() for m in err_msgs)
+            finally:
+                await worker.aclose_env_clients()
+
+        # 2. Search-R1 parser -> call_env_tools against shared SearchR1Env,
+        #    plus per-run group_id namespace isolation and trajectory session reuse.
+        async with EnvServer.from_name(
+            "searchr1", env_cfg={"topk": 3, "dummy_mode": True}
+        ) as srv:
+            worker = _make_worker(srv.url)
+            other_worker = _make_worker(srv.url)
+            try:
+                _, reqs = await Searchr1QwenToolCallParser()("<search>planet</search>")
+                async with worker.open_env() as env:
+                    msgs = await worker.call_env_tools(env, reqs)
+                assert len(msgs) == 1
+                assert (
+                    msgs[0]["content"]
+                    == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
+                )
+
+                # Two independent workers using group_id=0 (implicit or explicit) do not
+                # cancel each other on a shared server, and explicit active group_id cancels cleanly.
+                tok_a = worker._group_id_binding.set(0)
+                tok_b = other_worker._group_id_binding.set(0)
+                try:
+                    async with (
+                        worker.open_env() as env_a,
+                        worker.open_env(group_id=0) as env_a_explicit,
+                        worker.open_env(group_id="0") as env_a_str,
+                        other_worker.open_env() as env_b,
+                    ):
+                        await env_a.call_tool("search", {"keyword": "a"})
+                        await env_a_explicit.call_tool("search", {"keyword": "a2"})
+                        await env_a_str.call_tool("search", {"keyword": "a3"})
+                        await env_b.call_tool("search", {"keyword": "b"})
+                        assert len(srv._pool.allocations) == 4
+                        await worker._cancel_env_group(0)
+                        # Implicit, int, and str active group_id allocations on worker are cancelled,
+                        # while other_worker's group 0 remains untouched and usable.
+                        assert len(srv._pool.allocations) == 1
+                        assert (
+                            await env_b.call_tool("search", {"keyword": "still-alive"})
+                            == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
+                        )
+                finally:
+                    worker._group_id_binding.reset(tok_a)
+                    other_worker._group_id_binding.reset(tok_b)
+
+                # get_trajectory_env reuses the same session per env_name across turns.
+                ctx: dict[str, object] = {}
+                env_t1 = worker.get_trajectory_env(ctx)
+                env_t2 = worker.get_trajectory_env(ctx)
+                assert env_t1 is env_t2
+                await env_t1.call_tool("search", {"keyword": "turn1"})
+                await env_t2.call_tool("search", {"keyword": "turn2"})
+                await worker._close_trajectory_envs(ctx)
+                assert env_t1.closed
+            finally:
+                await worker.aclose_env_clients()
+                await other_worker.aclose_env_clients()
+
+        # 3. WideSeek-R1 parser -> call_env_tools against shared WideSeekR1Env,
+        #    plus multi-env get_trajectory_env caching by env_name.
+        async with (
+            EnvServer.from_name(
+                "wideseek_r1", env_cfg={"topk": 3, "dummy_mode": True}
+            ) as srv,
+            EnvServer.from_name(
+                "searchr1", env_cfg={"topk": 3, "dummy_mode": True}
+            ) as srv_sr,
+        ):
+            worker = _make_worker(srv.url)
+            multi_worker = _make_worker({"ws": srv.url, "sr": srv_sr.url})
+            try:
+                ws_parser = WideSeekQwenToolCallParser()
+                _, s_reqs = await ws_parser(
+                    '<tool_call>{"name": "search", "arguments": {"queries": [{"query": "mars"}]}}</tool_call>',
+                    role="worker",
+                )
+                _, a_reqs = await ws_parser(
+                    '<tool_call>{"name": "access", "arguments": {"urls": [{"url": "https://example.org", "info_to_extract": "all"}]}}</tool_call>',
+                    role="worker",
+                )
+                async with worker.open_env() as env:
+                    s_msgs = await worker.call_env_tools(env, s_reqs)
+                    a_msgs = await worker.call_env_tools(env, a_reqs)
+                assert s_msgs[0]["content"] == "No search results are found."
+                assert (
+                    a_msgs[0]["content"] == "No More Information is Found for this URL."
+                )
+
+                multi_ctx: dict[str, object] = {}
+                env_ws = multi_worker.get_trajectory_env(multi_ctx, env_name="ws")
+                env_sr = multi_worker.get_trajectory_env(multi_ctx, env_name="sr")
+                assert env_ws is not env_sr
+                assert (
+                    multi_worker.get_trajectory_env(multi_ctx, env_name="ws") is env_ws
+                )
+                assert (
+                    multi_worker.get_trajectory_env(multi_ctx, env_name="sr") is env_sr
+                )
+                assert await env_ws.call_tool("search", {"query": "mars"}) == (
+                    "No search results are found."
+                )
+                assert (
+                    await env_sr.call_tool("search", {"keyword": "mars"})
+                    == "\n\n<information>\nNo search results are found.\n</information>\n<think>\n"
+                )
+                await multi_worker._close_trajectory_envs(multi_ctx)
+                assert env_ws.closed and env_sr.closed
+
+                # Single-entry mapping normalizes env_name=None to its sole key.
+                single_map_worker = _make_worker({"ws": srv.url})
+                try:
+                    s_ctx: dict[str, object] = {}
+                    env_default = single_map_worker.get_trajectory_env(s_ctx)
+                    env_named = single_map_worker.get_trajectory_env(
+                        s_ctx, env_name="ws"
+                    )
+                    assert env_default is env_named
+                    await single_map_worker._close_trajectory_envs(s_ctx)
+                    assert env_default.closed
+                finally:
+                    await single_map_worker.aclose_env_clients()
+            finally:
+                await worker.aclose_env_clients()
+                await multi_worker.aclose_env_clients()
+
+    asyncio.run(_run())

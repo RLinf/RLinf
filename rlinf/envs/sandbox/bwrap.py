@@ -162,6 +162,26 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         )
         return self
 
+    async def start_clone(
+        self,
+        *,
+        instance_id: str,
+        workdir: Path,
+    ) -> BwrapSandbox:
+        """Start an isolated clone reusing this sandbox's already-probed ``bwrap`` binary."""
+        if not self._alive or not self._bwrap_bin:
+            return await super().start_clone(instance_id=instance_id, workdir=workdir)
+        clone = self.clone()
+        resolved = clone._resolve_spec(
+            self._start_manifest,
+            self._build_clone_spec(instance_id=instance_id, workdir=workdir),
+        )
+        clone._init_local_workspace(resolved)
+        clone._bwrap_bin = self._bwrap_bin
+        clone._effective_network = self._effective_network
+        clone._runtime_env = dict(self._runtime_env)
+        return clone
+
     async def exec(
         self,
         command: str | Sequence[str],

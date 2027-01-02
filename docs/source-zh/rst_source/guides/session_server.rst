@@ -57,25 +57,22 @@ Agentic 任务启动校验要求满足以下条件：
 示例：Search-R1
 ~~~~~~~~~~~~~~~
 
-``examples/agent/searchr1/config/train_qwen2.5_async_session_server.yaml`` 继承 ``train_qwen2.5_async.yaml``\ （node 0 运行 Megatron Actor，node 1 运行 8 个 TP1 SGLang Rollout 实例），并开启 Session Server 与 ``rollout.router.policy: manual``。
-
-按 :doc:`多节点部署 <multi_node>` 启动双机 Ray 集群并按 :doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>` 启动检索服务后，在 head 节点传入本地路径直接启动：
+双节点运行（node 0 为 Megatron Actor，node 1 为 8 个 TP1 SGLang Rollout 实例）需先按 :doc:`多节点部署 <multi_node>` 搭建 Ray 集群，在 node 0 拉起常驻检索服务（见 :doc:`Search-R1 </rst_source/examples/agentic/searchr1/index>`），再从 head 节点传入本地路径运行 ``examples/agent/searchr1/config/train_qwen2.5_async_session_server.yaml``\ （将 ``127.0.0.1`` 替换为 ``hostname -I`` 查到的 node 0 IP）：
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
      rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=0.0.0.0:8000
+     env.train.endpoint=http://127.0.0.1:8000
 
-单机 8 卡运行（无需多节点 Ray 集群）可直接用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``\ （GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 SGLang Rollout 实例）：
+单机 8 卡运行可直接使用 ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml``。GPU 0–3 运行 FSDP2 Actor，GPU 4–7 运行 4 个 TP1 SGLang Rollout 实例，本地检索环境会自动读取 ``./Wiki-2018-Corpus`` 和 ``./e5-base-v2`` 启动：
 
 .. code-block:: bash
 
    rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
      'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
-     rollout.model.model_path=./Qwen2.5-3B-Instruct \
-     tools.search.server_addr=localhost:8000
+     rollout.model.model_path=./Qwen2.5-3B-Instruct
 
 工作原理
 --------

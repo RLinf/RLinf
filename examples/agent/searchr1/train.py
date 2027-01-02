@@ -18,7 +18,6 @@ import hydra
 import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
-from rlinf.agents.searchr1.search_tool_worker import SearchToolWorker
 from rlinf.agents.searchr1.searchr1_agent_loop import Searchr1AgentLoopWorker
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
@@ -29,7 +28,6 @@ from rlinf.runners.async_agent_runner import AsyncAgentRunner
 from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
-from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.inference.utils import get_inference_backend_worker
 from rlinf.workers.rollout.utils import (
     get_rollout_backend_worker,
@@ -130,14 +128,6 @@ def main(cfg) -> None:
     tokenizer = hf_tokenizer(cfg.actor.tokenizer.tokenizer_model)
     train_ds, val_ds = create_reasoning_datasets(cfg, tokenizer)
 
-    # Tool workers group
-    singleton_tool_placement = NodePlacementStrategy([0])
-    tool_workers = {
-        SearchToolWorker.create_group(cfg).launch(
-            cluster, name="search", placement_strategy=singleton_tool_placement
-        ): ToolWorkerInfo(tool_names=["search"], has_session=False),
-    }
-
     if cfg.runner.get("async_mode", False):
         runner_cls = AsyncAgentRunner
     elif critic_group is not None:
@@ -146,12 +136,11 @@ def main(cfg) -> None:
         runner_cls = AgentRunner
     rollout_buffer = None
     if cfg.runner.get("async_mode", False):
-        # The buffer worker owns the dataloader and the admission budget;
-        # one instance on the head node, like the search tool worker.
+        # The buffer worker owns the dataloader and the admission budget on node 0.
         rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
             cluster,
             name="RolloutBuffer",
-            placement_strategy=singleton_tool_placement,
+            placement_strategy=NodePlacementStrategy([0]),
         )
     runner_kwargs = {
         "cfg": cfg,
@@ -163,7 +152,6 @@ def main(cfg) -> None:
         "actor": actor_group,
         "reward": None,
         "agent_loop": agentloop_group,
-        "tool_workers": tool_workers,
     }
     if rollout_buffer is not None:
         # Only AsyncAgentRunner takes the buffer worker that owns the

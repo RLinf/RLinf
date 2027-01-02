@@ -66,6 +66,7 @@ from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
 from .inspector import STOPPED_HTTP_STATUS, _EnvInspector
+from .pool import ALLOCATION_NOT_FOUND_CODE
 from .server import EnvServer
 from .topology import ShardTopologyAggregator, merge_env_meta
 
@@ -134,6 +135,7 @@ class _ClientAllocation:
     url: str
     env_index: int
     num_envs: int
+    group_id: str | int | None = None
     endpoints: dict[str, dict[str, str]] = field(default_factory=dict)
     tools: tuple[dict[str, Any], ...] = ()
     mcp_path: str | None = None
@@ -743,26 +745,45 @@ class EnvClient(Generic[EnvT]):
         return {role: dict(ports) for role, ports in alloc.endpoints.items()}
 
     @property
+    def _is_shared(self) -> bool:
+        return self._meta.get("max_clients", 1) != 1
+
+    @property
     def tools(self) -> tuple[dict[str, Any], ...]:
-        """MCP tool schemas advertised by the allocated environment."""
+        """MCP tool schemas advertised by this environment."""
         alloc = self._allocation
-        return tuple(dict(spec) for spec in alloc.tools) if alloc is not None else ()
+        if alloc is not None:
+            return tuple(dict(spec) for spec in alloc.tools)
+        raw = self._meta.get("tools")
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            return tuple(dict(spec) for spec in raw if isinstance(spec, Mapping))
+        return ()
 
     @property
     def openai_tools(self) -> list[dict[str, Any]]:
         """OpenAI / HuggingFace ``apply_chat_template(tools=...)`` schemas for this env."""
-        alloc = self._allocation
-        if alloc is None:
+        raw_tools = self.tools
+        if not raw_tools:
             return []
-        return [ToolSpec.from_mcp_dict(spec).to_openai_dict() for spec in alloc.tools]
+        return [ToolSpec.from_mcp_dict(spec).to_openai_dict() for spec in raw_tools]
 
     @property
     def mcp_url(self) -> str | None:
-        """Streamable HTTP MCP endpoint URL for this allocation, or ``None`` if no tools."""
+        """Streamable HTTP MCP endpoint URL for this env, or ``None`` if no tools."""
         alloc = self._allocation
-        if alloc is None or not alloc.mcp_path:
-            return None
-        return f"{alloc.url}{alloc.mcp_path}"
+        if alloc is not None:
+            return f"{alloc.url}{alloc.mcp_path}" if alloc.mcp_path else None
+        mcp_path = self._meta.get("mcp_path")
+        if self._is_shared and isinstance(mcp_path, str) and mcp_path:
+            if self._target is not None:
+                base_url = self._target.url
+            else:
+                shard_urls = self._unique_shard_urls(
+                    include_unhealthy=False
+                ) or self._unique_shard_urls(include_unhealthy=True)
+                base_url = shard_urls[0] if shard_urls else self.url
+            return f"{base_url}{mcp_path}"
+        return None
 
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
@@ -1257,7 +1278,7 @@ class EnvClient(Generic[EnvT]):
         rr_owner._rr_counter += 1
         rotated = urls[start:] + urls[:start]
         free_envs = rr_owner._shard_free_envs
-        if free_envs:
+        if free_envs and not self._is_shared:
             rotated.sort(key=lambda u: -free_envs.get(u, 1))
         return rotated
 
@@ -1429,6 +1450,7 @@ class EnvClient(Generic[EnvT]):
                         url=cached.url,
                         env_index=int(confirm_reply["env_index"]),
                         num_envs=int(confirm_reply.get("num_envs", cached.num_envs)),
+                        group_id=group_id if group_id is not None else cached.group_id,
                         endpoints=cached.endpoints,
                         tools=cached.tools,
                         mcp_path=cached.mcp_path,
@@ -1484,7 +1506,8 @@ class EnvClient(Generic[EnvT]):
                         continue
                     if isinstance(attempt_err, RPCError) and attempt_err.status == 409:
                         saw_busy_409 = True
-                    self._shard_free_envs[target_url] = 0
+                    if not self._is_shared:
+                        self._shard_free_envs[target_url] = 0
                     if idx + 1 >= len(candidates):
                         break
 
@@ -1549,10 +1572,11 @@ class EnvClient(Generic[EnvT]):
                         self._target.num_envs if self._target is not None else 1,
                     )
                 ),
+                group_id=group_id,
             ).with_runtime_info(reply)
             self._allocation = alloc
             self._unhealthy_urls.discard(chosen_url)
-            if chosen_url in self._shard_free_envs:
+            if not self._is_shared and chosen_url in self._shard_free_envs:
                 self._shard_free_envs[chosen_url] = max(
                     0, self._shard_free_envs[chosen_url] - 1
                 )
@@ -1676,7 +1700,7 @@ class EnvClient(Generic[EnvT]):
             except RPCError as exc:
                 if exc.status == STOPPED_HTTP_STATUS:
                     raise KeyboardInterrupt(str(exc)) from None
-                if exc.status == 404:
+                if exc.status == 404 and exc.code == ALLOCATION_NOT_FOUND_CODE:
                     if not allocated_now:
                         # Cached allocation was reclaimed server-side (cancel_group or idle timeout);
                         # clear stale ownership under _alloc_lock, re-allocate once, and retry reset.
@@ -1694,7 +1718,14 @@ class EnvClient(Generic[EnvT]):
         if isinstance(reply.get("meta"), Mapping):
             self._meta = merge_env_meta(self._meta, reply["meta"])
         if self._allocation is alloc:
-            self._allocation = alloc.with_runtime_info(reply)
+            self._allocation = replace(
+                alloc.with_runtime_info(reply),
+                group_id=(
+                    effective_group_id
+                    if effective_group_id is not None
+                    else alloc.group_id
+                ),
+            )
         return self._decode_tool_result_obs(reply["obs"], reply), reply["info"]
 
     async def _post_op(
@@ -1704,28 +1735,63 @@ class EnvClient(Generic[EnvT]):
         *,
         timeout_s: Any = _DEFAULT_TIMEOUT,
     ) -> Any:
-        """Send an allocation-bound RPC, allocating indexed initialized views on demand."""
+        """Send an allocation-bound RPC, auto-allocating shared envs on first call."""
         await self.connect()
-        if self._allocation is None and self._target is not None:
-            await self._ensure_allocated(require_initialized=True)
-
-        req_payload: dict[str, Any] = {"client_id": self._client_id, **payload}
-        if self._allocation is not None:
-            req_payload["env_index"] = self._allocation.env_index
-            target_url = self._allocation.url
-        else:
-            target_url = self._require_target_url()
-
         effective_timeout = (
             self._timeout_s if timeout_s is _DEFAULT_TIMEOUT else timeout_s
         )
-        http = self._get_http_client(target_url)
-        try:
-            return await http.post(path, req_payload, timeout_s=effective_timeout)
-        except RPCError as exc:
-            if exc.status == STOPPED_HTTP_STATUS:
-                raise KeyboardInterrupt(str(exc)) from None
-            raise
+        if self._allocation is None and (self._target is not None or self._is_shared):
+            await self._ensure_allocated(
+                group_id=self._default_group_id,
+                require_initialized=not self._is_shared,
+            )
+
+        retried_failover = False
+        while True:
+            alloc = self._allocation
+            req_payload = {"client_id": self._client_id, **payload}
+            if alloc is not None:
+                req_payload["env_index"] = alloc.env_index
+                target_url = alloc.url
+            else:
+                target_url = self._require_target_url()
+
+            http = self._get_http_client(target_url)
+            try:
+                reply = await http.post(path, req_payload, timeout_s=effective_timeout)
+                self._unhealthy_urls.discard(target_url)
+                return reply
+            except BaseException as exc:
+                if isinstance(exc, RPCError) and exc.status == STOPPED_HTTP_STATUS:
+                    raise KeyboardInterrupt(str(exc)) from None
+                is_stale_alloc = (
+                    isinstance(exc, RPCError)
+                    and exc.status == 404
+                    and exc.code == ALLOCATION_NOT_FOUND_CODE
+                )
+                is_unavail = self._target is None and _is_shard_unavailable_error(exc)
+                if (
+                    self._is_shared
+                    and alloc is not None
+                    and not retried_failover
+                    and (is_stale_alloc or is_unavail)
+                ):
+                    if is_unavail:
+                        self._unhealthy_urls.add(target_url)
+                        if target_url in self._shard_free_envs:
+                            self._shard_free_envs[target_url] = 0
+                    effective_group_id = (
+                        alloc.group_id
+                        if alloc.group_id is not None
+                        else self._default_group_id
+                    )
+                    await self._ensure_allocated(
+                        group_id=effective_group_id,
+                        stale_allocation=alloc,
+                    )
+                    retried_failover = True
+                    continue
+                raise
 
     @staticmethod
     def _decode_tool_result_obs(obs: Any, reply: Mapping[str, Any]) -> Any:
@@ -1873,7 +1939,7 @@ class EnvClient(Generic[EnvT]):
             {},
             timeout_s=effective_timeout,
         )
-        if self._allocation is not None and isinstance(reply, Mapping):
+        if isinstance(reply, Mapping) and self._allocation is not None:
             self._allocation = self._allocation.with_runtime_info(reply)
         raw_tools = reply.get("tools") if isinstance(reply, Mapping) else ()
         return [
@@ -2227,7 +2293,7 @@ class EnvClient(Generic[EnvT]):
         self._allocation = None
         await self._cancel_heartbeat()
         released = int(reply.get("released", 0))
-        if released > 0 and alloc.url in self._shard_free_envs:
+        if released > 0 and not self._is_shared and alloc.url in self._shard_free_envs:
             self._shard_free_envs[alloc.url] += released
         return released
 

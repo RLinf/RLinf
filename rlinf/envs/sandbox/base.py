@@ -562,6 +562,8 @@ class Sandbox(ABC):
         self.endpoints: dict[str, str] = {}
         self._started: bool = False
         self._alive: bool = False
+        self._start_manifest: EnvManifest | None = None
+        self._start_spec: SandboxSpec | None = None
 
     @property
     def sandbox_name(self) -> str:
@@ -618,24 +620,28 @@ class Sandbox(ABC):
         )
         merged_res = self._resolve_resources(base_res)
         if spec is None:
-            return SandboxSpec(
+            resolved = SandboxSpec(
                 instance_id=f"sb-{uuid.uuid4().hex[:10]}",
                 resources=merged_res,
                 ports=dict(self.ports),
             )
-        merged_ports = {**self.ports, **spec.ports}
-        return SandboxSpec(
-            instance_id=spec.instance_id,
-            task=dict(spec.task),
-            resources=merged_res,
-            workdir=spec.workdir,
-            base_workdir=spec.base_workdir,
-            scratch_root=spec.scratch_root,
-            env_vars=dict(spec.env_vars),
-            network=spec.network,
-            env_dir=spec.env_dir,
-            ports=merged_ports,
-        )
+        else:
+            merged_ports = {**self.ports, **spec.ports}
+            resolved = SandboxSpec(
+                instance_id=spec.instance_id,
+                task=dict(spec.task),
+                resources=merged_res,
+                workdir=spec.workdir,
+                base_workdir=spec.base_workdir,
+                scratch_root=spec.scratch_root,
+                env_vars=dict(spec.env_vars),
+                network=spec.network,
+                env_dir=spec.env_dir,
+                ports=merged_ports,
+            )
+        self._start_manifest = manifest
+        self._start_spec = resolved
+        return resolved
 
     def to_config(self) -> dict[str, Any]:
         """Serialize declared sandbox settings to a plain mapping."""
@@ -665,6 +671,39 @@ class Sandbox(ABC):
     def clone(self: _SandboxSelfT) -> _SandboxSelfT:
         """Return a fresh unstarted copy with the same configuration."""
         return type(self).from_config(self.to_config())
+
+    def _build_clone_spec(self, *, instance_id: str, workdir: Path) -> SandboxSpec:
+        base_spec = self._start_spec
+        resources = (
+            base_spec.resources
+            if base_spec is not None
+            else (
+                self._start_manifest.resources
+                if self._start_manifest is not None
+                else ResourceSpec()
+            )
+        )
+        return SandboxSpec(
+            instance_id=instance_id,
+            task=dict(base_spec.task) if base_spec is not None else {},
+            resources=resources,
+            workdir=workdir,
+            env_vars=dict(base_spec.env_vars) if base_spec is not None else {},
+            network=base_spec.network if base_spec is not None else None,
+            env_dir=base_spec.env_dir if base_spec is not None else None,
+            ports=dict(base_spec.ports) if base_spec is not None else {},
+        )
+
+    async def start_clone(
+        self: _SandboxSelfT,
+        *,
+        instance_id: str,
+        workdir: Path,
+    ) -> _SandboxSelfT:
+        """Start an isolated clone inheriting this sandbox's manifest, resources, and env vars."""
+        clone = self.clone()
+        spec = self._build_clone_spec(instance_id=instance_id, workdir=workdir)
+        return await clone.start(manifest=self._start_manifest, spec=spec)
 
     @classmethod
     def build_minimal_sandbox_env(

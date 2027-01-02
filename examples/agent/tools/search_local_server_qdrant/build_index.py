@@ -29,8 +29,9 @@ from qdrant_client.models import (
     PointStruct,
     VectorParams,
 )
-from qdrant_encoder import Encoder, get_devices
 from tqdm import tqdm
+
+from rlinf.envs.agent.retrieval.encoder import Encoder, get_devices
 
 global_encoder = None
 global_client = None

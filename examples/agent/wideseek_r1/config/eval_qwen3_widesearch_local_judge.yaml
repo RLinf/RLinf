@@ -72,8 +72,9 @@ rollout_judge:
   validate_save_dir: null
   print_outputs: False
 
-tools:
-  online: False
+env:
+  eval:
+    online: False
 
 data:
   type: wideseek_r1

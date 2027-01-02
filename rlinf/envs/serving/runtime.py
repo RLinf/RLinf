@@ -32,8 +32,8 @@ from typing import Any, TypeVar
 from rlinf.scheduler.connection.http import RPCError
 
 from ..agent_env import ToolArgumentError, ToolSpec
-from ..env import ActionContext
-from ..manifest import EnvManifest
+from ..env import ActionContext, Env
+from ..manifest import EnvManifest, LazyEnvLoader
 from ..process import OffloadMode, ProcessConfig
 from ..sandbox import (
     ProcessSandbox,
@@ -70,12 +70,13 @@ def _build_hosted_env_instance(
     sandboxes: Mapping[str, Sandbox] | None = None,
     stage_index: int = 0,
     stages_per_worker: int = 1,
+    max_clients: int | None = 1,
 ) -> Any:
     """Construct one raw hosted environment instance (picklable for ``ProcessSandbox``)."""
     with ProcessConfig.stage_context(
         stage_id=stage_index, stages_per_worker=stages_per_worker
     ):
-        return _EnvInspector.instantiate(
+        inst = _EnvInspector.instantiate(
             factory,
             batched=batched,
             env_cfg=env_cfg,
@@ -85,6 +86,9 @@ def _build_hosted_env_instance(
             worker_info=worker_info,
             sandboxes=sandboxes,
         )
+    if isinstance(inst, Env) and inst.max_clients != max_clients:
+        inst.max_clients = max_clients
+    return inst
 
 
 @dataclass(frozen=True)
@@ -187,12 +191,38 @@ class EnvRuntimeManager:
             for bp in self.sandbox_blueprints.values()
         )
 
+    def _validate_resolved_ownership(self, factory: Callable[..., Any]) -> None:
+        resolved_cls = _EnvInspector.unwrap_factory(factory)
+        if not (isinstance(resolved_cls, type) and issubclass(resolved_cls, Env)):
+            return
+        if _EnvInspector.is_physical(resolved_cls) and self.manifest.max_clients != 1:
+            raise ValueError(
+                f"Physical environment {self.manifest.name!r} "
+                f"({resolved_cls.__name__}) requires exclusive ownership "
+                f"(max_clients=1), got max_clients={self.manifest.max_clients!r}."
+            )
+        if (
+            isinstance(self.manifest.loader, LazyEnvLoader)
+            and not self.manifest.loader.explicit_max_clients
+            and resolved_cls.max_clients != self.manifest.max_clients
+        ):
+            raise ValueError(
+                f"Lazy @register_env({self.manifest.name!r}, lazy=True) omitted "
+                f"max_clients (defaulting to {self.manifest.max_clients!r}), "
+                f"which disagrees with {resolved_cls.__name__}.max_clients="
+                f"{resolved_cls.max_clients!r}; pass "
+                f"max_clients={resolved_cls.max_clients!r} to @register_env(...)."
+            )
+
     def resolve_factory(self) -> Callable[..., Any]:
         """Resolve and cache the Python environment class or factory."""
         if self.env_factory is not None:
+            self._validate_resolved_ownership(self.env_factory)
             return self.env_factory
         if self.manifest.loader is not None:
-            self.env_factory = self.manifest.resolve_env_cls(self.env_cfg)
+            resolved = self.manifest.resolve_env_cls(self.env_cfg)
+            self._validate_resolved_ownership(resolved)
+            self.env_factory = resolved
             return self.env_factory
         raise ValueError(
             f"Environment {self.manifest.name!r} must declare an Env or VectorEnv loader."
@@ -755,6 +785,7 @@ class EnvRuntimeManager:
                 sandboxes=sbs if mode is SandboxMode.INJECT else None,
                 stage_index=entry.env_index,
                 stages_per_worker=max(1, len(self.pool.envs)),
+                max_clients=self.pool.max_clients,
             )
             if mode is SandboxMode.HOST:
                 host_role, host_bp = next(iter(effective_bps.items()))
@@ -1120,23 +1151,34 @@ class EnvRuntimeManager:
             existing_sandbox_mode=entry.sandbox_mode,
             existing_sandbox_caps_map=entry.sandbox_caps_map,
         )
-        resolved_tools = (
-            await self.resolve_entry_tools(entry, prep.env, prep.env_layers)
-            if prep.created_env and prep.env is not None
-            else None
-        )
-        self.commit_env_runtime_locked(
-            entry,
-            env_obj=prep.env,
-            env_layers=prep.env_layers,
-            set_env=prep.created_env and prep.env is not None,
-            sandboxes=prep.sandboxes,
-            sandbox_mode=prep.sandbox_mode,
-            sandbox_caps_map=prep.sandbox_caps_map,
-            set_sandbox=prep.created_sandbox and bool(prep.sandboxes),
-            sandbox_task=task,
-            tools=resolved_tools,
-        )
+        try:
+            resolved_tools = (
+                await self.resolve_entry_tools(entry, prep.env, prep.env_layers)
+                if prep.created_env and prep.env is not None
+                else None
+            )
+            self.commit_env_runtime_locked(
+                entry,
+                env_obj=prep.env,
+                env_layers=prep.env_layers,
+                set_env=prep.created_env and prep.env is not None,
+                sandboxes=prep.sandboxes,
+                sandbox_mode=prep.sandbox_mode,
+                sandbox_caps_map=prep.sandbox_caps_map,
+                set_sandbox=prep.created_sandbox and bool(prep.sandboxes),
+                sandbox_task=task,
+                tools=resolved_tools,
+            )
+        except BaseException:
+            await self.close_uncommitted_runtime(
+                entry,
+                env_obj=prep.env if prep.created_env else None,
+                env_layers=prep.env_layers if prep.created_env else (),
+                sandboxes=(
+                    list(prep.sandboxes.values()) if prep.created_sandbox else ()
+                ),
+            )
+            raise
 
     def schedule_deferred_release(
         self,
@@ -1490,11 +1532,12 @@ class EnvRuntimeManager:
         env_index: int | None,
         fn: Callable[[_EnvOpSnapshot], Awaitable[_ResultT]],
     ) -> _ResultT:
-        """Validate existing allocation, serialize per-env ops on ``op_lock``, and run tracked."""
+        """Validate existing allocation, serialize exclusive ops on ``op_lock``, and run tracked."""
         async with self.pool.lock:
             alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
 
-        async with entry.op_lock:
+        lock_ctx = entry.op_lock if self.pool.is_exclusive else contextlib.nullcontext()
+        async with lock_ctx:
             async with self.pool.lock:
                 if not self.pool.is_allocation_live_locked(alloc, entry):
                     raise RPCError(
@@ -1557,9 +1600,12 @@ class EnvRuntimeManager:
                     return reset_fn(**call_kw)
 
                 res = await entry.call(_do_reset)
-            entry.step_count = 0
-            entry.paused = False
-            entry.last_options = dict(options) if isinstance(options, Mapping) else None
+            if self.pool.is_exclusive:
+                entry.step_count = 0
+                entry.paused = False
+                entry.last_options = (
+                    dict(options) if isinstance(options, Mapping) else None
+                )
             if isinstance(res, tuple) and len(res) == 2:
                 return res[0], res[1]
             return res, {}
@@ -1582,8 +1628,9 @@ class EnvRuntimeManager:
                 f"Environment index {entry.env_index} is not initialized; call reset() first.",
             )
         res = await entry.call(env_obj.step, action)
-        entry.step_count += 1
-        entry.paused = False
+        if self.pool.is_exclusive:
+            entry.step_count += 1
+            entry.paused = False
         return res
 
     def effective_env_cfg(
@@ -1653,6 +1700,39 @@ class EnvRuntimeManager:
             alloc, entry = self.pool.resolve_allocated_env_locked(client_id, env_index)
             if gid_str is not None:
                 alloc.group_id = gid_str
+
+        if self.pool.is_shared:
+
+            async def _do_shared_reset() -> tuple[Any, dict[str, Any], dict[str, Any]]:
+                obs, info = await self.call_env_reset(
+                    entry,
+                    seed=seed,
+                    options=options,
+                    env_ids=env_ids,
+                    is_start=is_start,
+                    extra_kwargs=extra_kwargs,
+                )
+                async with self.pool.lock:
+                    if not self.pool.is_allocation_live_locked(alloc, entry):
+                        raise RPCError(
+                            410,
+                            f"Allocation for client {client_id!r} was cancelled or expired during reset.",
+                        )
+                    alloc.last_heartbeat = time.monotonic()
+                    runtime_info = (
+                        build_runtime_payload(entry, client_id)
+                        if build_runtime_payload is not None
+                        else {}
+                    )
+                return obs, info, runtime_info
+
+            obs, info, runtime_info = await self.pool.await_tracked_op(
+                entry,
+                _do_shared_reset(),
+                client_id=client_id,
+                cancelled_status=410,
+            )
+            return entry, obs, info, runtime_info
 
         req_task = task_dict or {}
 
@@ -2243,6 +2323,9 @@ class EnvRuntimeManager:
         self, client_id: str, env_index: int | None, *, paused: bool
     ) -> dict[str, Any]:
         """Pause/offload or resume/onload the targeted hosted environment instances."""
+        if self.pool.is_shared:
+            action = "pause" if paused else "resume"
+            raise RPCError(400, f"Cannot {action} shared environment {self.name!r}.")
         async with self.pool.lock:
             if env_index is not None or client_id:
                 candidates = self.pool.select_controlled_envs_locked(
@@ -2259,13 +2342,13 @@ class EnvRuntimeManager:
                 async with self.pool.lock:
                     if entry.is_releasing:
                         continue
-                    if env_index is None and client_id and entry.owner_id != client_id:
-                        continue
                     if (
-                        entry.owner_id is not None
+                        env_index is None
                         and client_id
-                        and entry.owner_id != client_id
+                        and client_id not in entry.owners
                     ):
+                        continue
+                    if entry.owners and client_id and client_id not in entry.owners:
                         continue
                     env_obj = entry.env
                     env_layers = entry.env_layers

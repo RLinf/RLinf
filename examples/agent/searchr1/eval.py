@@ -19,7 +19,6 @@ import torch.multiprocessing as mp
 from omegaconf.omegaconf import OmegaConf
 
 from rlinf.agents.searchr1.eval_runner import Searchr1AgentEvalRunner as AgentEvalRunner
-from rlinf.agents.searchr1.search_tool_worker import SearchToolWorker
 from rlinf.agents.searchr1.searchr1_agent_loop import Searchr1AgentLoopWorker
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
@@ -27,7 +26,6 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelEvalComponentPlacement
 from rlinf.utils.utils import output_redirector
-from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
 
 """Script to start Search-R1 evaluation"""
@@ -77,14 +75,6 @@ def main(cfg) -> None:
     tokenizer = hf_tokenizer(cfg.rollout.model.model_path)
     train_ds, val_ds = create_reasoning_datasets(cfg, tokenizer)
 
-    # Tool workers group
-    singleton_tool_placement = NodePlacementStrategy([0])
-    tool_workers = {
-        SearchToolWorker.create_group(cfg).launch(
-            cluster, name="search", placement_strategy=singleton_tool_placement
-        ): ToolWorkerInfo(tool_names=["search"], has_session=False),
-    }
-
     runner = AgentEvalRunner(
         cfg=cfg,
         placement=component_placement,
@@ -92,7 +82,6 @@ def main(cfg) -> None:
         rollout=rollout_group,
         reward=None,
         agent_loop=agentloop_group,
-        tool_workers=tool_workers,
     )
 
     runner.init_workers()

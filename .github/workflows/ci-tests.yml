@@ -601,6 +601,8 @@ jobs:
             agent_common: &agent_common
               - 'rlinf/agents/__init__.py'
               - 'rlinf/agents/tool_call/**'
+              - 'rlinf/envs/agent/__init__.py'
+              - 'rlinf/envs/agent/retrieval/**'
               - 'rlinf/envs/agent_env.py'
               - 'rlinf/envs/mcp.py'
               - 'rlinf/workers/agent/**'
@@ -611,17 +613,20 @@ jobs:
               - 'examples/agent/tools/**'
             agent_rstar2: &agent_rstar2
               - 'rlinf/agents/rstar2/**'
+              - 'rlinf/envs/agent/rstar2/**'
               - 'rlinf/algorithms/rewards/rstar2/**'
               - 'rlinf/data/datasets/reasoning/rstar2.py'
               - 'examples/agent/rstar2/**'
               - 'tests/e2e_tests/agent/rstar2/**'
             agent_searchr1: &agent_searchr1
               - 'rlinf/agents/searchr1/**'
+              - 'rlinf/envs/agent/searchr1/**'
               - 'rlinf/algorithms/rewards/searchr1/**'
               - 'examples/agent/searchr1/**'
               - 'tests/e2e_tests/agent/searchr1/**'
             agent_wideseek: &agent_wideseek
               - 'rlinf/agents/wideseek_r1/**'
+              - 'rlinf/envs/agent/wideseek_r1/**'
               - 'rlinf/data/datasets/reasoning/wideseek_r1.py'
               - 'examples/agent/wideseek_r1/**'
               - 'tests/e2e_tests/agent/wideseek/**'

@@ -54,6 +54,9 @@ Agent Env
    * - ``required_sandboxes`` / ``sandbox_mode``
      - 可选
      - 声明要注入的沙箱角色名（如 ``("app", "db")``，自动启用 ``SandboxMode.INJECT``），或显式指定 ``sandbox_mode``\ （``HOST``、``INJECT`` 或 ``NONE``）。
+   * - ``max_clients``
+     - 可选
+     - ``AgentEnv`` 默认设为 ``None``，允许并发 rollout 共享同一个托管实例（如检索或无状态代码工具）；需要按轨迹独占状态或沙箱的环境设为 ``max_clients = 1``，以启用独占隔离、预热池与 ``fork(n)``。
    * - ``list_tools()`` / ``call_tool()``
      - 可选
      - 重写后可暴露动态或外部工具包，并返回多模态 ``ToolResult``。
@@ -74,6 +77,7 @@ Agent Env
 
 
    class AppDbAgentEnv(AgentEnv):
+       max_clients = 1
        required_sandboxes = ("app", "db")
 
        async def setup(self, sample: dict) -> str:
@@ -124,7 +128,7 @@ Agent runner 会按 YAML 配置自动启停环境服务。在 ``AgentLoopWorker`
 1. ``EnvServer`` 为当前客户端分配环境实例（以及配置的沙箱并等待就绪探针通过），并将映射端口写入 ``env.endpoints``。
 2. ``reset(options=sample)`` 执行 ``setup(sample)``，并刷新 ``env.openai_tools``、``env.tools`` 与 ``env.mcp_url``。
 3. 交互期间，白盒 Agent 通过二进制 RPC 调用 ``env.call_tool()``\ （或 ``self.call_env_tools()``），黑盒 MCP 客户端访问 ``POST /mcp/{client_id}``，评测逻辑始终留在可信服务端。
-4. 退出客户端上下文（或丢弃 rollout 分组）后，服务端中止残留调用，销毁已用过的服务容器，并将干净实例回收到预热池。
+4. 退出客户端上下文（或丢弃 rollout 分组）后，服务端中止该客户端残留调用；对于独占环境（``max_clients = 1``），同时销毁用过的服务容器并将干净实例回收到预热池，共享环境（``max_clients = None``）则保持实例常驻供其他客户端继续复用。
 
 .. dropdown:: 动态工具与多模态结果（``list_tools``、``call_tool`` 与 ``ToolResult``）
 
@@ -575,6 +579,8 @@ Vector Env
 
 ``EnvRegistry`` 会自动扫描发现 ``rlinf/envs/sim/`` 下的环境包。请保持 ``__init__.py`` 顶层不导入模拟器或 ``torch``。
 
+延迟注册共享 ``AgentEnv`` 时，需同时传入 ``max_clients=None`` 与 ``lazy=True``，让清单与类属性在加载前保持一致。
+
 配置与启动
 ~~~~~~~~~~
 
@@ -610,6 +616,7 @@ Vector Env
          from rlinf.envs import AgentEnv, EnvServer, EvalResult, LocalSandbox, tool
 
          class DemoAgentEnv(AgentEnv):
+             max_clients = 1
              required_sandboxes = ("app",)
              async def setup(self, sample):
                  return str(sample.get("prompt", "write solve.py"))

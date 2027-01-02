@@ -18,10 +18,7 @@ from typing import Optional
 
 from omegaconf import DictConfig
 
-from rlinf.agents.tool_call.schema import (
-    ToolRequest,
-    ToolResponse,
-)
+from rlinf.agents.tool_call.schema import ToolRequest
 from rlinf.agents.wideseek_r1.utils.metrics import _compute_rollout_metrics
 from rlinf.agents.wideseek_r1.utils.prompt_utils import (
     get_access_summary_messages,
@@ -87,7 +84,9 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         self.max_prompt_len = int(self.cfg.data.max_prompt_length)
         self.max_total_len = int(self.cfg.runner.seq_length)
 
-        self.use_access_summary = self.cfg.tools.get("use_access_summary", False)
+        self.use_access_summary = bool(
+            self.cfg.agentloop.get("use_access_summary", False)
+        )
         self.use_llm_judge = self.cfg.agentloop.get("use_llm_judge", True)
 
         self.placement = placement
@@ -452,210 +451,218 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         sub_traj_num = 0
 
         turn_idx = -1
-        for turn_idx in range(max_turns):
-            max_resp_len = self.max_total_len - len(prompt_ids)
-            if max_resp_len <= 0:
-                context_failed = True
-                break
+        env_session = None
+        try:
+            for turn_idx in range(max_turns):
+                max_resp_len = self.max_total_len - len(prompt_ids)
+                if max_resp_len <= 0:
+                    context_failed = True
+                    break
 
-            if role == self.fixed_role and self.use_fixed_rollout:
-                generate_result = await self.generate(
-                    prompt_ids,
-                    sampling_params={"max_new_tokens": max_resp_len},
-                    rollout_name="subworker",
-                )
-                generate_result["logprobs"] = [0.0] * len(generate_result["output_ids"])
-            else:
-                generate_result = await self.generate(
-                    prompt_ids,
-                    sampling_params={"max_new_tokens": max_resp_len},
-                )
-
-            response_ids = generate_result["output_ids"]
-            if len(response_ids) > max_resp_len:
-                response_ids = response_ids[:max_resp_len]
-
-            response_text = self.tokenizer.decode(response_ids)
-
-            tool_requests, tool_call_info = await self.extract_tool_calls(
-                response_text, role=role
-            )
-
-            output_buffer.append(
-                AgentLoopOutput(
-                    prompt_ids=copy.deepcopy(prompt_ids),
-                    response_ids=copy.deepcopy(response_ids),
-                    prompt_text=copy.deepcopy(self.tokenizer.decode(prompt_ids)),
-                    response_text=response_text,
-                    is_end=generate_result["finish_reason"] == "length",
-                    response_logprobs=generate_result["logprobs"]
-                    if self.return_logprobs
-                    else None,
-                    extra_fields={
-                        "role": role,
-                        "idx_to_sub_traj": sub_traj_id,
-                        "context_failed": False,
-                        "max_turn_limit_failed": False,
-                        "turn_repeat_failed": False,
-                    },
-                    tool_call_info=tool_call_info
-                    if tool_call_info
-                    else None,  # if passed, must have tool call
-                )
-            )
-
-            prompt_ids += response_ids
-
-            if len(response_ids) == max_resp_len:
-                context_failed = True
-                break
-
-            # Extract tool calls
-            if tool_requests == []:
-                succ_end = True
-                break
-
-            # Handle tool calls based on role
-            tasks = []
-            tool_messages = []
-            worker_buffer = []
-            worker_turn_list = []
-            if role == "planner":
-                assert sub_traj_id == 0
-                # Planner fans out multiple sub-agents in parallel.
-                for i, tool_request in enumerate(tool_requests, start=1):
-                    tasks.append(
-                        self.worker_call(
-                            tool_request,
-                            origin_question,
-                            is_markdown,
-                            language,
-                            sub_traj_id + i + sub_traj_num,
-                        )
+                if role == self.fixed_role and self.use_fixed_rollout:
+                    generate_result = await self.generate(
+                        prompt_ids,
+                        sampling_params={"max_new_tokens": max_resp_len},
+                        rollout_name="subworker",
                     )
-                sub_traj_num += len(tasks)
-                worker_results = await asyncio.gather(*tasks)
+                    generate_result["logprobs"] = [0.0] * len(
+                        generate_result["output_ids"]
+                    )
+                else:
+                    generate_result = await self.generate(
+                        prompt_ids,
+                        sampling_params={"max_new_tokens": max_resp_len},
+                    )
 
-                tool_messages_text = []
-                for idx, (
-                    worker_outputs_buffer,
-                    worker_summary,
-                    total_turn_list_worker,
-                    task_failed,
-                ) in enumerate(worker_results):
-                    worker_buffer.extend(worker_outputs_buffer)
-                    worker_turn_list.extend(total_turn_list_worker)
-                    # assert len(worker_outputs_buffer) == sum(total_turn_list_worker) and len(total_turn_list_worker) >=1
-                    # Format tool response with both request and result
-                    subtask_text = tool_requests[idx].arguments["subtask"]
-                    if not task_failed:
-                        tool_messages_text.append(
-                            get_planner_subtask_result_message(
-                                subtask_idx=idx + 1,
-                                subtask_text=subtask_text,
-                                worker_summary=worker_summary,
-                                language=language,
-                            )
-                        )
-                    else:
-                        tool_messages_text.append(
-                            get_planner_subtask_failed_message(
-                                subtask_idx=idx + 1,
-                                subtask_text=subtask_text,
-                                language=language,
-                            )
-                        )
+                response_ids = generate_result["output_ids"]
+                if len(response_ids) > max_resp_len:
+                    response_ids = response_ids[:max_resp_len]
 
-                turn_hint = get_next_turn_hint(
-                    next_turn_idx=turn_idx + 2,
-                    max_turns=max_turns,
-                    language=language,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "content": "\n\n".join(tool_messages_text) + turn_hint,
-                    }
+                response_text = self.tokenizer.decode(response_ids)
+
+                tool_requests, tool_call_info = await self.extract_tool_calls(
+                    response_text, role=role
                 )
 
-            else:
-                # Worker/single executes search/access tools in parallel.
-                for tool_request in tool_requests:
-                    tasks.append(self.tool_call(tool_request))
-                tool_responses: list[ToolResponse] = await asyncio.gather(*tasks)
+                output_buffer.append(
+                    AgentLoopOutput(
+                        prompt_ids=copy.deepcopy(prompt_ids),
+                        response_ids=copy.deepcopy(response_ids),
+                        prompt_text=copy.deepcopy(self.tokenizer.decode(prompt_ids)),
+                        response_text=response_text,
+                        is_end=generate_result["finish_reason"] == "length",
+                        response_logprobs=generate_result["logprobs"]
+                        if self.return_logprobs
+                        else None,
+                        extra_fields={
+                            "role": role,
+                            "idx_to_sub_traj": sub_traj_id,
+                            "context_failed": False,
+                            "max_turn_limit_failed": False,
+                            "turn_repeat_failed": False,
+                        },
+                        tool_call_info=tool_call_info
+                        if tool_call_info
+                        else None,  # if passed, must have tool call
+                    )
+                )
 
-                tool_messages_text = []
-                access_summary_jobs = []
-                for idx, (tool_request, tool_response) in enumerate(
-                    zip(tool_requests, tool_responses)
-                ):
-                    # Include the original request and the result
-                    if tool_request.name == "search":
-                        query = tool_request.arguments["query"]
-                        tool_messages_text.append(
-                            get_search_tool_message(
-                                query=query,
-                                search_result=tool_response.text,
-                                language=language,
+                prompt_ids += response_ids
+
+                if len(response_ids) == max_resp_len:
+                    context_failed = True
+                    break
+
+                # Extract tool calls
+                if tool_requests == []:
+                    succ_end = True
+                    break
+
+                # Handle tool calls based on role
+                tasks = []
+                tool_messages = []
+                worker_buffer = []
+                worker_turn_list = []
+                if role == "planner":
+                    assert sub_traj_id == 0
+                    # Planner fans out multiple sub-agents in parallel.
+                    for i, tool_request in enumerate(tool_requests, start=1):
+                        tasks.append(
+                            self.worker_call(
+                                tool_request,
+                                origin_question,
+                                is_markdown,
+                                language,
+                                sub_traj_id + i + sub_traj_num,
                             )
                         )
-                    elif tool_request.name == "access":
-                        url = tool_request.arguments["url"]
-                        info_to_extract = tool_request.arguments["info_to_extract"]
-                        page_content = tool_response.text
-                        if self.use_access_summary:
-                            tool_messages_text.append(None)
-                            coro = self.access_sumamry(info_to_extract, page_content)
-                            access_summary_jobs.append(
-                                (idx, url, info_to_extract, coro)
-                            )
-                        else:
+                    sub_traj_num += len(tasks)
+                    worker_results = await asyncio.gather(*tasks)
+
+                    tool_messages_text = []
+                    for idx, (
+                        worker_outputs_buffer,
+                        worker_summary,
+                        total_turn_list_worker,
+                        task_failed,
+                    ) in enumerate(worker_results):
+                        worker_buffer.extend(worker_outputs_buffer)
+                        worker_turn_list.extend(total_turn_list_worker)
+                        # assert len(worker_outputs_buffer) == sum(total_turn_list_worker) and len(total_turn_list_worker) >=1
+                        # Format tool response with both request and result
+                        subtask_text = tool_requests[idx].arguments["subtask"]
+                        if not task_failed:
                             tool_messages_text.append(
-                                get_access_tool_message(
-                                    url=url,
-                                    page_content=page_content,
+                                get_planner_subtask_result_message(
+                                    subtask_idx=idx + 1,
+                                    subtask_text=subtask_text,
+                                    worker_summary=worker_summary,
                                     language=language,
                                 )
                             )
-                    else:
-                        raise ValueError(
-                            f"Unknown tool request name: {tool_request.name}"
-                        )
+                        else:
+                            tool_messages_text.append(
+                                get_planner_subtask_failed_message(
+                                    subtask_idx=idx + 1,
+                                    subtask_text=subtask_text,
+                                    language=language,
+                                )
+                            )
 
-                if self.use_access_summary and access_summary_jobs:
-                    coros = [job[-1] for job in access_summary_jobs]
-                    summaries = await asyncio.gather(*coros)
-                    for job, summary in zip(access_summary_jobs, summaries):
-                        idx, url, info_to_extract, _ = job
-                        tool_messages_text[idx] = get_access_summary_tool_message(
-                            url=url,
-                            info_to_extract=info_to_extract,
-                            summary=summary,
-                            language=language,
-                        )
+                    turn_hint = get_next_turn_hint(
+                        next_turn_idx=turn_idx + 2,
+                        max_turns=max_turns,
+                        language=language,
+                    )
+                    tool_messages.append(
+                        {
+                            "role": "tool",
+                            "content": "\n\n".join(tool_messages_text) + turn_hint,
+                        }
+                    )
 
-                turn_hint = get_next_turn_hint(
-                    next_turn_idx=turn_idx + 2,
-                    max_turns=max_turns,
-                    language=language,
-                )
-                tool_messages.append(
-                    {
-                        "role": "tool",
-                        "content": "\n\n".join(tool_messages_text) + turn_hint,
-                    }
-                )
+                else:
+                    # Worker/single reuses one EnvServer session across turns in this role.
+                    if env_session is None or env_session.closed:
+                        env_session = self.open_env()
+                    raw_tool_messages = await self.call_env_tools(
+                        env_session, tool_requests
+                    )
 
-            # Tokenize tool responses
-            tool_response_ids = self.get_tool_response_ids(tool_messages)
-            max_tool_resp_len = self.max_total_len - len(prompt_ids)
-            if len(tool_response_ids) >= max_tool_resp_len:
-                tool_response_failed = True
-                break
+                    tool_messages_text = []
+                    access_summary_jobs = []
+                    for idx, (tool_request, tool_msg) in enumerate(
+                        zip(tool_requests, raw_tool_messages)
+                    ):
+                        result_text = str(tool_msg.get("content", ""))
+                        if tool_request.name == "search":
+                            query = tool_request.arguments["query"]
+                            tool_messages_text.append(
+                                get_search_tool_message(
+                                    query=query,
+                                    search_result=result_text,
+                                    language=language,
+                                )
+                            )
+                        elif tool_request.name == "access":
+                            url = tool_request.arguments["url"]
+                            info_to_extract = tool_request.arguments["info_to_extract"]
+                            if self.use_access_summary:
+                                tool_messages_text.append(None)
+                                coro = self.access_sumamry(info_to_extract, result_text)
+                                access_summary_jobs.append(
+                                    (idx, url, info_to_extract, coro)
+                                )
+                            else:
+                                tool_messages_text.append(
+                                    get_access_tool_message(
+                                        url=url,
+                                        page_content=result_text,
+                                        language=language,
+                                    )
+                                )
+                        else:
+                            raise ValueError(
+                                f"Unknown tool request name: {tool_request.name}"
+                            )
 
-            prompt_ids += tool_response_ids
-            output_buffer.extend(worker_buffer)
-            total_turn_list.extend(worker_turn_list)
+                    if self.use_access_summary and access_summary_jobs:
+                        coros = [job[-1] for job in access_summary_jobs]
+                        summaries = await asyncio.gather(*coros)
+                        for job, summary in zip(access_summary_jobs, summaries):
+                            idx, url, info_to_extract, _ = job
+                            tool_messages_text[idx] = get_access_summary_tool_message(
+                                url=url,
+                                info_to_extract=info_to_extract,
+                                summary=summary,
+                                language=language,
+                            )
+
+                    turn_hint = get_next_turn_hint(
+                        next_turn_idx=turn_idx + 2,
+                        max_turns=max_turns,
+                        language=language,
+                    )
+                    tool_messages.append(
+                        {
+                            "role": "tool",
+                            "content": "\n\n".join(tool_messages_text) + turn_hint,
+                        }
+                    )
+
+                # Tokenize tool responses
+                tool_response_ids = self.get_tool_response_ids(tool_messages)
+                max_tool_resp_len = self.max_total_len - len(prompt_ids)
+                if len(tool_response_ids) >= max_tool_resp_len:
+                    tool_response_failed = True
+                    break
+
+                prompt_ids += tool_response_ids
+                output_buffer.extend(worker_buffer)
+                total_turn_list.extend(worker_turn_list)
+        finally:
+            if env_session is not None:
+                await env_session.close()
 
         task_failed = self._mark_role_failed_turns(
             output_buffer=output_buffer,

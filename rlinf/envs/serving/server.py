@@ -42,6 +42,7 @@ import os
 import signal
 import sys
 import threading
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -57,7 +58,7 @@ from rlinf.scheduler.connection.http import (
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..agent_env import ToolArgumentError, ToolResult, ToolSpec
-from ..env import EvalResult, ShardConfig
+from ..env import Env, EvalResult, ShardConfig
 from ..manifest import EnvManifest
 from ..mcp import MCPDispatcher
 from ..process import OffloadMode
@@ -230,11 +231,17 @@ class EnvServer(Generic[EnvT]):
         is_physical = bool(
             isinstance(target_cls, type) and getattr(target_cls, "physical", False)
         )
+        resolved_max_clients: int | None = (
+            target_cls.max_clients
+            if isinstance(target_cls, type) and issubclass(target_cls, Env)
+            else 1
+        )
         manifest = EnvManifest(
             name=name
             or _EnvInspector.sanitize_env_name(getattr(target_cls, "__name__", None)),
             batched=is_batched,
             physical=is_physical,
+            max_clients=resolved_max_clients,
             sandbox=None,
             loader=env_cls_or_factory,
         )
@@ -299,6 +306,7 @@ class EnvServer(Generic[EnvT]):
         self._meta = {
             **entry_meta,
             "num_envs": self._num_envs,
+            "max_clients": self._pool.max_clients,
             **device_meta,
         }
 
@@ -452,12 +460,14 @@ class EnvServer(Generic[EnvT]):
                 else {}
             ),
             "supports_cooperative_stop": False,
+            "max_clients": manifest.max_clients,
             "spec": {},
         }
 
         self._pool = EnvPool(
             name=manifest.name,
             manifest_physical=manifest.physical,
+            max_clients=manifest.max_clients,
             idle_timeout_s=self._idle_timeout_s,
         )
         self._runtime = EnvRuntimeManager(
@@ -769,7 +779,6 @@ class EnvServer(Generic[EnvT]):
 
         manifest = EnvRegistry.get(env_name, env_dir=resolved_dir)
         raw_total = split_dict_mutable.get("total_num_envs")
-        total_num_envs = int(raw_total) if raw_total is not None else 1
         stage_num = int(slices["stage_num"])
 
         sandboxes = SandboxRegistry.parse_named_configs(slices["sandboxes"])
@@ -796,6 +805,13 @@ class EnvServer(Generic[EnvT]):
                 shard_count = max(1, len(resolved_placement.get_placement(cluster)))
             else:
                 shard_count = max(1, int(cluster.num_nodes))
+
+        if raw_total is not None:
+            total_num_envs = int(raw_total)
+        elif manifest.max_clients != 1:
+            total_num_envs = shard_count
+        else:
+            total_num_envs = 1
 
         if manifest.batched:
             total_instances = shard_count * stage_num
@@ -1201,10 +1217,11 @@ class EnvServer(Generic[EnvT]):
             ]
         else:
             tools_list = []
+        mcp_path = f"/mcp/{client_id}" if (tools_list and client_id) else None
         return {
             "endpoints": endpoints,
             "tools": tools_list,
-            "mcp_path": f"/mcp/{client_id}" if tools_list else None,
+            "mcp_path": mcp_path,
         }
 
     async def _handle_health(self) -> dict[str, Any]:
@@ -1434,8 +1451,9 @@ class EnvServer(Generic[EnvT]):
                     f"Environment {type(snap.env).__name__} does not implement chunk_step().",
                 )
             result = await snap.entry.call(chunk_fn, step_actions)
-            snap.entry.step_count += 1
-            snap.entry.paused = False
+            if self._pool.is_exclusive:
+                snap.entry.step_count += 1
+                snap.entry.paused = False
             return self._encode_step_reply(result)
 
         return await self._runtime.run_env_op(client_id, env_index, _op)
@@ -1520,7 +1538,11 @@ class EnvServer(Generic[EnvT]):
                     400,
                     f"Environment {self.name!r} does not implement evaluate().",
                 )
-            effective_sample = sample if sample is not None else snap.entry.last_options
+            effective_sample = (
+                sample
+                if sample is not None or self._pool.is_shared
+                else snap.entry.last_options
+            )
             raw = (
                 await snap.entry.call(eval_fn, effective_sample)
                 if effective_sample is not None
@@ -1535,6 +1557,8 @@ class EnvServer(Generic[EnvT]):
         return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_fork(self, payload: Any) -> dict[str, Any]:
+        if self._pool.is_shared:
+            raise RPCError(400, f"Cannot fork shared environment {self.name!r}.")
         body, client_id, env_index = self._pool.parse_client_request(payload)
         raw_targets = body.get("target_client_ids")
         if (
@@ -1614,6 +1638,8 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_stop(self, payload: Any) -> dict[str, Any]:
         """Invoke cooperative ``request_stop()`` out-of-band outside the env executor."""
+        if self._pool.is_shared:
+            raise RPCError(400, f"Cannot stop shared environment {self.name!r}.")
         _, client_id, env_index = self._pool.parse_client_request(payload)
         async with self._pool.lock:
             target_envs = self._pool.select_controlled_envs_locked(
@@ -1639,6 +1665,10 @@ class EnvServer(Generic[EnvT]):
     async def _handle_close_env(self, payload: Any) -> dict[str, Any]:
         """Close the caller's hosted env/sandbox atomically, propagating any ``close()`` error."""
         _, client_id, env_index = self._pool.parse_client_request(payload)
+        if self._pool.is_shared:
+            async with self._pool.lock:
+                self._pool.detach_client_locked(client_id)
+            return {"closed": 0}
         async with self._pool.lock:
             target_envs = self._pool.select_controlled_envs_locked(client_id, env_index)
             alloc = self._pool.allocations.get(client_id)
@@ -1712,9 +1742,11 @@ class EnvServer(Generic[EnvT]):
         return {"cancelled": cancelled}
 
     async def _list_client_tools(
-        self, client_id: str, env_index: int | None
+        self,
+        client_id: str,
+        env_index: int | None,
     ) -> list[dict[str, Any]]:
-        """Resolve and cache tool schemas for an allocated environment."""
+        """Resolve and cache tool schemas for a hosted environment."""
 
         async def _list_op(snap: _EnvOpSnapshot) -> list[dict[str, Any]]:
             if snap.env is None:
@@ -1740,7 +1772,7 @@ class EnvServer(Generic[EnvT]):
         tool_name: Any,
         arguments: Any,
     ) -> Any:
-        """Invoke a tool on an allocated environment, turning dead ProcessEnv faults into RPCError(503)."""
+        """Invoke a tool on a hosted environment, turning dead ProcessEnv faults into RPCError(503)."""
 
         async def _op(snap: _EnvOpSnapshot) -> Any:
             if snap.env is None:
@@ -1767,27 +1799,34 @@ class EnvServer(Generic[EnvT]):
         return await self._runtime.run_env_op(client_id, env_index, _op)
 
     async def _handle_list_tools(self, payload: Any) -> dict[str, Any]:
-        """Return fresh tool schemas for an allocated environment and refresh server cache."""
+        """Return fresh tool schemas for the environment and refresh server cache."""
         _, client_id, env_index = self._pool.parse_client_request(payload)
         tools = await self._list_client_tools(client_id, env_index)
+        mcp_path = f"/mcp/{client_id}" if (tools and client_id) else None
         return {
             "tools": tools,
-            "mcp_path": f"/mcp/{client_id}" if tools else None,
+            "mcp_path": mcp_path,
         }
 
     async def _handle_call_tool(self, payload: Any) -> dict[str, Any]:
-        """Invoke a tool on an allocated environment while separating tool errors from infra errors."""
+        """Invoke a tool on a hosted environment while separating tool errors from infra errors."""
         body, client_id, env_index = self._pool.parse_client_request(payload)
         raw_name = body.get("name")
         try:
             result = await self._call_client_tool(
-                client_id, env_index, raw_name, body.get("arguments")
+                client_id,
+                env_index,
+                raw_name,
+                body.get("arguments"),
             )
         except ToolArgumentError as exc:
+            msg = str(exc)
+            if "error" not in msg.lower():
+                msg = f"Error: {msg}"
             return {
                 "ok": False,
                 "error_kind": "invalid_arguments",
-                "error": str(exc),
+                "error": msg,
             }
         except RPCError:
             raise
@@ -1805,24 +1844,13 @@ class EnvServer(Generic[EnvT]):
             }
         return {"ok": True, "result_kind": "value", "result": result}
 
-    async def _handle_mcp_post(
-        self, payload: Any, params: dict[str, str]
-    ) -> HTTPResponse:
-        """Serve MCP Streamable HTTP JSON-RPC 2.0 requests bound to ``client_id``."""
-        # Phase 1: verify client_id owns a live allocation before dispatching MCP.
-        client_id = str(params.get("client_id") or "")
-        async with self._pool.lock:
-            if client_id not in self._pool.allocations:
-                raise RPCError(404, f"Unknown MCP session {client_id!r}.")
-
-        # Phase 2: bind tool discovery and serialized tool execution to this allocation.
+    async def _dispatch_mcp_post(self, payload: Any, client_id: str) -> HTTPResponse:
         async def _list_tools() -> list[dict[str, Any]]:
             return await self._list_client_tools(client_id, None)
 
         async def _call_tool(tool_name: str, arguments: dict[str, Any]) -> Any:
             return await self._call_client_tool(client_id, None, tool_name, arguments)
 
-        # Phase 3: dispatch JSON-RPC payload and encode status/body without leaking aiohttp.
         dispatcher = MCPDispatcher(
             server_name=self.name,
             list_tools=_list_tools,
@@ -1836,6 +1864,45 @@ class EnvServer(Generic[EnvT]):
             headers={"Content-Type": "application/json"},
             body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
         )
+
+    async def _handle_mcp_shared_post(self, payload: Any) -> HTTPResponse:
+        """Serve direct unallocated MCP requests on shared environments."""
+        if not self._pool.is_shared:
+            raise RPCError(
+                404,
+                "Direct /mcp endpoint is only available on shared environments; "
+                "use /mcp/{client_id}.",
+            )
+        tmp_cid = f"mcp-{uuid.uuid4().hex[:12]}"
+        async with self._pool.lock:
+            self._pool.allocate_locked(
+                tmp_cid, require_initialized=True, ephemeral=True
+            )
+        try:
+            return await self._dispatch_mcp_post(payload, tmp_cid)
+        finally:
+            async with self._pool.lock:
+                self._pool.detach_client_locked(tmp_cid)
+
+    async def _handle_mcp_shared_delete(self) -> HTTPResponse:
+        """Acknowledge direct MCP session close on shared environments."""
+        if not self._pool.is_shared:
+            raise RPCError(
+                404,
+                "Direct /mcp endpoint is only available on shared environments; "
+                "use /mcp/{client_id}.",
+            )
+        return HTTPResponse(status=204, headers={}, body=b"")
+
+    async def _handle_mcp_post(
+        self, payload: Any, params: dict[str, str]
+    ) -> HTTPResponse:
+        """Serve MCP Streamable HTTP JSON-RPC 2.0 requests bound to ``client_id``."""
+        client_id = str(params.get("client_id") or "")
+        async with self._pool.lock:
+            if client_id not in self._pool.allocations:
+                raise RPCError(404, f"Unknown MCP session {client_id!r}.")
+        return await self._dispatch_mcp_post(payload, client_id)
 
     async def _handle_mcp_delete(self, params: dict[str, str]) -> HTTPResponse:
         """Acknowledge MCP session close while leaving EnvClient allocation ownership intact."""
@@ -1869,6 +1936,8 @@ class EnvServer(Generic[EnvT]):
         http.post("/resume", self._handle_resume)
         http.post("/prefetch", self._handle_prefetch)
         http.post("/cancel_group", self._handle_cancel_group)
+        http.post("/mcp", self._handle_mcp_shared_post)
+        http.delete("/mcp", self._handle_mcp_shared_delete)
         http.post("/mcp/{client_id}", self._handle_mcp_post)
         http.delete("/mcp/{client_id}", self._handle_mcp_delete)
 
@@ -2091,11 +2160,18 @@ class EnvServer(Generic[EnvT]):
             total_num_processes=self._total_num_processes,
         )
 
-        if self._manifest.batched:
+        if self._manifest.batched or self._pool.is_shared:
             for entry in self._pool.envs:
                 if self._closed:
                     raise asyncio.CancelledError
                 await self._runtime.ensure_env_instance(entry)
+            if self._pool.is_shared:
+                self._meta["max_clients"] = self._pool.max_clients
+                first_tools = (
+                    self._pool.envs[0].cached_tools if self._pool.envs else None
+                ) or ()
+                self._meta["tools"] = [dict(t) for t in first_tools]
+                self._meta["mcp_path"] = "/mcp" if first_tools else None
         else:
             factory = self._runtime.resolve_factory()
             effective_sbs, sb_mode, _ = self._runtime.resolve_sandboxes_mode(factory)

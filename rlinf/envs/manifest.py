@@ -74,6 +74,7 @@ class LazyEnvLoader:
     """
 
     resolve: Callable[[Any], type[Any]] | str
+    explicit_max_clients: bool = True
 
 
 EnvLoaderRef = type[Any] | LazyEnvLoader | Callable[..., Any] | str
@@ -138,6 +139,9 @@ class EnvManifest:
         loader: Python class, :class:`LazyEnvLoader`, callable factory, or
             ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
+        max_clients: Maximum concurrent clients per hosted instance (``None``
+            for shared unlimited concurrency, ``1`` for exclusive single-client
+            ownership).
         image: OCI container image reference for container sandboxes.
         deps: Python dependency specifiers installed into an isolated venv.
         env_vars: Environment variables injected when launching the env.
@@ -156,6 +160,7 @@ class EnvManifest:
     sandbox: str | dict[str, str] | None = None
     loader: EnvLoaderRef | None = None
     physical: bool = False
+    max_clients: int | None = 1
     image: str | None = None
     deps: tuple[str, ...] = ()
     env_vars: dict[str, str] = field(default_factory=dict)
@@ -224,6 +229,20 @@ class EnvManifest:
                 f"Expected EnvManifest.network to be bool, got "
                 f"{type(self.network).__name__} ({self.network!r})."
             )
+        if self.max_clients is not None and (
+            isinstance(self.max_clients, bool)
+            or not isinstance(self.max_clients, int)
+            or self.max_clients <= 0
+        ):
+            raise ValueError(
+                f"Expected EnvManifest.max_clients to be None or a positive int, "
+                f"got {self.max_clients!r}."
+            )
+        if self.physical and self.max_clients != 1:
+            raise ValueError(
+                f"Physical environment {self.name!r} requires max_clients = 1, "
+                f"got {self.max_clients!r}."
+            )
 
     def resolve_loader(self) -> Any:
         """Return the raw Python class, factory, or :class:`LazyEnvLoader`."""
@@ -276,16 +295,21 @@ class EnvManifest:
         *,
         strict: bool = False,
         context: str = "EnvManifest.to_dict()",
-    ) -> str | dict[str, str] | None:
+    ) -> str | dict[str, Any] | None:
         """Serialize ``loader`` to a declarative JSON/YAML reference when importable."""
         if loader is None or isinstance(loader, str):
             return loader
         if isinstance(loader, LazyEnvLoader):
-            if isinstance(loader.resolve, str):
-                return {"lazy_resolver": loader.resolve}
-            ref = cls._importable_ref(loader.resolve)
+            ref = (
+                loader.resolve
+                if isinstance(loader.resolve, str)
+                else cls._importable_ref(loader.resolve)
+            )
             if ref is not None:
-                return {"lazy_resolver": ref}
+                out: dict[str, Any] = {"lazy_resolver": ref}
+                if not loader.explicit_max_clients:
+                    out["explicit_max_clients"] = False
+                return out
             if strict:
                 raise ValueError(
                     f"{context} requires a top-level importable LazyEnvLoader resolver "
@@ -332,6 +356,8 @@ class EnvManifest:
             data["loader"] = serialized_loader
         if self.physical:
             data["physical"] = True
+        if self.max_clients != 1:
+            data["max_clients"] = self.max_clients
         return data
 
     @classmethod
@@ -345,7 +371,10 @@ class EnvManifest:
                     f"Expected EnvManifest.loader mapping to contain 'lazy_resolver', "
                     f"got keys {sorted(raw_loader)}."
                 )
-            loader = LazyEnvLoader(str(raw_loader["lazy_resolver"]))
+            loader = LazyEnvLoader(
+                str(raw_loader["lazy_resolver"]),
+                explicit_max_clients=bool(raw_loader.get("explicit_max_clients", True)),
+            )
         else:
             loader = raw_loader
         raw_sandbox = data.get("sandbox")
@@ -373,6 +402,7 @@ class EnvManifest:
             sandbox=sandbox,
             loader=loader,
             physical=bool(data.get("physical", False)),
+            max_clients=data["max_clients"] if "max_clients" in data else 1,
             image=data.get("image"),
             deps=tuple(data.get("deps", ())),
             env_vars={str(k): str(v) for k, v in (data.get("env_vars") or {}).items()},

@@ -21,35 +21,10 @@ from rlinf.data.datasets.reasoning.dataset import ReasoningDataset
 
 
 def get_tool_schemas():
-    """
-    Load tool schemas from a configuration file.
+    """Return OpenAI tool schemas derived from :class:`Rstar2CodeEnv`."""
+    from rlinf.envs.agent.rstar2.env import Rstar2CodeEnv
 
-    Returns:
-        List[Dict[str, Any]]: List of tool schema dictionaries.
-    """
-    return [
-        {
-            "type": "function",
-            "function": {
-                "name": "python_code_with_standard_io",
-                "description": "Execute Python code with standard input and capture standard output. This function takes a Python code string and an input string, provides the input string through standard input (stdin) to the code, and captures and returns any output produced through standard output (stdout). If the executed code raises an exception, the error message will be captured and returned instead.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {
-                            "type": "string",
-                            "description": "A string containing Python code to be executed. The code can read from standard input using the input() function.",
-                        },
-                        "input": {
-                            "type": "string",
-                            "description": "A string that will be provided as standard input to the code when it calls input().",
-                        },
-                    },
-                    "required": ["code", "input"],
-                },
-            },
-        }
-    ]
+    return Rstar2CodeEnv.tool_schemas()
 
 
 class Rstar2Dataset(ReasoningDataset):
