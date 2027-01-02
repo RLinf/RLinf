@@ -343,22 +343,26 @@ def normalize_ragged_advantages(
 def balance_ragged_samples(
     batch: DynamicActorBatch,
     dp_group: torch.distributed.ProcessGroup,
+    *,
+    longest_first: bool = False,
 ) -> DynamicActorBatch:
     """Redistribute ragged ``DynamicActorBatch`` rows across DP ranks by token length.
 
-    Uses Karmarkar-Karp balanced partitioning on real sequence lengths and
-    transfers remote rows via bounded-memory chunked ``all_to_all_single``.
+    Transfer remote rows via bounded-memory chunked ``all_to_all_single``.
 
     Args:
         batch: Local CPU ``DynamicActorBatch`` on this DP rank.
         dp_group: Process group connecting the DP data-I/O ranks.
+        longest_first: Spread the longest rows over the first microbatch before
+            gradients accumulate. Requires equal row counts and one row per
+            microbatch. Otherwise use Karmarkar-Karp partitioning.
 
     Returns:
         A balanced ``DynamicActorBatch`` containing the rows assigned to this rank.
     """
     world_size = torch.distributed.get_world_size(dp_group)
     rank = torch.distributed.get_rank(dp_group)
-    if world_size == 1:
+    if world_size == 1 and not longest_first:
         return batch
 
     local_costs = [len(row) for row in batch["input_ids"]]
@@ -395,8 +399,22 @@ def balance_ragged_samples(
     if total_rows == 0:
         return batch
 
-    if total_rows < world_size:
-        partitions: list[list[int]] = [[i] for i in range(total_rows)] + [
+    partitions: list[list[int]]
+    if longest_first:
+        if len({len(costs) for costs in all_rank_costs}) != 1:
+            raise ValueError(
+                "Longest-first scheduling requires equal row counts across DP ranks."
+            )
+        partitions = [[] for _ in range(world_size)]
+        # Alternate rank order so the same rank does not get every round's longest row.
+        for pos, idx in enumerate(
+            sorted(range(total_rows), key=global_costs.__getitem__, reverse=True)
+        ):
+            step, slot = divmod(pos, world_size)
+            target = world_size - 1 - slot if step % 2 else slot
+            partitions[target].append(idx)
+    elif total_rows < world_size:
+        partitions = [[i] for i in range(total_rows)] + [
             [] for _ in range(world_size - total_rows)
         ]
     else:

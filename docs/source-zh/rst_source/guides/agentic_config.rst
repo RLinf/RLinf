@@ -444,6 +444,8 @@ actor
      - 将梯度卸载到 CPU 以降低显存。
    * - ``actor.enable_dp_load_balance``
      - 启用数据并行负载均衡。
+   * - ``actor.longest_first``
+     - 仅适用于 MA-FSDP，默认关闭。开启后，首轮将最长的几条轨迹分给不同的 rank。各 rank 的初始样本数必须相同。每步只用一个 minibatch，每个 microbatch 只处理一条样本。需关闭轨迹打包、采样结果打乱、动态批处理和 ``actor.enable_dp_load_balance``。
    * - ``actor.calculate_flops``
      - 计算并记录 FLOPs 以供性能分析。
    * - ``actor.seed``
