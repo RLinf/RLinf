@@ -3449,6 +3449,9 @@ install_lingbot_vla_v2_model() {
     uv pip install -e "$vla2_path" --no-deps
 
     case "$ENV_NAME" in
+        libero)
+            install_libero_env
+            ;;
         robotwin)
             install_robotwin_env
             ;;

@@ -69,6 +69,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
+from rlinf.utils.quantization import apply_fp8_quantization
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(
@@ -155,6 +156,7 @@ class FSDPModelManager:
 
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
+        self._fp8_summary = None
 
         self._checkpoint_task = FSDPCheckpointTask(
             pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
@@ -323,6 +325,9 @@ class FSDPModelManager:
         Setup model, lr_scheduler, optimizer and grad_scaler.
         """
         module = self.model_provider_func()
+        # Convert before gradient checkpointing, FSDP2 wrapping, weight-sync key
+        # collection, and optimizer construction.
+        self._fp8_summary = apply_fp8_quantization(module, self._cfg, self._logger)
 
         # Enable gradient checkpointing if configured
         self._configure_gradient_checkpointing(module)

@@ -42,6 +42,7 @@ from rlinf.utils.placement import (
 from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
+from rlinf.utils.quantization import normalize_fp8_config
 
 if TYPE_CHECKING:
     from megatron.core.model_parallel_config import ModelParallelConfig
@@ -2254,6 +2255,15 @@ def validate_embodied_cfg(cfg):
                 "Expected rollout.model.precision=bf16 for LingBot-VLA V2, "
                 f"got {rollout_precision!r}."
             )
+        if OmegaConf.select(model_cfg, "lingbotvlav2.data_type") == "libero":
+            from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+                decoded_action_dim,
+            )
+
+            width = decoded_action_dim(model_cfg)
+            if "decoded_action_dim" not in model_cfg:
+                with open_dict(model_cfg):
+                    model_cfg.decoded_action_dim = width
     if model_type == SupportedModel.LINGBOTVLAV2 and not only_eval:
         if algorithm_cfg.reward_type != "chunk_level":
             raise ValueError(
@@ -2268,7 +2278,7 @@ def validate_embodied_cfg(cfg):
         validate_actor_fsdp(cfg.actor)
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
-        # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
+        # The actor reshapes flat logprobs by the decoded action width for
         # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
         # action-token layout. GR00T rescores inside its training forward.
         assert model_type in [
@@ -5398,6 +5408,12 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+        raw_fp8 = cfg.actor.get("fp8", None)
+        if raw_fp8 is not None:
+            with open_dict(cfg.actor):
+                cfg.actor.fp8 = normalize_fp8_config(
+                    OmegaConf.to_container(raw_fp8, resolve=False)
+                )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":

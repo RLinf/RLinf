@@ -30,6 +30,8 @@ import yaml
 from omegaconf import DictConfig, OmegaConf, open_dict
 from torch import nn
 
+from .lingbotvlav2_config import decoded_action_dim
+
 _DEFAULT_IMAGE_SIZE = 256
 
 
@@ -135,35 +137,19 @@ def load_vla_checkpoint(
     checkpoint_dir: Path,
     strict: bool = True,
     allowed_extra_keys_fn: Callable[[], set[str]] | None = None,
+    *,
+    split_fused_experts: bool = False,
 ) -> None:
-    """Load safetensors weights, optionally allowing extra keys from a provider."""
+    """Load one shard at a time, optionally unpacking LIBERO's fused experts."""
     from safetensors.torch import load_file, load_model
 
     index_path = checkpoint_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
-        model_keys = set(model.state_dict().keys())
-        indexed_keys = set(weight_map.keys())
-        _validate_checkpoint_keys(
-            model_keys - indexed_keys,
-            indexed_keys - model_keys,
-            strict=strict,
-            allowed_extra_keys_fn=allowed_extra_keys_fn,
-        )
-        for shard_file in sorted(set(weight_map.values())):
-            state_dict = load_file(str(checkpoint_dir / shard_file), device="cpu")
-            model.load_state_dict(state_dict, strict=False)
-            del state_dict
-            gc.collect()
-        return
-
     single_path = checkpoint_dir / "model.safetensors"
-    if single_path.is_file():
-        raw_missing, raw_unexpected = load_model(
-            model,
-            str(single_path),
-            strict=strict,
-        )
+    if not index_path.is_file() and not single_path.is_file():
+        raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
+
+    if single_path.is_file() and not index_path.is_file() and not split_fused_experts:
+        raw_missing, raw_unexpected = load_model(model, str(single_path), strict=strict)
         _validate_checkpoint_keys(
             set(raw_missing),
             set(raw_unexpected),
@@ -172,7 +158,46 @@ def load_vla_checkpoint(
         )
         return
 
-    raise FileNotFoundError(f"No safetensors checkpoint in {checkpoint_dir}")
+    model_keys = set(model.state_dict())
+    shards = [single_path.name]
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        shards = sorted(set(weight_map.values()))
+        if not split_fused_experts:
+            _validate_checkpoint_keys(
+                model_keys - weight_map.keys(),
+                weight_map.keys() - model_keys,
+                strict=strict,
+                allowed_extra_keys_fn=allowed_extra_keys_fn,
+            )
+
+    if split_fused_experts:
+        from lingbotvla.checkpoint.format_utils import fused_to_per_expert_state_dict
+
+    loaded: set[str] = set()
+    for shard_file in shards:
+        state_dict = load_file(str(checkpoint_dir / shard_file), device="cpu")
+        if split_fused_experts:
+            state_dict = fused_to_per_expert_state_dict(state_dict)
+            duplicates = loaded.intersection(state_dict)
+            if duplicates:
+                raise RuntimeError(
+                    f"Duplicate checkpoint keys in {shard_file}: {sorted(duplicates)}"
+                )
+            loaded.update(state_dict)
+        model.load_state_dict(state_dict, strict=False)
+        del state_dict
+        gc.collect()
+
+    # Fused index keys name packed projections. Only expanded keys can be
+    # checked against the policy's per-expert parameters.
+    if split_fused_experts:
+        _validate_checkpoint_keys(
+            model_keys - loaded,
+            loaded - model_keys,
+            strict=strict,
+            allowed_extra_keys_fn=allowed_extra_keys_fn,
+        )
 
 
 def build_moe_lr_multipliers(train_cfg: dict[str, Any]) -> dict[str, float]:
@@ -361,6 +386,15 @@ def build_vla_policy(
         apply_lingbot_qwen3_vl_patch,
     )
 
+    # Both rollout and actor must construct the same per-expert parameters for
+    # weight sync, including when only the actor enables grouped FP8.
+    split_fused_experts = (
+        OmegaConf.select(config, "lingbotvlav2.data_type") == "libero"
+        and model_config.moe_implementation == "fused"
+    )
+    if split_fused_experts:
+        model_config.moe_implementation = "eager"
+        model_config._moe_implementation = "eager"
     full_model_config = None
     if not enable_alignment_heads:
         full_model_config = deepcopy(model_config)
@@ -370,8 +404,9 @@ def build_vla_policy(
     latent_dim = int(model_config.max_action_dim)
     if config.num_action_chunks != horizon:
         raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
-    if config.action_dim != 14 or model_config.max_state_dim != 55:
-        raise ValueError("This V2 adapter requires RoboTwin 14D controls and 55D state")
+    if model_config.max_state_dim != 55:
+        raise ValueError("This V2 adapter requires a 55D padded state")
+    decoded_action_dim(config)
 
     apply_lingbot_qwen3_vl_patch()
     apply_lingbot_qwen2_patch()
@@ -396,6 +431,7 @@ def build_vla_policy(
         vla_model,
         checkpoint_dir,
         strict=enable_alignment_heads,
+        split_fused_experts=split_fused_experts,
         allowed_extra_keys_fn=(
             None if enable_alignment_heads else _disabled_alignment_keys
         ),
