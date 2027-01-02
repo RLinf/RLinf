@@ -1,0 +1,66 @@
+defaults:
+  - base/embodied_rl
+  - env/libero_goal@env.train
+  - env/libero_goal@env.eval
+  - model/pi0_5@actor.model
+  - algorithm/grpo@algorithm
+  - weight_syncer/bucket_syncer@weight_syncer
+  - _self_
+  - override /cluster@cluster: null
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: "0-1"
+    env,rollout: "2" # Place Omni on this GPU and point rollout at its loopback endpoint.
+
+runner:
+  logger:
+    experiment_name: libero_goal_grpo_openpi_pi05_vllm_omni
+
+algorithm:
+  update_epoch: 1
+  recompute_logprobs: True
+  importance_sampling_fix: True
+  importance_sampling_clip: 1.0
+
+env:
+  train:
+    rollout_epoch: 8
+    total_num_envs: 64
+    group_size: ${algorithm.group_size}
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 500
+    auto_reset: True
+    ignore_terminations: True
+    is_eval: True
+    video_cfg:
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  rollout_backend: vllm_omni
+  vllm_omni:
+    server_url: http://127.0.0.1:8100
+    weight_transfer_backend: ipc
+    image_transport_dtype: float32
+  enable_offload: False
+  model: ${actor.model}
+
+actor:
+  micro_batch_size: 128
+  global_batch_size: 2048
+  seed: 42
+  enable_offload: False
+  model:
+    model_path: "/path/to/model/RLinf-Pi05-LIBERO-SFT" # https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT
+    num_action_chunks: 5
+    openpi:
+      noise_level: 0.3
+    openpi_data:
+      norm_stats_path: ${actor.model.model_path}/physical-intelligence/libero/norm_stats.json
+  optim:
+    lr: 5.0e-6
+    value_lr: 1.0e-4
+  fsdp_config:
+    sharding_strategy: "no_shard"
