@@ -26,7 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 # Structured, object, and complex dtypes have no portable byte representation.
-_UNSUPPORTED_DTYPE_KINDS = ("V", "O", "c")
+_UNSUPPORTED_DTYPE_KINDS = frozenset(("V", "O", "c"))
 
 
 def pack_numpy_payload(obj: Any) -> Any:
@@ -43,18 +43,28 @@ def pack_numpy_payload(obj: Any) -> Any:
     """
     import numpy as np
 
-    if isinstance(obj, (np.ndarray, np.generic)) and (
-        obj.dtype.kind in _UNSUPPORTED_DTYPE_KINDS
-    ):
-        raise ValueError(f"Unsupported dtype: {obj.dtype}")
-    if isinstance(obj, np.ndarray):
+    obj_type = type(obj)
+    if obj_type is np.ndarray or isinstance(obj, np.ndarray):
+        if obj.dtype.kind in _UNSUPPORTED_DTYPE_KINDS:
+            raise ValueError(f"Unsupported dtype: {obj.dtype}")
+        if obj.nbytes == 0:
+            data: Any = b""
+        elif obj.ndim > 0 and obj.flags.c_contiguous:
+            try:
+                data = memoryview(obj).cast("B")
+            except (TypeError, ValueError):
+                data = obj.tobytes()
+        else:
+            data = obj.tobytes()
         return {
             b"__ndarray__": True,
-            b"data": obj.tobytes(),
+            b"data": data,
             b"dtype": obj.dtype.str,
             b"shape": obj.shape,
         }
     if isinstance(obj, np.generic):
+        if obj.dtype.kind in _UNSUPPORTED_DTYPE_KINDS:
+            raise ValueError(f"Unsupported dtype: {obj.dtype}")
         return {
             b"__npgeneric__": True,
             b"data": obj.item(),
@@ -82,6 +92,8 @@ def unpack_numpy_payload(obj: Any) -> Any:
 
         data = obj.get("data", obj.get(b"data"))
         dtype = obj.get("dtype", obj.get(b"dtype"))
+        if not data:
+            return np.empty(obj.get("shape", obj.get(b"shape")), dtype=np.dtype(dtype))
         return (
             np.frombuffer(data, dtype=np.dtype(dtype))
             .reshape(obj.get("shape", obj.get(b"shape")))
