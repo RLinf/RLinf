@@ -45,14 +45,21 @@ class MultiNodeGroupResolver:
             ng.hardware_resource_count for ng in node_groups
         )
 
-        # Build mapping: global_hw_rank -> (node_group_index, local_hw_rank)
-        self._rank_to_group: dict[int, tuple[int, int]] = {}
-        global_hw_rank = 0
-        for group_idx, node_group in enumerate(node_groups):
-            group_hw_count = node_group.hardware_resource_count
-            for local_hw_rank in range(group_hw_count):
-                self._rank_to_group[global_hw_rank] = (group_idx, local_hw_rank)
-                global_hw_rank += 1
+        # Build flat O(1) lookup table: global_hw_rank -> (node_group, node, local_hw_rank)
+        self._rank_entries: list[
+            tuple[NodeGroupInfo, Optional[NodeInfo], Optional[int]]
+        ] = []
+        for node_group in node_groups:
+            hw_type = node_group.hardware_type
+            if hw_type is None:
+                group_hw_count = len(node_group.nodes)
+                entry = (node_group, None, None)
+                self._rank_entries.extend([entry] * group_hw_count)
+                continue
+            for node in node_group.nodes:
+                count = node.get_hw_resource_count(hw_type)
+                for local_hw_rank in range(count):
+                    self._rank_entries.append((node_group, node, local_hw_rank))
 
     @property
     def node_groups(self) -> list[NodeGroupInfo]:
@@ -80,6 +87,18 @@ class MultiNodeGroupResolver:
 
         return all_hw_types
 
+    def get_rank_binding(
+        self, global_hw_rank: int
+    ) -> tuple[NodeGroupInfo, Optional["NodeInfo"], Optional[int], Optional[str]]:
+        """Resolve node group, node, local hardware rank, and hardware type in one lookup."""
+        if not 0 <= global_hw_rank < self._total_hardware_count:
+            raise ValueError(
+                f"Global hardware rank {global_hw_rank} is out of range "
+                f"(0-{self._total_hardware_count - 1})"
+            )
+        node_group, node, local_hw_rank = self._rank_entries[global_hw_rank]
+        return node_group, node, local_hw_rank, node_group.hardware_type
+
     def get_node_by_hardware_rank(self, global_hw_rank: int) -> "NodeInfo":
         """Get the node for a global hardware rank.
 
@@ -89,22 +108,20 @@ class MultiNodeGroupResolver:
         Returns:
             NodeInfo: The node containing this hardware rank.
         """
-        if global_hw_rank not in self._rank_to_group:
+        if not 0 <= global_hw_rank < self._total_hardware_count:
             raise ValueError(
                 f"Hardware rank {global_hw_rank} is out of range for node groups {[ng.label for ng in self._node_groups]}. Must be within (0-{self._total_hardware_count - 1})"
             )
-        group_idx, local_hw_rank = self._rank_to_group[global_hw_rank]
-        node_group = self._node_groups[group_idx]
-        return node_group.get_node_by_hardware_rank(local_hw_rank)
+        _, node, _ = self._rank_entries[global_hw_rank]
+        return node
 
     def get_node_group(self, global_hw_rank: int) -> NodeGroupInfo:
         """Get the node group for a global hardware rank, i.e., the rank in the selected node groups."""
-        if global_hw_rank not in self._rank_to_group:
+        if not 0 <= global_hw_rank < self._total_hardware_count:
             raise ValueError(
                 f"Global hardware rank {global_hw_rank} is out of range for node groups {[ng.label for ng in self._node_groups]}. Must be within (0-{self._total_hardware_count - 1})"
             )
-        group_idx, _ = self._rank_to_group[global_hw_rank]
-        return self._node_groups[group_idx]
+        return self._rank_entries[global_hw_rank][0]
 
     def get_local_hardware_rank(self, global_hw_rank: int) -> int:
         """Get the local hardware rank within the node for a global hardware rank.
@@ -115,14 +132,12 @@ class MultiNodeGroupResolver:
         Returns:
             int: Local hardware rank within the node.
         """
-        if global_hw_rank not in self._rank_to_group:
+        if not 0 <= global_hw_rank < self._total_hardware_count:
             raise ValueError(
                 f"Global hardware rank {global_hw_rank} is out of range "
                 f"(0-{self._total_hardware_count - 1})"
             )
-        group_idx, local_hw_rank_in_group = self._rank_to_group[global_hw_rank]
-        node_group = self._node_groups[group_idx]
-        return node_group.get_local_hardware_rank(local_hw_rank_in_group)
+        return self._rank_entries[global_hw_rank][2]
 
     def get_hardware_type_for_rank(self, global_hw_rank: int) -> Optional[str]:
         """Get the hardware type for a specific global hardware rank.
@@ -133,13 +148,12 @@ class MultiNodeGroupResolver:
         Returns:
             Optional[str]: The hardware type for this rank.
         """
-        if global_hw_rank not in self._rank_to_group:
+        if not 0 <= global_hw_rank < self._total_hardware_count:
             raise ValueError(
                 f"Global hardware rank {global_hw_rank} is out of range "
                 f"(0-{self._total_hardware_count - 1})"
             )
-        group_idx, _ = self._rank_to_group[global_hw_rank]
-        return self._node_groups[group_idx].hardware_type
+        return self._rank_entries[global_hw_rank][0].hardware_type
 
     def get_node_group_label(self, global_hw_rank: int) -> str:
         """Get the node group label for a specific global hardware rank.
@@ -150,13 +164,12 @@ class MultiNodeGroupResolver:
         Returns:
             str: The label of the node group containing this rank.
         """
-        if global_hw_rank not in self._rank_to_group:
+        if not 0 <= global_hw_rank < self._total_hardware_count:
             raise ValueError(
                 f"Global hardware rank {global_hw_rank} is out of range "
                 f"(0-{self._total_hardware_count - 1})"
             )
-        group_idx, _ = self._rank_to_group[global_hw_rank]
-        return self._node_groups[group_idx].label
+        return self._rank_entries[global_hw_rank][0].label
 
 
 @dataclass
@@ -444,6 +457,9 @@ class ComponentPlacement:
         parsed_process_ranks: list[int] = []
 
         total_hw_count = resolver.hardware_resource_count
+        all_hw_ranks = list(range(total_hw_count))
+        seen_resource_ranks: set[int] = set()
+        seen_process_ranks: set[int] = set()
         hw_types = resolver.hardware_types
         hw_type_str = "Node"
         if hw_types is not None and isinstance(hw_types, list):
@@ -464,7 +480,7 @@ class ComponentPlacement:
             try:
                 resource_ranks = parse_rank_config(
                     resource_ranks_str,
-                    list(range(total_hw_count)),
+                    all_hw_ranks,
                     hw_type_str,
                 )
             except AssertionError as e:
@@ -476,7 +492,7 @@ class ComponentPlacement:
             assert resource_ranks, (
                 f"No valid resource ranks found in placement string: {rank_map_part}."
             )
-            assert set(resource_ranks).isdisjoint(set(parsed_resource_ranks)), (
+            assert seen_resource_ranks.isdisjoint(resource_ranks), (
                 f"Duplicate resource ranks found in placement string: {rank_map_str}. Resource ranks must be unique."
             )
             assert (
@@ -487,6 +503,7 @@ class ComponentPlacement:
                 f"Resource ranks must be in ascending order in placement string: {rank_map_str}."
             )
             parsed_resource_ranks.extend(resource_ranks)
+            seen_resource_ranks.update(resource_ranks)
 
             # Process ranks parsing
             if len(rank_part) == 2:
@@ -498,7 +515,7 @@ class ComponentPlacement:
             else:
                 process_ranks = list(range(len(resource_ranks)))
                 process_ranks = (
-                    [r + max(parsed_process_ranks) + 1 for r in process_ranks]
+                    [r + parsed_process_ranks[-1] + 1 for r in process_ranks]
                     if parsed_process_ranks
                     else process_ranks
                 )
@@ -507,7 +524,7 @@ class ComponentPlacement:
             assert process_ranks, (
                 f"No valid process ranks found in placement string: {rank_map_part}."
             )
-            assert set(process_ranks).isdisjoint(set(parsed_process_ranks)), (
+            assert seen_process_ranks.isdisjoint(process_ranks), (
                 f"Duplicate process ranks found in placement string: {rank_map_str}. Process ranks must be unique."
             )
             assert (
@@ -521,6 +538,7 @@ class ComponentPlacement:
                 range(process_ranks[0], process_ranks[0] + len(process_ranks))
             ), f"Process ranks must be continuous in placement string: {rank_map_str}."
             parsed_process_ranks.extend(process_ranks)
+            seen_process_ranks.update(process_ranks)
 
             # Resource ranks and process ranks validation
             assert (

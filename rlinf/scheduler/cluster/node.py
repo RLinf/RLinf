@@ -194,9 +194,15 @@ class NodeGroupInfo:
         Returns:
             NodeInfo: The node information that contains the hardware with the specified rank.
         """
-        for i, node_hardware_ranks in enumerate(self.local_hardware_ranks):
-            if hardware_rank in node_hardware_ranks:
-                return self.nodes[i]
+        if hardware_rank < 0:
+            return None
+        offset = 0
+        for node in self.nodes:
+            count = node.get_hw_resource_count(self.hardware_type)
+            if hardware_rank < offset + count:
+                return node
+            offset += count
+        return None
 
     def get_local_hardware_rank(self, hardware_rank: int):
         """Convert a global hardware rank in the node group to the local rank in its node.
@@ -207,9 +213,15 @@ class NodeGroupInfo:
         Returns:
             int: The local hardware rank in the node.
         """
-        for node_hardware_ranks in self.local_hardware_ranks:
-            if hardware_rank in node_hardware_ranks:
-                return node_hardware_ranks.index(hardware_rank)
+        if hardware_rank < 0:
+            return None
+        offset = 0
+        for node in self.nodes:
+            count = node.get_hw_resource_count(self.hardware_type)
+            if hardware_rank < offset + count:
+                return hardware_rank - offset
+            offset += count
+        return None
 
     def get_node_env_vars(self, node_rank: int) -> dict[str, str]:
         """Get the environment variables for a specific node in the group.

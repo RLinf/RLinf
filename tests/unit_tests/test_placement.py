@@ -2526,3 +2526,137 @@ class TestSearchr1AsyncAdmissionCfg:
             for r in caplog.records
             if r.name == "root"
         )
+
+
+class TestPlacementResolutionAndPackedSchedule:
+    def test_packed_matches_unallocated_scan_across_strides_and_offsets(self):
+        cluster = create_fake_cluster(num_nodes=3, accelerators_per_node=24)
+        for start, end, k, stride in (
+            (0, 71, 1, 1),
+            (0, 71, 2, 2),
+            (0, 71, 2, 3),
+            (0, 71, 2, 4),
+            (24, 71, 3, 1),
+        ):
+            strategy = PackedPlacementStrategy(
+                start_hardware_rank=start,
+                end_hardware_rank=end,
+                num_hardware_per_process=k,
+                stride=stride,
+            )
+            placements = strategy.get_placement(cluster, isolate_accelerator=True)
+            assert [p.rank for p in placements] == list(range(len(placements)))
+
+            hw_usage = dict.fromkeys(range(start, end + 1), False)
+            expected_starts = []
+            while True:
+                nxt = next((r for r in sorted(hw_usage) if not hw_usage[r]), None)
+                if nxt is None:
+                    break
+                expected_starts.append(nxt)
+                for r in range(nxt, nxt + k * stride, stride):
+                    hw_usage[r] = True
+
+            assert len(placements) == len(expected_starts)
+            for placement, expected_start in zip(
+                placements, expected_starts, strict=True
+            ):
+                expected_global = list(
+                    range(expected_start, expected_start + k * stride, stride)
+                )
+                expected_local = [r % 24 for r in expected_global]
+                assert placement.cluster_node_rank == expected_global[0] // 24
+                assert placement.local_hardware_ranks == expected_local
+                assert placement.visible_accelerators == [
+                    str(r) for r in expected_local
+                ]
+
+            by_node: dict[int, list] = {}
+            for p in placements:
+                by_node.setdefault(p.cluster_node_rank, []).append(p)
+            for node_placements in by_node.values():
+                assert all(
+                    p.local_world_size == len(node_placements) for p in node_placements
+                )
+                assert [p.local_rank for p in node_placements] == list(
+                    range(len(node_placements))
+                )
+
+        cross_node = PackedPlacementStrategy(
+            start_hardware_rank=22,
+            end_hardware_rank=45,
+            num_hardware_per_process=2,
+            stride=3,
+        )
+        with pytest.raises(AssertionError, match="spread across multiple nodes"):
+            cross_node.get_placement(cluster, isolate_accelerator=True)
+
+    def test_packed_rejects_non_positive_stride_or_hw_per_process(self):
+        with pytest.raises(AssertionError, match="stride"):
+            PackedPlacementStrategy(0, 3, num_hardware_per_process=1, stride=0)
+        with pytest.raises(AssertionError, match="stride"):
+            PackedPlacementStrategy(0, 3, num_hardware_per_process=2, stride=-2)
+        with pytest.raises(AssertionError, match="positive"):
+            PackedPlacementStrategy(0, 3, num_hardware_per_process=0, stride=1)
+        with pytest.raises(AssertionError, match="positive"):
+            PackedPlacementStrategy(0, 3, num_hardware_per_process=-1, stride=1)
+
+    def test_flexible_does_not_mutate_caller_input_and_rejects_empty_sublists(self):
+        cluster = create_fake_cluster(num_nodes=2, accelerators_per_node=4)
+        raw_ranks = [[5, 4], [2, 0]]
+        snapshot = [list(r) for r in raw_ranks]
+        strategy = FlexiblePlacementStrategy(raw_ranks)
+
+        first = strategy.get_placement(cluster)
+        second = strategy.get_placement(cluster)
+        assert raw_ranks == snapshot
+        assert first == second
+        assert [p.local_hardware_ranks for p in first] == [[0, 2], [0, 1]]
+
+        with pytest.raises(AssertionError, match="at least one hardware rank"):
+            FlexiblePlacementStrategy([[]])
+        with pytest.raises(AssertionError, match="at least one hardware rank"):
+            FlexiblePlacementStrategy([[0], []])
+
+    def test_resolver_and_node_group_direct_lookups(self):
+        from rlinf.scheduler.placement.placement import MultiNodeGroupResolver
+
+        cluster = create_fake_cluster(num_nodes=3, accelerators_per_node=4)
+        ng = cluster.get_node_group()
+        assert ng.get_node_by_hardware_rank(-1) is None
+        assert ng.get_node_by_hardware_rank(12) is None
+        assert ng.get_local_hardware_rank(-1) is None
+        assert ng.get_local_hardware_rank(12) is None
+
+        resolver = MultiNodeGroupResolver([ng])
+        for r in range(12):
+            node_group, node, local_hw_rank, hw_type = resolver.get_rank_binding(r)
+            assert node_group is ng
+            assert node.node_rank == r // 4
+            assert local_hw_rank == r % 4
+            assert hw_type == ng.hardware_type
+            assert resolver.get_node_by_hardware_rank(r).node_rank == r // 4
+            assert resolver.get_local_hardware_rank(r) == r % 4
+
+        for bad_rank in (-1, 12):
+            with pytest.raises(ValueError, match="out of range"):
+                resolver.get_node_by_hardware_rank(bad_rank)
+            with pytest.raises(ValueError, match="out of range"):
+                resolver.get_rank_binding(bad_rank)
+
+    def test_component_placement_large_rank_map_parsing(self):
+        cluster = create_fake_cluster(num_nodes=64, accelerators_per_node=8)
+        parts = [f"{i * 8}-{i * 8 + 7}" for i in range(64)]
+        cfg = OmegaConf.create(
+            {
+                "cluster": {
+                    "num_nodes": 64,
+                    "component_placement": {
+                        "actor": ",".join(parts),
+                    },
+                }
+            }
+        )
+        cp = HybridComponentPlacement(cfg, cluster)
+        assert cp.get_world_size("actor") == 512
+        assert len(cp.get_hardware_ranks("actor")) == 512

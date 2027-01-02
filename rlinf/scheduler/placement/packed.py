@@ -134,6 +134,10 @@ class PackedPlacementStrategy(PlacementStrategy):
         self._num_hardware_per_process = num_hardware_per_process
         self._stride = stride
 
+        assert self._num_hardware_per_process > 0, (
+            f"The number of hardware per process {self._num_hardware_per_process} must be positive."
+        )
+        assert self._stride > 0, f"The stride {self._stride} must be positive."
         assert (
             self._num_hardware % (self._num_hardware_per_process * self._stride) == 0
         ), (
@@ -195,95 +199,123 @@ class PackedPlacementStrategy(PlacementStrategy):
         )
 
         start_node = resolver.get_node_by_hardware_rank(self._start_hw_rank)
-        hw_usage_map: dict[int, bool] = dict.fromkeys(
-            range(self._start_hw_rank, self._end_hw_rank + 1), False
-        )
-
         assert start_node is not None, (
             f"The start hardware rank {self._start_hw_rank} cannot be found in the selected node groups."
         )
 
-        start_hw_rank = self._start_hw_rank
-        node_rank = 0
-        cluster_node_rank = start_node.node_rank
-        local_rank = 0
-        local_world_size = 1
+        group_node_rank_sets = {
+            id(node_group): set(node_group.node_ranks) for node_group in node_groups
+        }
 
-        while True:
-            current_node_info = cluster.get_node_info(cluster_node_rank)
+        num_hw_per_proc = self._num_hardware_per_process
+        stride = self._stride
+        block_size = num_hw_per_proc * stride
+        num_blocks = self._num_hardware // block_size
+        total_placements = num_blocks * stride
+
+        node_rank = 0
+        prev_cluster_node_rank = -1
+        node_start_idx = 0
+        local_rank = 0
+        cached_node_rank = -1
+        cached_node_info = None
+        cached_node_hw_count = 0
+        cached_node_num_accels = 0
+        cached_node_accel_type = None
+
+        for rank in range(total_placements):
+            block_idx, stride_offset = divmod(rank, stride)
+            start_hw_rank = self._start_hw_rank + block_idx * block_size + stride_offset
+            current_node_group, resolved_node, local_hw_rank, current_hw_type = (
+                resolver.get_rank_binding(start_hw_rank)
+            )
+            if resolved_node is None:
+                cluster_node_rank = start_node.node_rank
+                if cluster_node_rank != cached_node_rank:
+                    cached_node_info = cluster.get_node_info(cluster_node_rank)
+                    cached_node_rank = cluster_node_rank
+                    cached_node_hw_count = 0
+                    cached_node_num_accels = cached_node_info.num_accelerators
+                    cached_node_accel_type = cached_node_info.accelerator_type
+                current_node_info = cached_node_info
+            else:
+                cluster_node_rank = resolved_node.node_rank
+                if cluster_node_rank != cached_node_rank:
+                    cached_node_info = cluster.get_node_info(cluster_node_rank)
+                    cached_node_rank = cluster_node_rank
+                    cached_node_hw_count = cached_node_info.get_hw_resource_count(
+                        current_hw_type
+                    )
+                    cached_node_num_accels = cached_node_info.num_accelerators
+                    cached_node_accel_type = cached_node_info.accelerator_type
+                current_node_info = cached_node_info
+
+            if rank > 0 and cluster_node_rank != prev_cluster_node_rank:
+                local_world_size = local_rank
+                for i in range(node_start_idx, len(placements)):
+                    placements[i].local_world_size = local_world_size
+                node_start_idx = len(placements)
+                node_rank += 1
+                local_rank = 0
+                next_group_ranks = group_node_rank_sets[id(current_node_group)]
+                assert cluster_node_rank in next_group_ranks, (
+                    f"Not enough nodes {current_node_group.node_ranks} in the node group {current_node_group.label} to generate the placement."
+                )
+
             if not current_node_info.alive:
                 raise RuntimeError(
                     f"Cannot place worker rank {rank} on dead node {cluster_node_rank}."
                 )
-            current_node_group = resolver.get_node_group(start_hw_rank)
-            current_hw_type = resolver.get_hardware_type_for_rank(start_hw_rank)
             assert current_hw_type is not None, (
                 f"Packed placement requires hardware resources, but node group {current_node_group.label} has no hardware_type."
             )
+
             # Generate the placement for one process
-            local_hw_rank = resolver.get_local_hardware_rank(start_hw_rank)
-            assert local_hw_rank + (
-                self._num_hardware_per_process - 1
-            ) * self._stride < current_node_info.get_hw_resource_count(
-                current_hw_type
+            assert (
+                local_hw_rank + (num_hw_per_proc - 1) * stride < cached_node_hw_count
             ), (
-                f"Trouble finding placement for Rank {rank} which starts at hardware {local_hw_rank} in node {cluster_node_rank} and node group {current_node_group.label}, with {self._num_hardware_per_process} hardware and stride {self._stride}. But only {cluster.get_node_info(cluster_node_rank).get_hw_resource_count(current_hw_type)} hardware available in the node. As a result, this process will spread across multiple nodes, which is impossible."
+                f"Trouble finding placement for Rank {rank} which starts at hardware {local_hw_rank} in node {cluster_node_rank} and node group {current_node_group.label}, with {num_hw_per_proc} hardware and stride {stride}. But only {cached_node_hw_count} hardware available in the node. As a result, this process will spread across multiple nodes, which is impossible."
             )
 
             # Validate if all hardware types are the same
-            for hw_rank in range(
-                start_hw_rank,
-                start_hw_rank + self._num_hardware_per_process * self._stride,
-                self._stride,
-            ):
-                assert (
-                    resolver.get_hardware_type_for_rank(hw_rank) == current_hw_type
-                ), (
-                    f"Hardware assigned to Rank {hw_rank} is not of the same type. "
-                    f"Expected {current_hw_type}, but got {resolver.get_hardware_type_for_rank(hw_rank)}."
-                )
+            if num_hw_per_proc > 1:
+                for hw_rank in range(
+                    start_hw_rank,
+                    start_hw_rank + block_size,
+                    stride,
+                ):
+                    hw_type = resolver.get_hardware_type_for_rank(hw_rank)
+                    assert hw_type == current_hw_type, (
+                        f"Hardware assigned to Rank {hw_rank} is not of the same type. "
+                        f"Expected {current_hw_type}, but got {hw_type}."
+                    )
 
             local_hw_ranks = list(
                 range(
                     local_hw_rank,
-                    local_hw_rank + self._num_hardware_per_process * self._stride,
-                    self._stride,
+                    local_hw_rank + block_size,
+                    stride,
                 )
             )
-            global_hw_ranks = list(
-                range(
-                    start_hw_rank,
-                    start_hw_rank + self._num_hardware_per_process * self._stride,
-                    self._stride,
-                )
-            )
-            for hw_rank in global_hw_ranks:
-                hw_usage_map[hw_rank] = True
 
             if isolate_accelerator and current_hw_type == Accelerator.HW_TYPE:
-                local_accel_ranks = local_hw_ranks
                 visible_accelerators = [
                     str(accel_rank) for accel_rank in local_hw_ranks
                 ]
+                local_accel_rank = local_hw_ranks[0]
             else:
-                local_accel_ranks = list(
-                    range(cluster.get_node_info(cluster_node_rank).num_accelerators)
-                )
                 visible_accelerators = [
-                    str(accel_rank) for accel_rank in local_accel_ranks
+                    str(accel_rank) for accel_rank in range(cached_node_num_accels)
                 ]
+                local_accel_rank = 0 if cached_node_num_accels > 0 else -1
 
             placements.append(
                 Placement(
                     rank=rank,
                     cluster_node_rank=cluster_node_rank,
                     placement_node_rank=node_rank,
-                    accelerator_type=cluster.get_node_info(
-                        cluster_node_rank
-                    ).accelerator_type,
-                    local_accelerator_rank=local_accel_ranks[0]
-                    if len(local_accel_ranks) > 0
-                    else -1,
+                    accelerator_type=cached_node_accel_type,
+                    local_accelerator_rank=local_accel_rank,
                     local_rank=local_rank,
                     local_world_size=0,
                     visible_accelerators=visible_accelerators,
@@ -293,50 +325,13 @@ class PackedPlacementStrategy(PlacementStrategy):
                 )
             )
 
-            # The next placement
-            rank += 1
-            found_all = True
-            for hw_rank in sorted(hw_usage_map.keys()):
-                if not hw_usage_map[hw_rank]:
-                    start_hw_rank = hw_rank
-                    found_all = False
-                    break
+            prev_cluster_node_rank = cluster_node_rank
+            local_rank += 1
 
-            next_cluster_node_rank = (
-                resolver.get_node_by_hardware_rank(start_hw_rank).node_rank
-                if not found_all
-                else cluster_node_rank
-            )
-            if not found_all and next_cluster_node_rank != cluster_node_rank:
-                # Place to the next node
-                node_rank += 1
-                cluster_node_rank = next_cluster_node_rank
-                local_rank = 0
-                next_node = True
-            else:
-                if not found_all:
-                    local_rank += 1
-                next_node = False
-
-            if next_node or found_all:
-                # If we are at the end of a node, set local_world_size for all previous placements whose local_world_size == 0
-                # Reversal traverse the placements to set local_world_size
-                for i in range(len(placements) - 1, -1, -1):
-                    if placements[i].local_world_size == 0:
-                        placements[i].local_world_size = local_world_size
-                    else:
-                        break
-                local_world_size = 1  # Reset for the next node
-            else:
-                local_world_size += 1
-
-            if found_all:
-                break
-
-            next_node_group = resolver.get_node_group(start_hw_rank)
-            assert cluster_node_rank in next_node_group.node_ranks, (
-                f"Not enough nodes {next_node_group.node_ranks} in the node group {next_node_group.label} to generate the placement."
-            )
+        if placements:
+            local_world_size = local_rank
+            for i in range(node_start_idx, len(placements)):
+                placements[i].local_world_size = local_world_size
 
         self._logger.info(
             f"{log_prefix}Generated {len(placements)} placements: {placements}."
