@@ -28,12 +28,31 @@ from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
 class FSDPVlaSftWorker(FSDPSftWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
+        self._cp_packs = None
+        if SupportedModel(cfg.actor.model.model_type) == SupportedModel.COSMOS3:
+            size = cfg.actor.model.get("sft_context_parallel_size", 1)
+            if size > 1:
+                from rlinf.models.embodiment.cosmos3.context_parallel import (
+                    ContextParallelPacks,
+                )
+
+                self._cp_packs = ContextParallelPacks(size)
+                # Every CP group processes one pack at a time, in native rank order.
+                self.gradient_accumulation *= size
+
+    def _next_train_batch(self, index: int) -> Any:
+        if self._cp_packs is None:
+            return self._read_train_batch()
+        return self._cp_packs.next_pack(index, self._read_train_batch)
 
     def init_worker(self):
         # SFT forwards draw augmentation, noise and time from the global RNGs;
         # seed them per rank so runs follow actor.seed.
         seed_everything(self.cfg.actor.seed + self._rank)
         super().init_worker()
+        if self._cp_packs is not None:
+            # All shards of a sequence must agree on stochastic conditioning.
+            seed_everything(self.cfg.actor.seed + self._rank // self._cp_packs.size)
 
     def build_dataloader(self, data_paths: Any, eval_dataset: bool = False):
         model_type = SupportedModel(self.cfg.actor.model.model_type)
@@ -186,6 +205,10 @@ class FSDPVlaSftWorker(FSDPSftWorker):
         if self.data_loader is None:
             return 0
         model_type = SupportedModel(self.cfg.actor.model.model_type)
+        if self._cp_packs is not None:
+            # Each rank reads just one pack per context group rotation.
+            reads = self.gradient_accumulation // self._cp_packs.size
+            return max(1, len(self.data_loader) // reads)
         if model_type == SupportedModel.OPENPI:
             from rlinf.data.datasets.openpi import (
                 get_official_openpi_sft_num_batches,

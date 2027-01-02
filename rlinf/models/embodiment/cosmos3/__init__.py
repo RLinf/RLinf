@@ -15,7 +15,7 @@
 """Build the native Cosmos3 action model for RLinf training and HF evaluation.
 
 Builds cosmos's *training* config directly, then disables only its internal
-FSDP/CP/CFGP (via ``enable_inference_mode`` so AC + EMA stay on) -- RLinf's
+FSDP/CFGP (via ``enable_inference_mode`` so AC + EMA stay on) -- RLinf's
 FSDPModelManager owns the single ``fully_shard``. The network and FP32 EMA are
 materialized on CPU and sharded to GPU by FSDP2. Shared model defaults live in
 ``examples/embodiment/config/model/cosmos3.yaml``.
@@ -215,14 +215,17 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     with contextlib.chdir(cosmos_root):
         cosmos3_cfg = build_cosmos3_config(cfg)
 
-        # Disable cosmos internal FSDP/CP/CFGP at any world size; RLinf FSDP owns
+        cp_size = cfg.get("sft_context_parallel_size", 1)
+        # Disable native FSDP/CFGP at any world size. RLinf FSDP owns
         # fully_shard. enable_inference_mode avoids degrees=1 re-enabling cosmos
         # FSDP under multi-GPU, without touching AC/EMA.
         if bool(cfg.get("disable_cosmos_parallelism", True)):
             p = cosmos3_cfg.model.config.parallelism
             p.enable_inference_mode = True
             p.data_parallel_shard_degree = 1
-            p.context_parallel_shard_degree = 1
+            p.context_parallel_shard_degree = cp_size
+            if cp_size > 1:
+                p.attention_io_layout = "sequence_sharded"
             p.cfg_parallel_shard_degree = 1
         if not bool(cfg.get("ema_enabled", True)):
             cosmos3_cfg.model.config.ema.enabled = False
@@ -266,7 +269,17 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         _orig_device = omni_mot_model.DEVICE
         omni_mot_model.DEVICE = _CosmosDevice.CPU
         try:
-            cosmos3_model = instantiate(cosmos3_cfg.model)
+            if cp_size > 1:
+                from rlinf.models.embodiment.cosmos3.context_parallel import (
+                    build_context_parallel_model,
+                )
+                from rlinf.scheduler import Worker
+
+                cosmos3_model = build_context_parallel_model(
+                    cosmos3_cfg.model, Worker.torch_device_type
+                )
+            else:
+                cosmos3_model = instantiate(cosmos3_cfg.model)
         finally:
             omni_mot_model.DEVICE = _orig_device
 

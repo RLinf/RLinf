@@ -163,6 +163,22 @@ class FSDPSftWorker(FSDPModelManager, Worker):
             metrics = all_reduce_dict(metrics, op=torch.distributed.ReduceOp.AVG)
             return metrics
 
+    def _read_train_batch(self) -> Any:
+        try:
+            batch = next(self.data_iter)
+            self._data_iter_offset += 1
+        except StopIteration:
+            self._data_epoch += 1
+            self.log_info(f"Resetting training data for epoch {self._data_epoch}")
+            forward_set_epoch(self.data_loader, self._data_epoch)
+            self.data_iter = iter(self.data_loader)
+            batch = next(self.data_iter)
+            self._data_iter_offset = 1
+        return batch
+
+    def _next_train_batch(self, index: int) -> Any:
+        return self._read_train_batch()
+
     def run_training(self):
         with self.worker_timer():
             self.model.train()
@@ -176,19 +192,7 @@ class FSDPSftWorker(FSDPModelManager, Worker):
                     is_last_micro_batch=(idx + 1) == self.gradient_accumulation,
                 )
 
-                try:
-                    batch = next(self.data_iter)
-                    self._data_iter_offset += 1
-                except StopIteration:
-                    self._data_epoch += 1
-                    logging.info(
-                        f"[INFO] data_iter exhausted, reset iterator self._data_epoch {self._data_epoch}"
-                    )
-                    forward_set_epoch(self.data_loader, self._data_epoch)
-                    self.data_iter = iter(self.data_loader)
-                    batch = next(self.data_iter)
-                    self._data_iter_offset = 1
-
+                batch = self._next_train_batch(idx)
                 loss, step_metrics = self.get_train_model_output(batch)
                 append_to_dict(metrics, step_metrics)
 

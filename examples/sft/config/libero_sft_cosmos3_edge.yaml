@@ -48,6 +48,7 @@ actor:
   model:
     # Cosmos3 power-EMA (rate=0.1); RLinf updates net_ema each optimizer step.
     ema_enabled: true
+    sft_context_parallel_size: 1
     # Full Edge base converted with cosmos_framework.scripts.convert_model_to_dcp.
     model_path: /path/to/Cosmos3-Edge-DCP-py311
     # Original Edge HF snapshot root, including processor metadata and tokenizer.

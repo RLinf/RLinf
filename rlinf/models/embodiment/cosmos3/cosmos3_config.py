@@ -164,5 +164,14 @@ def validate_cosmos3_sft_model_cfg(model_cfg: DictConfig) -> DictConfig:
     with open_dict(model_cfg):
         model_path = model_cfg.get("model_path", None)
         assert model_path, "Cosmos3 SFT requires actor.model.model_path"
+        cp = model_cfg.get("sft_context_parallel_size", 1)
+        if type(cp) is not int or cp < 1:
+            raise ValueError(
+                f"Expected positive integer sft_context_parallel_size, got {cp!r}"
+            )
+        if cp > 1 and not model_cfg.get("disable_cosmos_parallelism", True):
+            raise ValueError(
+                "RLinf FSDP2 owns sharding for SFT CP, got disable_cosmos_parallelism=false"
+            )
 
     return model_cfg

@@ -223,6 +223,23 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
 
    The dataloader converts 7-D LIBERO actions to 10-D rot6d online and applies quantile normalization using ``cosmos-framework``'s built-in ``libero_native_frame_wise_relative_rot6d.json`` (computed at 20 FPS). If you train on 10 FPS community datasets, recompute a matching action statistics file and configure RL and evaluation (``action_stats_path``, with ``action_normalization: quantile_rot``) to use the same statistics.
 
+Shard Long Sequences During SFT
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To split a packed sequence across four actor ranks, set the following in the Nano or Edge SFT configuration:
+
+.. code-block:: yaml
+
+   actor:
+     model:
+       sft_context_parallel_size: 4
+
+The default is 1. For larger groups, use FSDP2, keep ``disable_cosmos_parallelism: true``, and set ``data.num_workers`` to at least 1. The group size must divide the number of actor ranks. Use this setting only for SFT.
+
+With eight ranks and a group size of four, two groups train in parallel. Within each group, ranks take turns reading one pack and sharing it over Gloo. All four ranks work on different parts of that sequence. RLinf multiplies the accumulation count by four to preserve the global batch size.
+
+Keep the global batch size fixed and compare step time, peak memory and loss for group sizes 1 and 4. Sharing packs and exchanging attention data adds communication, so shorter sequences may run faster with the default.
+
 .. _cosmos3-checkpoint-conversion:
 
 Export Checkpoint
