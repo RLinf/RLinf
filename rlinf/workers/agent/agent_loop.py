@@ -41,7 +41,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
-from rlinf.utils.metric_utils import aggregate_agent_metrics
+from rlinf.utils.metric_utils import METRIC_SUM_PREFIX, aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.tool_worker import ToolChannelInfo
 from rlinf.workers.rollout.session_server.proxy import (
@@ -131,6 +131,9 @@ class SessionBinding:
     group_id: int
     traj_index: int
     session_id: str
+    # Opaque structured task dict for this trajectory, copied per trajectory
+    # from RolloutRequest.tasks so sibling trajectories stay isolated.
+    task: Optional[dict[str, Any]] = None
     # One record per generate call, in turn order.
     turns: list[dict[str, Any]] = field(default_factory=list)
 
@@ -719,10 +722,12 @@ class AgentLoopWorker(Worker):
         output_channel: Channel,
         group_id: Optional[int] = None,
         task_name: Optional[str] = None,
+        task: Optional[dict[str, Any]] = None,
     ):
         """
         Run the agent loop for a group of queries.
         """
+        del task
         token = self._group_id_binding.set(group_id)
         try:
             rollout_tasks = []
@@ -771,13 +776,27 @@ class AgentLoopWorker(Worker):
             rollout_request: RolloutRequest = input_channel.get()
 
             send_output_tasks = []
-            for input_ids, answer in zip(
-                rollout_request.input_ids, rollout_request.answers
+            req_tasks = rollout_request.tasks
+            req_group_ids = rollout_request.group_ids
+            req_task_names = rollout_request.task_names
+            for idx, (input_ids, answer) in enumerate(
+                zip(rollout_request.input_ids, rollout_request.answers)
             ):
+                extra_kwargs: dict[str, Any] = {}
+                if req_group_ids is not None and req_group_ids[idx] is not None:
+                    extra_kwargs["group_id"] = req_group_ids[idx]
+                if req_task_names is not None and req_task_names[idx] is not None:
+                    extra_kwargs["task_name"] = req_task_names[idx]
+                if req_tasks is not None and req_tasks[idx] is not None:
+                    extra_kwargs["task"] = req_tasks[idx]
                 send_output_tasks.append(
                     asyncio.create_task(
                         self.run_agentloop_rollout_group(
-                            input_ids, answer, rollout_request.n, output_channel
+                            input_ids,
+                            answer,
+                            rollout_request.n,
+                            output_channel,
+                            **extra_kwargs,
                         ),
                     )
                 )
@@ -814,11 +833,14 @@ class AgentLoopWorker(Worker):
                 request = await input_channel.get(async_op=True).async_wait()
                 group_ids = request.group_ids
                 task_names = request.task_names
+                req_tasks = request.tasks
                 for index, (input_ids, answer) in enumerate(
                     zip(request.input_ids, request.answers)
                 ):
                     group_id = group_ids[index] if group_ids is not None else None
                     task_name = task_names[index] if task_names is not None else None
+                    task_item = req_tasks[index] if req_tasks is not None else None
+                    task_kwargs = {"task": task_item} if task_item is not None else {}
                     task = asyncio.create_task(
                         self.run_agentloop_rollout_group(
                             input_ids,
@@ -827,6 +849,7 @@ class AgentLoopWorker(Worker):
                             output_channel,
                             group_id,
                             task_name,
+                            **task_kwargs,
                         )
                     )
                     task.add_done_callback(self._on_group_done)
@@ -1108,6 +1131,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         output_channel: Channel,
         group_id: Optional[int] = None,
         task_name: Optional[str] = None,
+        task: Optional[dict[str, Any]] = None,
     ):
         """
         Run the agent loop for a group of queries.
@@ -1121,20 +1145,21 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 receiver can route it; None in synchronous training.
             task_name: Agent task name of the group, carried on the result
                 like group_id.
+            task: Optional opaque task dict for black-box agents.
         """
         if self.session_proxy is not None:
             return await self._run_session_server_group(
-                input_ids, answer, group_size, group_id, task_name
+                input_ids, answer, group_size, group_id, task_name, task=task
             )
         token = self._group_id_binding.set(group_id)
         try:
             rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
             # grpo group_size
             for _ in range(group_size):
-                task = asyncio.create_task(
+                task_handle = asyncio.create_task(
                     self.run_one_query(copy.deepcopy(input_ids), answer=answer)
                 )
-                rollout_tasks.append(task)
+                rollout_tasks.append(task_handle)
 
             try:
                 task_results = await asyncio.gather(*rollout_tasks)
@@ -1155,8 +1180,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 # letting them finish generating and throwing the data away.
                 if group_id is None:
                     raise
-                for task in rollout_tasks:
-                    task.cancel()
+                for task_handle in rollout_tasks:
+                    task_handle.cancel()
                 await asyncio.gather(
                     self._cancel_env_group(group_id),
                     *rollout_tasks,
@@ -1173,6 +1198,65 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 self._group_env_targets.pop(group_id, None)
             self._group_id_binding.reset(token)
 
+    async def _on_session_group_aborted(self, group_id: int, reason: str) -> None:
+        """Hook invoked after a session-server group is aborted or discarded."""
+        del group_id, reason
+        return None
+
+    @staticmethod
+    def _collect_session_metrics(
+        trajectories: list[tuple[Any, Any, dict, float]],
+    ) -> dict[str, Any]:
+        """Aggregate per-trajectory ``close_fields['metrics']`` for ``agent_metric_channel``."""
+        mean_sums: dict[str, float] = {}
+        mean_counts: dict[str, int | float] = {}
+        prefixed: dict[str, list[int | float]] = {}
+        for _, _, close_fields, _ in trajectories:
+            raw_metrics = close_fields.get("metrics")
+            if not isinstance(raw_metrics, dict):
+                continue
+            for key, value in raw_metrics.items():
+                if not isinstance(key, str) or not key:
+                    continue
+                if key.startswith("__mean__/"):
+                    real_key = key[len("__mean__/") :]
+                    if (
+                        real_key
+                        and isinstance(value, (tuple, list))
+                        and len(value) == 2
+                        and not isinstance(value[0], bool)
+                        and not isinstance(value[1], bool)
+                        and isinstance(value[0], (int, float))
+                        and isinstance(value[1], (int, float))
+                        and value[1] > 0
+                    ):
+                        mean_sums[real_key] = mean_sums.get(real_key, 0.0) + float(
+                            value[0]
+                        )
+                        mean_counts[real_key] = mean_counts.get(real_key, 0) + value[1]
+                elif key.startswith((METRIC_SUM_PREFIX, "__max__/", "__min__/")):
+                    real_key = key.split("/", 1)[1]
+                    if (
+                        real_key
+                        and not isinstance(value, bool)
+                        and isinstance(value, (int, float))
+                    ):
+                        prefixed.setdefault(key, []).append(value)
+                elif not isinstance(value, bool) and isinstance(value, (int, float)):
+                    mean_sums[key] = mean_sums.get(key, 0.0) + float(value)
+                    mean_counts[key] = mean_counts.get(key, 0) + 1
+        out: dict[str, Any] = {
+            f"__mean__/{key}": (mean_sums[key], mean_counts[key]) for key in mean_sums
+        }
+        for key, vals in prefixed.items():
+            if key.startswith(METRIC_SUM_PREFIX):
+                out[key] = sum(vals)
+            elif key.startswith("__max__/"):
+                out[key] = max(vals)
+            elif key.startswith("__min__/"):
+                out[key] = min(vals)
+        return out
+
     async def _run_session_server_group(
         self,
         input_ids: list[int],
@@ -1180,6 +1264,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         group_size: int,
         group_id: Optional[int],
         task_name: Optional[str],
+        *,
+        task: Optional[dict[str, Any]] = None,
     ) -> dict:
         """Run one query group over the session server transport.
 
@@ -1198,7 +1284,13 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             rollout_tasks = [
                 asyncio.create_task(
                     self._run_session_query(
-                        input_ids, answer, group_id, traj_index, task_name, group_size
+                        input_ids,
+                        answer,
+                        group_id,
+                        traj_index,
+                        task_name,
+                        group_size,
+                        task=task,
                     )
                 )
                 for traj_index in range(group_size)
@@ -1209,14 +1301,15 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 # The discard is reported by the session server — it discarded
                 # the group already, or does so on this abort. The remaining
                 # trajectories of the group are pointless now; cancel them.
-                for task in rollout_tasks:
-                    task.cancel()
+                for task_handle in rollout_tasks:
+                    task_handle.cancel()
                 await asyncio.gather(
                     self._cancel_env_group(group_id),
                     *rollout_tasks,
                     return_exceptions=True,
                 )
                 await self.session_proxy.abort(group_id, exc.reason)
+                await self._on_session_group_aborted(group_id, exc.reason)
                 return {}
         finally:
             if group_id is not None:
@@ -1284,8 +1377,14 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     traj_fields_slices[index],
                     verify,
                     is_end=close_fields.get("is_end", {}),
+                    masked_turns=close_fields.get("masked_turns"),
                 )
-                await self.session_proxy.reward(group_id, binding.session_id, reward)
+                await self.session_proxy.reward(
+                    group_id,
+                    binding.session_id,
+                    reward,
+                    task_reward=close_fields.get("task_reward"),
+                )
         except SessionDiscardedError as exc:
             # The group was voided server-side (a payload write failed
             # after the last generate); its discard record is already with
@@ -1294,8 +1393,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 f"Dropping group {group_id} at close/reward: the session "
                 f"server discarded it ({exc.reason})."
             )
+            await self._on_session_group_aborted(group_id, exc.reason)
             return {}
-        return {}
+        return self._collect_session_metrics(trajectories)
 
     async def _run_session_query(
         self,
@@ -1305,13 +1405,18 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         traj_index: int,
         task_name: str,
         group_size: int,
-    ) -> tuple[SessionBinding, MultiAgentLoopOutput]:
+        *,
+        task: Optional[dict[str, Any]] = None,
+    ) -> tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float]:
         """Run one trajectory with its session bound to this task."""
         session_id = await self.session_proxy.create_session(
             group_id, traj_index, group_size, task_name
         )
         binding = SessionBinding(
-            group_id=group_id, traj_index=traj_index, session_id=session_id
+            group_id=group_id,
+            traj_index=traj_index,
+            session_id=session_id,
+            task=copy.deepcopy(task) if task is not None else None,
         )
         token = self._session_binding.set(binding)
         try:
@@ -1335,7 +1440,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         rewards, and dropping failed groups.
 
         Args:
-            binding: The trajectory's session: its group, index, and id.
+            binding: The trajectory's session: its group, index, id, and
+                optional opaque ``task`` dict from ``RolloutRequest.tasks``.
             input_ids: The prompt's token ids, with the chat template
                 applied; decode them with ``self.tokenizer`` to get the text.
             answer: The reference answer, for scoring.
@@ -1343,7 +1449,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             The trajectory's output, the fields its close request carries,
             and the trajectory reward. An override returns ``None`` as the
-            output. Set ``kept_lens`` if the override truncates turns.
+            output. Set ``kept_lens`` if the override truncates turns,
+            ``masked_turns`` to exclude specific turn indices from training,
+            ``task_reward`` to report an unshaped raw task score separately,
+            and ``metrics`` to emit per-trajectory custom metrics.
             For ``agent_level`` loss scaling, each ``extra_fields_train`` field
             is a list with one value per trained turn, excluding rolled-back
             turns. Multimodal sessions fold all turns into one training
@@ -1465,15 +1574,26 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             rollout_request: RolloutRequest = input_channel.get()
 
             send_output_tasks: list[asyncio.Task[dict]] = []
-            for input_ids, answer in zip(
-                rollout_request.input_ids, rollout_request.answers
+            req_tasks = rollout_request.tasks
+            req_group_ids = rollout_request.group_ids
+            req_task_names = rollout_request.task_names
+            for idx, (input_ids, answer) in enumerate(
+                zip(rollout_request.input_ids, rollout_request.answers)
             ):
+                extra_kwargs: dict[str, Any] = {}
+                if req_group_ids is not None and req_group_ids[idx] is not None:
+                    extra_kwargs["group_id"] = req_group_ids[idx]
+                if req_task_names is not None and req_task_names[idx] is not None:
+                    extra_kwargs["task_name"] = req_task_names[idx]
+                if req_tasks is not None and req_tasks[idx] is not None:
+                    extra_kwargs["task"] = req_tasks[idx]
                 task = asyncio.create_task(
                     self.run_agentloop_rollout_group(
                         input_ids,
                         answer,
                         rollout_request.n,
                         output_channel,
+                        **extra_kwargs,
                     ),
                 )
                 send_output_tasks.append(task)

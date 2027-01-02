@@ -28,15 +28,13 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.session_server.media_store import (
-    decode_base64_image,
-    sniff_media_type,
-)
+from rlinf.workers.rollout.session_server.media_store import decode_image_payload
 
 logger = get_logger()
 
@@ -54,6 +52,7 @@ class ChatCheckpoint(NamedTuple):
     last_output: Optional[list[int]]
     tools: Optional[list]
     last_image_hashes: Optional[list[str]] = None
+    last_turn_index: Optional[int] = None
 
 
 @dataclass
@@ -308,6 +307,8 @@ class ChatCompletions:
         last_tokens: list[int],
         messages: list[dict],
         tools: Optional[list],
+        *,
+        media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
     ) -> RenderedInput:
         """The compact token ids for this request, per the TITO rules.
 
@@ -339,7 +340,9 @@ class ChatCompletions:
             media_types_by_hash,
             per_message_image_hashes,
         ) = _extract_and_normalize_messages(
-            messages, template_image_block=self._template_image_block
+            messages,
+            template_image_block=self._template_image_block,
+            media_lookup=media_lookup,
         )
         if self._forbidden_literal_visual_ids:
             self._reject_literal_visual_tokens_in_messages(canonical_messages)
@@ -913,16 +916,6 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
-def _decode_chat_image_payload(raw_url: Any) -> tuple[bytes, str]:
-    """Decode one base64 / data-URI image payload from an OpenAI content block."""
-    if isinstance(raw_url, (bytes, bytearray)):
-        if not raw_url:
-            raise ValueError("Image payload bytes must be non-empty.")
-        raw_bytes = bytes(raw_url)
-        return raw_bytes, sniff_media_type(raw_bytes)
-    return decode_base64_image(raw_url)
-
-
 def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
     """Return ``(is_image_part, raw_value)`` for one OpenAI content part."""
     part_type = part.get("type")
@@ -942,6 +935,7 @@ def _extract_and_normalize_messages(
     messages: list[dict],
     *,
     template_image_block: Optional[dict[str, Any]] = None,
+    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
 ) -> tuple[
     list[dict],
     list[dict],
@@ -984,8 +978,14 @@ def _extract_and_normalize_messages(
                     )
                 is_image, raw_value = _extract_image_raw_value(part)
                 if is_image:
-                    raw_bytes, media_type = _decode_chat_image_payload(raw_value)
-                    digest = hashlib.sha256(raw_bytes).hexdigest()
+                    raw_bytes, media_type, verified_digest = decode_image_payload(
+                        raw_value, media_lookup=media_lookup
+                    )
+                    digest = (
+                        verified_digest
+                        if verified_digest is not None
+                        else hashlib.sha256(raw_bytes).hexdigest()
+                    )
                     blobs_by_hash.setdefault(digest, raw_bytes)
                     media_types_by_hash.setdefault(digest, media_type)
                     msg_hashes.append(digest)
@@ -1058,7 +1058,7 @@ def _normalize_content_tokens(content: Any) -> list[tuple[str, str]]:
 
 def _extract_assistant_content_and_reasoning(
     message: dict,
-) -> tuple[list[tuple[str, str]], Optional[str], bool]:
+) -> tuple[list[tuple[str, str]], Optional[str]]:
     """Extract normalized content tokens and reasoning from an assistant message.
 
     Recognizes both explicit ``reasoning_content`` fields and leading
@@ -1066,20 +1066,45 @@ def _extract_assistant_content_and_reasoning(
     official ``QwenAgent``) prepend when echoing assistant history.
 
     Returns:
-        ``(content_tokens, reasoning_text_or_none, had_think_wrapper)``.
+        ``(content_tokens, reasoning_text_or_none)``.
     """
     tokens = _normalize_content_tokens(message.get("content"))
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
-        return tokens, reasoning, False
+        return tokens, reasoning
     if len(tokens) == 1 and tokens[0][0] == "text":
         match = re.match(r"^\s*<think>(.*?)</think>\s*", tokens[0][1], re.DOTALL)
         if match is not None:
             inner_reasoning = match.group(1).strip()
             remainder = tokens[0][1][match.end() :]
             rem_tokens = [("text", remainder)] if remainder else []
-            return rem_tokens, (inner_reasoning or None), True
-    return tokens, (reasoning if reasoning else None), False
+            return rem_tokens, (inner_reasoning or None)
+    return tokens, (reasoning if reasoning else None)
+
+
+def _assistant_tokens_match(
+    req_tokens: list[tuple[str, str]],
+    saved_tokens: list[tuple[str, str]],
+) -> bool:
+    """Compare assistant content tokens tolerating leading/trailing whitespace differences.
+
+    OpenAI clients routinely strip surrounding whitespace (or collapse a
+    whitespace-only gap between ``</think>`` and ``<tool_call>`` to ``""`` /
+    ``None``) when echoing assistant history.
+    """
+    if req_tokens == saved_tokens:
+        return True
+    req_trimmed = [
+        (kind, val.strip() if kind == "text" else val)
+        for kind, val in req_tokens
+        if not (kind == "text" and not val.strip())
+    ]
+    saved_trimmed = [
+        (kind, val.strip() if kind == "text" else val)
+        for kind, val in saved_tokens
+        if not (kind == "text" and not val.strip())
+    ]
+    return req_trimmed == saved_trimmed
 
 
 def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[int]:
@@ -1103,24 +1128,14 @@ def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[
         if not _tool_calls_equal(request.get("tool_calls"), saved.get("tool_calls")):
             return None
         if request.get("role") == "assistant":
-            req_tokens, req_reasoning, req_wrapped = (
-                _extract_assistant_content_and_reasoning(request)
+            req_tokens, req_reasoning = _extract_assistant_content_and_reasoning(
+                request
             )
-            saved_tokens, saved_reasoning, _ = _extract_assistant_content_and_reasoning(
+            saved_tokens, saved_reasoning = _extract_assistant_content_and_reasoning(
                 saved
             )
-            if req_tokens != saved_tokens:
-                # Clients that wrap content with "<think>\n\n</think>\n\n" may
-                # strip leading newlines from content before concatenating.
-                if not (
-                    req_wrapped
-                    and len(req_tokens) == 1
-                    and len(saved_tokens) == 1
-                    and req_tokens[0][0] == "text"
-                    and saved_tokens[0][0] == "text"
-                    and req_tokens[0][1].lstrip("\n") == saved_tokens[0][1].lstrip("\n")
-                ):
-                    return None
+            if not _assistant_tokens_match(req_tokens, saved_tokens):
+                return None
             if req_reasoning and (
                 not saved_reasoning or req_reasoning.strip() != saved_reasoning.strip()
             ):

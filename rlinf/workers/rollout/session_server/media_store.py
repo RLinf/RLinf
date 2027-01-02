@@ -39,8 +39,8 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Iterable, Sequence
-from typing import Optional
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 __all__ = [
@@ -50,7 +50,9 @@ __all__ = [
     "SessionMediaStore",
     "decode_and_hash_images",
     "decode_base64_image",
+    "decode_image_payload",
     "extract_content_hash_from_url",
+    "extract_media_digest",
     "sniff_media_type",
 ]
 
@@ -137,6 +139,67 @@ def decode_and_hash_images(
     return prepared
 
 
+def extract_media_digest(url: str) -> Optional[str]:
+    """Extract the 64-hex SHA-256 digest from a ``/media/<digest>`` path or URL.
+
+    Accepts relative ``/media/<64-hex>[.<ext>]`` paths and
+    ``http(s)://<host>/media/<64-hex>[.<ext>]`` URLs (ignoring query/fragment).
+    Paths with extra leading segments return None.
+    """
+    if not isinstance(url, str):
+        return None
+    if not url.startswith(("/", "http://", "https://")):
+        return None
+    parsed = urlparse(url)
+    match = _MEDIA_PATH_RE.match(parsed.path)
+    if match is None:
+        return None
+    return match.group(1).lower()
+
+
+def decode_image_payload(
+    raw_value: Any,
+    *,
+    media_lookup: Optional[Callable[[str], Optional[tuple[bytes, str]]]] = None,
+) -> tuple[bytes, str, Optional[str]]:
+    """Decode raw bytes, an owner-scoped ``/media/<sha256>`` ref, or base64.
+
+    Args:
+        raw_value: Incoming image payload as raw ``bytes``/``bytearray``, a
+            base64 or data-URI string, or (when ``media_lookup`` is provided)
+            a ``/media/<64-hex>`` path or URL previously registered on this
+            session.
+        media_lookup: Optional owner-scoped digest lookup returning
+            ``(raw_bytes, media_type)`` or ``None``.
+
+    Returns:
+        Tuple of ``(raw_bytes, media_type, verified_digest)`` where
+        ``verified_digest`` is the 64-char SHA-256 hex digest when resolved
+        through ``media_lookup``, or ``None`` otherwise.
+
+    Raises:
+        ValueError: If ``raw_value`` is empty, references an unknown session
+            media digest, is an unsupported external HTTP(S) URL, or is not
+            valid base64.
+    """
+    if isinstance(raw_value, (bytes, bytearray)):
+        if not raw_value:
+            raise ValueError("Image payload bytes must be non-empty.")
+        raw_bytes = bytes(raw_value)
+        return raw_bytes, sniff_media_type(raw_bytes), None
+    if isinstance(raw_value, str) and media_lookup is not None:
+        digest = extract_media_digest(raw_value.strip())
+        if digest is not None:
+            blob = media_lookup(digest)
+            if blob is None:
+                raise ValueError(
+                    f"Unknown session media digest {digest!r} referenced in image payload."
+                )
+            return blob[0], blob[1], digest
+    raw_bytes, media_type = decode_base64_image(raw_value)
+    return raw_bytes, media_type, None
+
+
 def extract_content_hash_from_url(url: str) -> Optional[str]:
     """Extract ``sha256:<64-hex>`` from an RLinf ``/media/<digest>`` URL.
 
@@ -149,11 +212,10 @@ def extract_content_hash_from_url(url: str) -> Optional[str]:
     """
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         return None
-    parsed = urlparse(url)
-    match = _MEDIA_PATH_RE.match(parsed.path)
-    if match is None:
+    digest = extract_media_digest(url)
+    if digest is None:
         return None
-    return CONTENT_HASH_PREFIX + match.group(1).lower()
+    return CONTENT_HASH_PREFIX + digest
 
 
 class SessionMediaStore:
@@ -280,6 +342,20 @@ class SessionMediaStore:
         if not isinstance(digest, str) or not _HEX64_RE.match(digest):
             return None
         return self._blobs.get(digest.lower())
+
+    def snapshot_owner(self, owner: str) -> dict[str, tuple[bytes, str]]:
+        """Return a shallow ``{digest: (raw_bytes, media_type)}`` snapshot for ``owner``.
+
+        Called on the event loop before offloading rendering to a worker thread
+        so each session can resolve only its own media without cross-thread
+        dict mutation races.
+        """
+        digests = self._owner_digests.get(owner)
+        if not digests:
+            return {}
+        return {
+            digest: self._blobs[digest] for digest in digests if digest in self._blobs
+        }
 
     def release_owner(self, owner: str) -> int:
         """Release all media references held by ``owner``; return bytes freed."""

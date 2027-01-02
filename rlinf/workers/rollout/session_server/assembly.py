@@ -106,6 +106,85 @@ def _check_full_turn_continuity(
         )
 
 
+def _resolve_delta_metadata(
+    traj_parts: list[PayloadPart],
+    dropped: dict[int, Any],
+    traj_index: int,
+    group_id: int,
+) -> tuple[list[Optional[int]], list[int], list[int]]:
+    """Resolve O(T) delta parent links, prompt lengths, and image counts without copying tokens."""
+    base_indices: list[Optional[int]] = []
+    prompt_lens: list[int] = []
+    image_counts: list[int] = []
+    last_trained_idx: Optional[int] = None
+    for part in traj_parts:
+        if part.prefix_len is not None:
+            if part.prefix_turn_index is not None:
+                base_idx = part.prefix_turn_index
+                assert 0 <= base_idx < part.turn_index, (
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{group_id} has invalid prefix_turn_index={base_idx}"
+                )
+            elif last_trained_idx is not None:
+                base_idx = last_trained_idx
+            else:
+                assert part.turn_index > 0, (
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{group_id} carries delta prefix_len="
+                    f"{part.prefix_len} without a preceding turn"
+                )
+                base_idx = part.turn_index - 1
+            base_prompt_len = prompt_lens[base_idx]
+            base_out_len = len(traj_parts[base_idx].output_ids)
+            assert (
+                base_prompt_len <= part.prefix_len <= base_prompt_len + base_out_len
+            ), (
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{group_id} has out-of-range delta prefix_len="
+                f"{part.prefix_len} for base turn {base_idx} input "
+                f"{base_prompt_len} + output {base_out_len}"
+            )
+            base_indices.append(base_idx)
+            prompt_lens.append(part.prefix_len + len(part.input_ids))
+            image_counts.append(image_counts[base_idx] + len(part.image_hashes or ()))
+        else:
+            base_indices.append(None)
+            prompt_lens.append(len(part.input_ids))
+            image_counts.append(len(part.image_hashes or ()))
+        if part.turn_index not in dropped:
+            last_trained_idx = part.turn_index
+    return base_indices, prompt_lens, image_counts
+
+
+def _materialize_turn_prompt(
+    turn_idx: int,
+    traj_parts: list[PayloadPart],
+    base_indices: list[Optional[int]],
+    prompt_lens: list[int],
+) -> tuple[list[int], list[str]]:
+    """Flatten one turn's delta chain into a single prompt and image-hash list in O(L)."""
+    chain: list[int] = []
+    cur: Optional[int] = turn_idx
+    while cur is not None:
+        chain.append(cur)
+        cur = base_indices[cur]
+    chain.reverse()
+
+    root = traj_parts[chain[0]]
+    full_input = list(root.input_ids)
+    full_hashes = list(root.image_hashes or ())
+    for prev_idx, cur_idx in zip(chain, chain[1:]):
+        prev_part = traj_parts[prev_idx]
+        cur_part = traj_parts[cur_idx]
+        assert cur_part.prefix_len is not None
+        prev_out_take = cur_part.prefix_len - prompt_lens[prev_idx]
+        full_input.extend(prev_part.output_ids[:prev_out_take])
+        full_input.extend(cur_part.input_ids)
+        if cur_part.image_hashes:
+            full_hashes.extend(cur_part.image_hashes)
+    return full_input, full_hashes
+
+
 def _split_continuous_segments(
     trained_turns: list[tuple[PayloadPart, int]],
     continues_prev: list[bool],
@@ -268,6 +347,12 @@ def assemble_group_payload(
             f"extra_fields_train names: {sorted(names)} vs "
             f"{sorted(declared_fields)}"
         )
+        # Resolve delta parent links and lengths in O(T) without materializing
+        # intermediate turns; segment starts and masked-base hops expand on demand.
+        base_indices, prompt_lens, image_counts = _resolve_delta_metadata(
+            traj_parts, dropped, traj_index, payload.group_id
+        )
+
         trained_parts = [part for part in traj_parts if part.turn_index not in dropped]
         if not trained_parts:
             continue
@@ -285,7 +370,7 @@ def assemble_group_payload(
             has_images
             and processor is None
             and processor_factory is not None
-            and any(part.image_hashes for part, _ in trained_turns)
+            and any(image_counts[part.turn_index] > 0 for part, _ in trained_turns)
         ):
             processor = processor_factory()
 
@@ -303,27 +388,17 @@ def assemble_group_payload(
                     f"payload holds {len(trained_parts)} non-dropped turns"
                 )
                 extra_fields_train.setdefault(name, []).extend(values)
+            prev_turn_index: Optional[int] = None
             prev_full_input: Optional[list[int]] = None
             prev_output: Optional[list[int]] = None
             prev_kept_val: Optional[int] = None
             prev_hashes: list[str] = []
             for part, kept in trained_turns:
-                if part.prefix_len is not None:
-                    assert prev_full_input is not None and prev_output is not None, (
-                        f"trajectory {traj_index} turn {part.turn_index} of group "
-                        f"{payload.group_id} carries delta prefix_len={part.prefix_len} "
-                        "without a preceding trained turn"
-                    )
-                    assert (
-                        len(prev_full_input)
-                        <= part.prefix_len
-                        <= len(prev_full_input) + len(prev_output)
-                    ), (
-                        f"trajectory {traj_index} turn {part.turn_index} of group "
-                        f"{payload.group_id} has out-of-range delta prefix_len="
-                        f"{part.prefix_len} for previous input {len(prev_full_input)} "
-                        f"+ output {len(prev_output)}"
-                    )
+                if (
+                    part.prefix_len is not None
+                    and base_indices[part.turn_index] == prev_turn_index
+                ):
+                    assert prev_full_input is not None and prev_output is not None
                     if continues_prev[part.turn_index]:
                         assert prev_kept_val is not None
                         expected_boundary = len(prev_full_input) + prev_kept_val
@@ -339,10 +414,15 @@ def assemble_group_payload(
                         + prev_output[:prev_out_take]
                         + list(part.input_ids)
                     )
-                    full_hashes = prev_hashes + list(part.image_hashes or [])
+                    full_hashes = prev_hashes + list(part.image_hashes or ())
                 else:
-                    full_input = list(part.input_ids)
-                    full_hashes = list(part.image_hashes or [])
+                    if part.prefix_len is not None:
+                        full_input, full_hashes = _materialize_turn_prompt(
+                            part.turn_index, traj_parts, base_indices, prompt_lens
+                        )
+                    else:
+                        full_input = list(part.input_ids)
+                        full_hashes = list(part.image_hashes or ())
                     if prev_full_input is not None and continues_prev[part.turn_index]:
                         assert prev_output is not None and prev_kept_val is not None
                         _check_full_turn_continuity(
@@ -356,6 +436,7 @@ def assemble_group_payload(
                             traj_index,
                             payload.group_id,
                         )
+                prev_turn_index = part.turn_index
                 prev_full_input = full_input
                 prev_output = part.output_ids
                 prev_kept_val = kept
@@ -436,51 +517,27 @@ def assemble_group_payload(
 
         # Unified O(L) continuous-segment assembly (shared by text and multimodal).
         segments = _split_continuous_segments(trained_turns, continues_prev)
+        normalized_traj_fields: dict[str, list] = {}
         for name, values in traj_fields.items():
+            if (
+                verdict.get("fold_trajectory")
+                and len(values) == 1
+                and len(segments) > 1
+            ):
+                values = [values[0]] * len(segments)
             assert len(values) in (len(segments), len(trained_parts)), (
                 f"extra_fields_train {name!r} of trajectory {traj_index} in "
                 f"group {payload.group_id} covers {len(values)} entries, "
                 f"expected {len(segments)} segment(s) or {len(trained_parts)} turn(s)"
             )
+            normalized_traj_fields[name] = values
         turn_cursor = 0
-        prev_compact_seg_ids: Optional[list[int]] = None
-        prev_compact_last_prompt_len: Optional[int] = None
-        prev_compact_last_output: Optional[list[int]] = None
-        prev_compact_seg_hashes: list[str] = []
         for seg_idx, segment in enumerate(segments):
             first_part, _ = segment[0]
             last_part, _ = segment[-1]
-            if first_part.prefix_len is not None:
-                assert (
-                    prev_compact_seg_ids is not None
-                    and prev_compact_last_prompt_len is not None
-                    and prev_compact_last_output is not None
-                ), (
-                    f"trajectory {traj_index} turn {first_part.turn_index} of group "
-                    f"{payload.group_id} carries delta prefix_len="
-                    f"{first_part.prefix_len} without a preceding trained turn"
-                )
-                assert (
-                    prev_compact_last_prompt_len
-                    <= first_part.prefix_len
-                    <= prev_compact_last_prompt_len + len(prev_compact_last_output)
-                ), (
-                    f"trajectory {traj_index} turn {first_part.turn_index} of group "
-                    f"{payload.group_id} has out-of-range delta prefix_len="
-                    f"{first_part.prefix_len}"
-                )
-                prev_out_take = first_part.prefix_len - prev_compact_last_prompt_len
-                seq_ids = (
-                    prev_compact_seg_ids[:prev_compact_last_prompt_len]
-                    + prev_compact_last_output[:prev_out_take]
-                    + list(first_part.input_ids)
-                )
-                seg_hashes = list(prev_compact_seg_hashes) + list(
-                    first_part.image_hashes or []
-                )
-            else:
-                seq_ids = list(first_part.input_ids)
-                seg_hashes = list(first_part.image_hashes or [])
+            seq_ids, seg_hashes = _materialize_turn_prompt(
+                first_part.turn_index, traj_parts, base_indices, prompt_lens
+            )
 
             seg_prompt_len = len(seq_ids)
             seg_mask = [False] * seg_prompt_len
@@ -498,7 +555,11 @@ def assemble_group_payload(
             for seg_pos, (part, kept) in enumerate(segment):
                 if seg_pos > 0:
                     prev_boundary = cur_last_prompt_len + cur_last_kept
-                    if part.prefix_len is not None:
+                    if (
+                        part.prefix_len is not None
+                        and base_indices[part.turn_index] == cur_last_part.turn_index
+                    ):
+                        # O(delta) fast path for continuous delta-encoded turns.
                         assert (
                             prev_boundary
                             <= part.prefix_len
@@ -517,14 +578,20 @@ def assemble_group_payload(
                         if part.image_hashes:
                             seg_hashes.extend(part.image_hashes)
                     else:
-                        assert part.input_ids[: len(seq_ids)] == seq_ids, (
+                        if part.prefix_len is not None:
+                            cur_full_input, cur_hashes = _materialize_turn_prompt(
+                                part.turn_index, traj_parts, base_indices, prompt_lens
+                            )
+                        else:
+                            cur_full_input = part.input_ids
+                            cur_hashes = list(part.image_hashes or ())
+                        assert cur_full_input[: len(seq_ids)] == seq_ids, (
                             f"trajectory {traj_index} turn {part.turn_index} of group "
                             f"{payload.group_id} is declared continuous but does not "
                             f"start with the previous call's input plus its kept "
-                            f"output: starts with {part.input_ids[: len(seq_ids)]!r}, "
+                            f"output: starts with {cur_full_input[: len(seq_ids)]!r}, "
                             f"expected {seq_ids!r}"
                         )
-                        cur_hashes = list(part.image_hashes or [])
                         if seg_hashes or cur_hashes:
                             assert (
                                 len(cur_hashes) >= len(seg_hashes)
@@ -534,9 +601,9 @@ def assemble_group_payload(
                                 f"group {payload.group_id} is declared continuous but "
                                 "its image prefix disagrees with the previous turn"
                             )
-                        prompt_delta = part.input_ids[len(seq_ids) :]
+                        prompt_delta = cur_full_input[len(seq_ids) :]
                         seq_ids.extend(prompt_delta)
-                        seg_hashes = cur_hashes
+                        seg_hashes = list(cur_hashes)
                     delta_len = len(prompt_delta)
                     seg_mask.extend([False] * delta_len)
                     if seg_logprobs is not None:
@@ -576,10 +643,6 @@ def assemble_group_payload(
                         f"{payload.group_id} is missing topk_ids / topk_logprobs"
                     )
 
-            prev_compact_seg_ids = seq_ids
-            prev_compact_last_prompt_len = cur_last_prompt_len
-            prev_compact_last_output = last_part.output_ids
-            prev_compact_seg_hashes = seg_hashes
             seg_response_len = len(seq_ids) - seg_prompt_len
 
             seg_mm_inputs: Optional[dict[str, Any]] = None
@@ -651,7 +714,7 @@ def assemble_group_payload(
             rewards.append(finalize.rewards[traj_index])
             version_start.append(min(p.version_start for p, _ in segment))
             version_end.append(max(p.weight_version for p, _ in segment))
-            for name, values in traj_fields.items():
+            for name, values in normalized_traj_fields.items():
                 if len(values) == len(segments):
                     seg_val = values[seg_idx]
                 else:
