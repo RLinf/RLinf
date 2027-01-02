@@ -9443,6 +9443,14 @@ def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
     marked = raw[:2] + other_com + xpl_com + raw[2:]
     assert _rgb_image(marked) == marked
 
+    # XPL-RGB1 converted to PNG preserves RGB channel order instead of flipping.
+    with Image.open(BytesIO(_rgb_image(marked, image_format="png"))) as img:
+        assert img.format == "PNG"
+        r, g, b = img.getpixel((0, 0))
+        assert r > 240 and g < 15 and b < 15
+    with pytest.raises(ValueError, match="image_format"):
+        _rgb_image(marked, image_format="webp")
+
     # Malformed JPEG segment with seg_len < 2 breaks out cleanly without looping.
     with pytest.raises((UnidentifiedImageError, OSError)):
         _rgb_image(b"\xff\xd8\xff\xfe\x00\x01\xff\xfe\x00\x00")
@@ -9490,28 +9498,29 @@ def test_rmbench_prepare_data_update_stats_windows_and_tail_padding():
 def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     import json
     from io import BytesIO
-    from types import ModuleType, SimpleNamespace
 
     import pyarrow.parquet as pq
 
+    from rlinf.models.embodiment.openpi.transforms import download as openpi_download
     from toolkits.rmbench.prepare_data import CAMERAS, FEATURES, prepare_data
 
     # Stub optional lerobot and h5py so this test runs in CPU-only CI.
     h5py = _install_fake_h5py(monkeypatch)
     _install_fake_lerobot_modules(monkeypatch, CAMERAS, include_action=True)
 
-    requested_configs: list[str] = []
-    dataconfig_mod = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
-    dataconfig_mod.get_openpi_config = lambda name: (
-        requested_configs.append(name)
-        or SimpleNamespace(
-            data=SimpleNamespace(policy_transforms=lambda: SimpleNamespace(inputs=[])),
-            model=SimpleNamespace(action_horizon=4),
-        )
-    )
-    monkeypatch.setitem(
-        sys.modules, "rlinf.models.embodiment.openpi.dataconfig", dataconfig_mod
-    )
+    # Exercise the real OpenPI data config offline without cached tokenizer, gcsfs,
+    # or sentencepiece so eager tokenizer initialization cannot hide behind mocks.
+    monkeypatch.setenv("OPENPI_DATA_HOME", str(tmp_path / "empty_openpi_home"))
+    monkeypatch.setitem(sys.modules, "gcsfs", None)
+    monkeypatch.setitem(sys.modules, "sentencepiece", None)
+    real_maybe_download = openpi_download.maybe_download
+
+    def _no_remote_download(url: str, **kwargs):
+        if "://" in url:
+            raise AssertionError(f"prepare_data triggered remote download: {url}")
+        return real_maybe_download(url, **kwargs)
+
+    monkeypatch.setattr(openpi_download, "maybe_download", _no_remote_download)
 
     raw_red = _encode_image((255, 0, 0), "JPEG", quality=95)
     xpl_red = (
@@ -9591,8 +9600,14 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     assert (len(train_parquets), len(val_parquets)) == (1, 5)
     assert set(FEATURES).issubset(set(pq.read_table(train_parquets[0]).column_names))
     norm_stats = json.loads((out_dir / "norm_stats.json").read_text())["norm_stats"]
-    np.testing.assert_allclose(norm_stats["state"]["mean"], np.full(14, 1.0))
-    np.testing.assert_allclose(norm_stats["actions"]["mean"], np.full(14, 2.0))
+    # pi05_rmbench applies AlohaInputs(adapt_to_pi=True) (flips joints 1,2,8,9)
+    # and DeltaActions on joints (2.0 - 1.0 = 1.0; flipped joints: -2.0 - -1.0 = -1.0),
+    # while excluding the 5 val episodes (state=1000, action=2000).
+    state_mean = np.asarray(norm_stats["state"]["mean"])
+    actions_mean = np.asarray(norm_stats["actions"]["mean"])
+    assert state_mean.shape == (14,) and actions_mean.shape == (14,)
+    np.testing.assert_allclose(state_mean[[0, 1, 2, 7, 8, 9]], [1, -1, -1, 1, -1, -1])
+    np.testing.assert_allclose(actions_mean[[0, 1, 2, 7, 8, 9]], [1, -1, -1, 1, -1, -1])
 
     # 3. val_episodes_per_task=0, config_name forwarding, and image_format="png".
     bgr_jpeg = _encode_image((10, 20, 200), "JPEG", quality=100)
@@ -9607,14 +9622,21 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
         small_root,
         out_all_train,
         val_episodes_per_task=0,
-        config_name="custom_rmbench",
+        config_name="pi0_aloha_robotwin",
         image_format="png",
     )
     all_train_parquets = sorted(
         (out_all_train / "train/data/chunk-000").glob("*.parquet")
     )
     assert len(all_train_parquets) == 2 and not (out_all_train / "val").exists()
-    assert requested_configs[-1] == "custom_rmbench"
+    # pi0_aloha_robotwin uses adapt_to_pi=False, so joints 1,2,8,9 are not sign-flipped.
+    robotwin_stats = json.loads((out_all_train / "norm_stats.json").read_text())[
+        "norm_stats"
+    ]
+    np.testing.assert_allclose(
+        np.asarray(robotwin_stats["state"]["mean"])[[0, 1, 2, 7, 8, 9]],
+        [1, 1, 1, 1, 1, 1],
+    )
     png_cell = (
         pq.read_table(all_train_parquets[0])
         .column("observation.images.cam_high")[0]

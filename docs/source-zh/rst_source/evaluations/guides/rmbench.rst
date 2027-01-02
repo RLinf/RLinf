@@ -41,7 +41,7 @@ RMBench 评测
    .. tab-item:: NVIDIA CUDA
       :sync: cuda
 
-      这里使用两套虚拟环境：``.venv`` 运行 OpenPI 推理，``.rmbench-venv`` 隔离通过 ``env.eval.init_params.sim_python`` 启动的 SAPIEN/CuRobo 模拟器进程并用于下载仿真资产。
+      这里使用两套虚拟环境：``.venv`` 运行 OpenPI 推理，``.rmbench-venv`` 隔离通过 ``env.eval.python`` 启动的 SAPIEN/CuRobo 模拟器服务并用于下载仿真资产。
 
       **1. 安装模拟器**
 
@@ -69,7 +69,7 @@ RMBench 评测
 
          rlinf eval --venv .venv rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
-           env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
+           env.eval.python="$PWD/.rmbench-venv/bin/python" \
            rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
            rollout.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
@@ -135,7 +135,7 @@ RMBench 评测
    * - ``rlinf install`` 编译 CuRobo 报错
      - 确认主机具备 NVIDIA GPU 与版本匹配的 CUDA Toolkit（``nvcc``\ ），再在 ``.rmbench-venv`` 中安装。
    * - 提示资产缺失或 Python 路径错误
-     - 运行 ``_download_assets.sh`` 后，传入 ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` 与 ``env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python"``。
+     - 运行 ``_download_assets.sh`` 后，传入 ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` 与 ``env.eval.python="$PWD/.rmbench-venv/bin/python"``。
    * - ``max_steps_per_rollout_epoch`` 启动报错，或长任务在 250 步被截断
      - 按上方对照表将 ``env.eval.max_episode_steps`` 从默认的 ``250`` 改为目标任务上限，并将 ``env.eval.max_steps_per_rollout_epoch`` 设为对应的 32 的倍数。
    * - 并行环境数或 reset 参数校验失败

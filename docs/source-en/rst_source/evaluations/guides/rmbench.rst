@@ -41,7 +41,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
    .. tab-item:: NVIDIA CUDA
       :sync: cuda
 
-      RLinf uses two virtual environments here: ``.venv`` runs OpenPI inference, while ``.rmbench-venv`` isolates the SAPIEN/CuRobo simulator worker launched through ``env.eval.init_params.sim_python`` and downloads the simulator assets.
+      RLinf uses two virtual environments here: ``.venv`` runs OpenPI inference, while ``.rmbench-venv`` isolates the SAPIEN/CuRobo simulator server launched through ``env.eval.python`` and downloads the simulator assets.
 
       **1. Install the Simulator**
 
@@ -69,7 +69,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
          rlinf eval --venv .venv rmbench_openpi_pi05_eval \
            env.eval.init_params.rmbench_path="$PWD/RMBench" \
-           env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python" \
+           env.eval.python="$PWD/.rmbench-venv/bin/python" \
            rollout.model.model_path="$PWD/logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>" \
            rollout.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
@@ -135,7 +135,7 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - CuRobo CUDA build fails during ``rlinf install``
      - Verify an NVIDIA GPU and matching CUDA toolkit (``nvcc``) are available before building ``.rmbench-venv``.
    * - Missing assets or wrong Python interpreter
-     - Pass ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` and ``env.eval.init_params.sim_python="$PWD/.rmbench-venv/bin/python"`` after running ``_download_assets.sh``.
+     - Pass ``env.eval.init_params.rmbench_path="$PWD/RMBench"`` and ``env.eval.python="$PWD/.rmbench-venv/bin/python"`` after running ``_download_assets.sh``.
    * - Startup error on ``max_steps_per_rollout_epoch`` or longer tasks stopping at 250 steps
      - Set ``env.eval.max_episode_steps`` to the task's limit in the table above (instead of the default ``250``) and set ``env.eval.max_steps_per_rollout_epoch`` to the rounded multiple of 32.
    * - Validation error on parallel envs or reset flags

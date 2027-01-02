@@ -867,6 +867,55 @@ def test_load_activate_env_preserves_caller_pythonpath_precedence(tmp_path):
     assert loaded["CUSTOM_VENV_FLAG"] == "from_activate"
 
 
+def test_load_activate_env_strips_previous_venv_ld_library_path(tmp_path):
+    old_venv = tmp_path / "openpi_venv"
+    new_venv = tmp_path / "rmbench_venv"
+    (old_venv / "bin").mkdir(parents=True)
+    (new_venv / "bin").mkdir(parents=True)
+    old_cudnn = old_venv / "lib" / "python3.11" / "site-packages" / "nvidia" / "cudnn"
+    old_lib64 = old_venv / "lib64"
+    sibling_venv_lib = tmp_path / "openpi_venv_other" / "lib"
+    new_lib = new_venv / "lib"
+    system_lib = Path("/usr/local/cuda/lib64")
+    (new_venv / "bin" / "activate").write_text(
+        f'export LD_LIBRARY_PATH="{new_lib}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"\n',
+        encoding="utf-8",
+    )
+
+    loaded = VenvResolver.load_activate_env(
+        new_venv,
+        {
+            "VIRTUAL_ENV": str(old_venv),
+            "PATH": os.pathsep.join(
+                [str(old_venv / "bin"), os.environ.get("PATH", "/usr/bin:/bin")]
+            ),
+            "LD_LIBRARY_PATH": os.pathsep.join(
+                [str(old_cudnn), str(old_lib64), str(sibling_venv_lib), str(system_lib)]
+            ),
+        },
+    )
+    assert loaded["LD_LIBRARY_PATH"].split(os.pathsep) == [
+        str(new_lib),
+        str(sibling_venv_lib),
+        str(system_lib),
+    ]
+    assert str(old_venv / "bin") not in loaded["PATH"].split(os.pathsep)
+
+    # Pop LD_LIBRARY_PATH when every inherited entry came from the previous venv.
+    bare_venv = tmp_path / "bare_venv"
+    (bare_venv / "bin").mkdir(parents=True)
+    (bare_venv / "bin" / "activate").write_text("", encoding="utf-8")
+    bare_loaded = VenvResolver.load_activate_env(
+        bare_venv,
+        {
+            "VIRTUAL_ENV": str(old_venv),
+            "PATH": "/usr/bin:/bin",
+            "LD_LIBRARY_PATH": os.pathsep.join([str(old_cudnn), str(old_lib64)]),
+        },
+    )
+    assert "LD_LIBRARY_PATH" not in bare_loaded
+
+
 def test_build_env_adds_robot_mocks_pythonpath_only_when_enabled():
     spec = CATALOG.resolve(
         "tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml",

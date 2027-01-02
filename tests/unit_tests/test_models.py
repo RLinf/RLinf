@@ -13964,13 +13964,60 @@ def test_openpi_builtin_transforms_configs_and_download(tmp_path, monkeypatch):
             == "open drawer"
         )
 
-    # Lazy sentencepiece import: missing sentencepiece only fails on instantiation.
+    # Lazy sentencepiece import & model download: instantiation and data-config
+    # creation stay I/O-free, and the tokenizer loads once on first tokenize().
     from rlinf.models.embodiment.openpi.transforms import tokenizer as rlinf_tokenizer
 
     with monkeypatch.context() as mp:
+        empty_cache = tmp_path / "empty_openpi_cache"
+        mp.setenv("OPENPI_DATA_HOME", str(empty_cache))
         mp.setitem(sys.modules, "sentencepiece", None)
+        mp.setitem(sys.modules, "gcsfs", None)
+        download_calls: list[str] = []
+
+        def _fail_download(url: str, **kwargs):
+            download_calls.append(url)
+            raise AssertionError(f"Unexpected download during init: {url}")
+
+        mp.setattr(rlinf_download, "maybe_download", _fail_download)
+        lazy_tok = rlinf_tokenizer.PaligemmaTokenizer(max_len=48)
+        rmbench_cfg = get_openpi_config("pi05_rmbench")
+        rmbench_data_cfg = rmbench_cfg.data.create(
+            tmp_path / "missing_assets", rmbench_cfg.model
+        )
+        assert rmbench_data_cfg.data_transforms.inputs and not download_calls
         with pytest.raises(ImportError, match="openpi.txt"):
-            rlinf_tokenizer.PaligemmaTokenizer(max_len=48)
+            lazy_tok.tokenize("open drawer")
+
+    with monkeypatch.context() as mp:
+        fake_model_file = tmp_path / "fake_paligemma.model"
+        fake_model_file.write_bytes(b"proto")
+        load_calls: list[str] = []
+
+        class _FakeSPProcessor:
+            def __init__(self, *, model_proto: bytes):
+                assert model_proto == b"proto"
+
+            def encode(self, text: str, add_bos: bool = False) -> list[int]:
+                return ([1] if add_bos else []) + [len(text)]
+
+        from types import ModuleType
+
+        fake_sp = ModuleType("sentencepiece")
+        fake_sp.SentencePieceProcessor = _FakeSPProcessor
+        mp.setitem(sys.modules, "sentencepiece", fake_sp)
+        mp.setattr(
+            rlinf_download,
+            "maybe_download",
+            lambda url, **kwargs: (load_calls.append(url) or fake_model_file),
+        )
+        cached_tok = rlinf_tokenizer.PaligemmaTokenizer(max_len=4)
+        assert load_calls == []
+        tokens1, mask1 = cached_tok.tokenize("open")
+        tokens2, mask2 = cached_tok.tokenize("close")
+        assert len(load_calls) == 1
+        assert tokens1.shape == (4,) and mask1.sum() == 3
+        assert tokens2.shape == (4,) and mask2.sum() == 3
 
     # Registry & pipeline split (with stubbed tokenizer so fresh CI needs no GCS/cache)
     _stub_openpi_tokenizer(monkeypatch)
