@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import contextvars
 import copy
-import json
 import time
 import weakref
 from collections.abc import Mapping, Sequence
@@ -662,7 +661,7 @@ class AgentLoopWorker(Worker):
         return await output_channel.get(session_id, async_op=True).async_wait()
 
     async def tool_call(self, tool_request: ToolRequest) -> ToolResponse:
-        """Execute a tool call (search or access)."""
+        """Return the text and any images produced by one tool call."""
         tool_name, tool_args = tool_request.name, tool_request.arguments
         tool_channel_info = self.tool_channel_info_map[self.tool_name_map[tool_name]]
         channel_response = await self.state_less_tool_call_with_channel(
@@ -672,12 +671,7 @@ class AgentLoopWorker(Worker):
             tool_args,
         )
 
-        # No failure in this demo
-        if isinstance(channel_response.result, (list, dict)):
-            result_text = json.dumps(channel_response.result)
-        else:
-            result_text = str(channel_response.result)
-        return ToolResponse(text=result_text)
+        return channel_response.to_tool_response()
 
     def print_agent_outputs(
         self,
