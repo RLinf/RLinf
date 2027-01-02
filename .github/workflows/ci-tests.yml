@@ -933,6 +933,7 @@ jobs:
               - 'examples/sft/config/rmbench_sft_openpi_pi05.yaml'
               - 'examples/embodiment/config/env/maniskill_peg_preinsert.yaml'
               - 'examples/sft/config/maniskill_peg_preinsert_eef_sft_openpi_pi05.yaml'
+              - 'rlinf/workers/rollout/vllm_omni/**'
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
@@ -1039,6 +1040,7 @@ jobs:
               - 'toolkits/rmbench/**'
               - 'rlinf/envs/robot_use/**'
               - 'rlinf/envs/sim/rmbench/**'
+              - 'rlinf/workers/rollout/vllm_omni/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

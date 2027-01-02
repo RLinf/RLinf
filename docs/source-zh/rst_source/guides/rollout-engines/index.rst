@@ -30,6 +30,12 @@ Rollout 后端与服务
 
       使用 PhyAI 加速 LIBERO 上 π₀.₅ 的 policy 推理，支持 PPO 训练和独立 HTTP 服务评测。
 
+   .. grid-item-card:: vLLM-Omni 具身推理后端
+      :link: vllm_omni
+      :link-type: doc
+
+      对接外部 vLLM-Omni 推理服务，加速 OpenPI π₀.₅ PPO 训练与独立评测。
+
    .. grid-item-card:: ApxInf 具身评测后端
       :link: ../apxinf
       :link-type: doc
@@ -43,4 +49,5 @@ Rollout 后端与服务
    SGLang 服务与路由 <../sglang_server>
    异步 HTTP 推理客户端 <../inference_http_client>
    PhyAI 具身推理后端 <phyai>
+   vLLM-Omni 具身推理后端 <vllm_omni>
    ApxInf 具身评测后端 <../apxinf>
