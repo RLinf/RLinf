@@ -1,7 +1,7 @@
 Rollout 后端与服务
 ==================
 
-需要切换或调优推理引擎时查阅本组指南：管理 SGLang 与 vLLM 版本、部署 SGLang 推理服务、通过 HTTP 客户端接入外部推理，或用 PhyAI / ApxInf 加速具身 VLA 策略 Rollout。
+需要切换或调优推理引擎时查阅本组指南：管理 SGLang 与 vLLM 版本、部署 SGLang 推理服务、以 HTTP 客户端接入外部推理，或用 PhyAI、DuoRT、ApxInf 加速具身 VLA policy rollout。
 
 .. grid:: 1 2 3 3
    :gutter: 2
@@ -30,6 +30,12 @@ Rollout 后端与服务
 
       使用 PhyAI 加速 LIBERO 上 π₀.₅ 的 policy 推理，支持 PPO 训练和独立 HTTP 服务评测。
 
+   .. grid-item-card:: DuoRT 具身推理后端
+      :link: duort
+      :link-type: doc
+
+      使用 DuoRT 双系统 CUDA Graph 引擎加速具身 VLA rollout，支持原位权重热更新的 PPO 训练与异步 RTC 评测。
+
    .. grid-item-card:: ApxInf 具身评测后端
       :link: ../apxinf
       :link-type: doc
@@ -43,4 +49,5 @@ Rollout 后端与服务
    SGLang 服务与路由 <../sglang_server>
    异步 HTTP 推理客户端 <../inference_http_client>
    PhyAI 具身推理后端 <phyai>
+   DuoRT 具身推理后端 <duort>
    ApxInf 具身评测后端 <../apxinf>

@@ -432,6 +432,11 @@ jobs:
               - 'requirements/agentic/phyai_*.txt'
               - 'tests/e2e_tests/embodied/*phyai*'
               - 'tests/e2e_tests/evaluations/*phyai*'
+            embodied_duort: &embodied_duort
+              - 'rlinf/workers/rollout/duort/**'
+              - 'examples/embodiment/config/*duort*'
+              - 'examples/embodiment/config/hybrid_engines/duort.yaml'
+              - 'tests/e2e_tests/embodied/*duort*'
             embodied_openvla: &embodied_openvla
               - 'rlinf/models/embodiment/openvla/**'
               - 'rlinf/models/embodiment/openvla_oft/**'
@@ -524,6 +529,7 @@ jobs:
               - *embodied_openpi
               - *embodied_rlt
               - *embodied_phyai
+              - *embodied_duort
               - *embodied_openvla
               - *embodied_gr00t
               - *embodied_dexbotic
@@ -1173,6 +1179,7 @@ jobs:
           EMBODIED_OPENPI: ${{ steps.filter.outputs.embodied_openpi }}
           EMBODIED_RLT: ${{ steps.filter.outputs.embodied_rlt }}
           EMBODIED_PHYAI: ${{ steps.filter.outputs.embodied_phyai }}
+          EMBODIED_DUORT: ${{ steps.filter.outputs.embodied_duort }}
           EMBODIED_OPENVLA: ${{ steps.filter.outputs.embodied_openvla }}
           EMBODIED_GR00T: ${{ steps.filter.outputs.embodied_gr00t }}
           EMBODIED_DEXBOTIC: ${{ steps.filter.outputs.embodied_dexbotic }}
@@ -1296,6 +1303,7 @@ jobs:
                   "openpi": flag("EMBODIED_OPENPI"),
                   "rlt": flag("EMBODIED_RLT"),
                   "phyai": flag("EMBODIED_PHYAI"),
+                  "duort": flag("EMBODIED_DUORT"),
                   "openvla": flag("EMBODIED_OPENVLA"),
                   "gr00t": flag("EMBODIED_GR00T"),
                   "dexbotic": flag("EMBODIED_DEXBOTIC"),

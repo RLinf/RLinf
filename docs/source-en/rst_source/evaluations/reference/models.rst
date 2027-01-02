@@ -53,7 +53,7 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
 Rollout Backends
 ----------------
 
-Evaluation supports four rollout backends selected by ``rollout.rollout_backend``:
+Evaluation supports five rollout backends selected by ``rollout.rollout_backend``:
 
 .. list-table::
    :header-rows: 1
@@ -69,6 +69,8 @@ Evaluation supports four rollout backends selected by ``rollout.rollout_backend`
      - In-process Rust/CUDA inference backend for low-latency OpenPI π₀.₅ evaluation (``libero_10_apxinf_pi05_eval``; see :doc:`../../guides/apxinf`).
    * - ``phyai``
      - Accelerated PhyAI rollout engine for OpenPI π₀.₅ on LIBERO (install with ``--engine phyai``; see :doc:`../../guides/rollout-engines/phyai`).
+   * - ``duort``
+     - In-process CUDA-Graph rollout backend for OpenPI π₀.₅ synchronous and asynchronous RTC evaluation (install with ``--engine duort``; see :doc:`../../guides/rollout-engines/duort`).
 
 Model Path
 ----------
