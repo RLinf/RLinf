@@ -262,6 +262,10 @@ class EnvWorker(Worker):
         self._trajectory_step = global_step
 
     def init_worker(self):
+        self._setup_envs()
+        self._init_env()
+
+    def _setup_envs(self) -> None:
         # This is a barrier to ensure all envs' initial setup upon import is done
         # Essential for RealWorld env to ensure initial ROS node setup is done
         self.broadcast(
@@ -306,8 +310,6 @@ class EnvWorker(Worker):
                     for _ in range(self.stage_num)
                 ]
                 self.history_lengths = [{} for _ in range(self.stage_num)]
-
-        self._init_env()
 
     def update_env_cfg(self):
         for assignment in (self.train_assignment, self.eval_assignment):

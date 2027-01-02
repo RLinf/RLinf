@@ -2066,6 +2066,12 @@ def test_realworld_collect_eval_and_external_async_routing():
     assert so101_eval.entry_script == REPO_ROOT / "evaluations/eval_embodied_agent.py"
     assert so101_eval.env_profile == "embodied_real"
 
+    arx5_train = CATALOG.resolve(
+        "realworld_dual_arx5_dagger_openpi", RecipeMode.TRAIN, use_async=True
+    )
+    assert arx5_train.entry_script == REPO_ROOT / "examples/embodiment/train_async.py"
+    assert arx5_train.env_profile == "embodied_real"
+
     # external embodied YAML with 'async' in filename stays on train_embodied_agent.py
     # unless --async is passed explicitly.
     musa_yaml = (

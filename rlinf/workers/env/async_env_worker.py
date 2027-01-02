@@ -24,9 +24,41 @@ class AsyncEnvWorker(EnvWorker):
     def __init__(self, cfg: DictConfig):
         super().__init__(cfg)
         self._interact_task: asyncio.Task = None
+        self._initial_reset: asyncio.Future[None] | None = None
         assert not (self.train_enable_offload or self.eval_enable_offload), (
             "Offload not supported in AsyncEnvWorker"
         )
+
+    async def init_worker(self) -> None:
+        """Keep shutdown reachable while the first DAgger reset waits for the operator."""
+        self._setup_envs()
+        if not (
+            self.enable_online_lerobot
+            and self.train_assignment.cfg.auto_reset
+            and all("request_stop" in env.methods for env in self.env_list)
+        ):
+            self._init_env()
+            return
+
+        self._initial_reset = asyncio.get_running_loop().run_in_executor(
+            None, self._init_env
+        )
+        try:
+            await asyncio.shield(self._initial_reset)
+        except KeyboardInterrupt:
+            if not self.should_stop:
+                raise
+
+    async def _shutdown(self, unregister: bool = True) -> None:
+        reset = self._initial_reset
+        try:
+            if reset is not None and not reset.done():
+                self.should_stop = True
+                for env in self.env_list:
+                    await asyncio.to_thread(env.request_stop)
+                await asyncio.wait([reset])
+        finally:
+            super()._shutdown(unregister=unregister)
 
     @Worker.timer("interact")
     async def interact(
