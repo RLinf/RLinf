@@ -10462,6 +10462,118 @@ def test_normalize_rollout_result_to_dynamic():
     assert empty_batch["rewards"].numel() == 0
 
 
+def test_dense_tail_to_token_rows_dtypes_padding_and_disjoint_rows():
+    from rlinf.utils.actor_batch_ops import _dense_tail_to_token_rows
+
+    assert _dense_tail_to_token_rows(None, [2], [3]) is None
+    assert _dense_tail_to_token_rows(torch.ones(0), [], []) == []
+
+    # 2D dense tensor with short-tail zero padding, truncation, empty row, and multiple dtypes.
+    base_2d = torch.tensor(
+        [
+            [1.5, -2.0],
+            [0.25, 0.5],
+            [3.0, 99.0],
+        ],
+        dtype=torch.float32,
+    )
+    for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+        rows = _dense_tail_to_token_rows(
+            base_2d.to(dtype),
+            prompt_lengths=[2, 0, 1],
+            response_lengths=[5, 0, 1],
+        )
+        assert rows is not None and len(rows) == 3
+        assert all(r.is_contiguous() and r.dtype == dtype for r in rows)
+        torch.testing.assert_close(
+            rows[0],
+            torch.tensor([0.0, 0.0, 1.5, -2.0, 0.0, 0.0, 0.0], dtype=dtype),
+            atol=0,
+            rtol=0,
+        )
+        assert rows[1].numel() == 0
+        torch.testing.assert_close(
+            rows[2],
+            torch.tensor([0.0, 3.0], dtype=dtype),
+            atol=0,
+            rtol=0,
+        )
+
+    # Mutating one row must not mutate any other row sharing the flat backing buffer.
+    rows_f32 = _dense_tail_to_token_rows(
+        base_2d, prompt_lengths=[2, 0, 1], response_lengths=[5, 0, 1]
+    )
+    rows_f32[0].fill_(-7.0)
+    torch.testing.assert_close(
+        rows_f32[2], torch.tensor([0.0, 3.0]), atol=0, rtol=0
+    )
+
+    # 1D tensor, bfloat16 1D tensor, and Python list inputs including zero-length rows.
+    v1d = torch.tensor([0.0, -1.25, 3.5], dtype=torch.float32)
+    rows_1d = _dense_tail_to_token_rows(v1d, [1, 2, 0], [2, 0, 2])
+    torch.testing.assert_close(
+        rows_1d[0], torch.tensor([0.0, 0.0, 0.0]), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        rows_1d[1], torch.tensor([0.0, 0.0]), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        rows_1d[2], torch.tensor([3.5, 3.5]), atol=0, rtol=0
+    )
+    rows_bf16 = _dense_tail_to_token_rows(v1d.to(torch.bfloat16), [1, 0], [2, 2])
+    torch.testing.assert_close(
+        rows_bf16[0],
+        torch.tensor([0.0, 0.0, 0.0], dtype=torch.bfloat16),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        rows_bf16[1],
+        torch.tensor([-1.25, -1.25], dtype=torch.bfloat16),
+        atol=0,
+        rtol=0,
+    )
+    rows_list = _dense_tail_to_token_rows([0.0, 2], [1, 0], [3, 2])
+    torch.testing.assert_close(
+        rows_list[0], torch.tensor([0.0, 0.0, 0.0, 0.0]), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        rows_list[1], torch.tensor([2.0, 2.0]), atol=0, rtol=0
+    )
+
+
+def test_normalize_rollout_result_to_dynamic_tensor_fields_and_padding():
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.utils.actor_batch_ops import normalize_rollout_result_to_dynamic
+
+    result = RolloutResult(
+        num_sequence=2,
+        group_size=2,
+        prompt_lengths=[2, 1],
+        prompt_ids=[torch.tensor([10, 11]), [20]],
+        response_lengths=[4, 2],
+        response_ids=[torch.tensor([12, 13]), [21, 22]],
+        is_end=[True, True],
+        rewards=torch.tensor([1.0, 0.0]),
+        response_mask=[
+            torch.tensor([True, False], dtype=torch.bool),
+            [0],
+        ],
+        rollout_logprobs=[
+            torch.tensor([-0.1, -0.2], dtype=torch.float32),
+            [-0.5],
+        ],
+    )
+    dynamic = normalize_rollout_result_to_dynamic(result)
+    assert dynamic.input_ids == [[10, 11, 12, 13], [20, 21, 22]]
+    assert dynamic.response_mask == [
+        [False, False, True, False, False, False],
+        [False, False, False],
+    ]
+    expected_lp0 = torch.tensor([-0.1, -0.2], dtype=torch.float32).tolist() + [0.0, 0.0]
+    assert dynamic.rollout_logprobs == [expected_lp0, [-0.5, 0.0]]
+
+
 def test_pack_traj_batch_single_row_short_circuit():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
