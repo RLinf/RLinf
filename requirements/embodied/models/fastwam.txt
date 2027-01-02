@@ -1,5 +1,5 @@
 # FastWAM runtime dependencies from upstream commit
-# 45d8e1458921d83f8ad6cf9ce993d371208dabd0. Torch, torchvision and torchcodec
+# e8d8c3a5d579f3aa1e7588aad2505c5d012f205e. Torch, torchvision and torchcodec
 # are omitted so requirements/install.sh keeps RLinf's platform stack.
 accelerate==1.12.0
 av==16.0.1

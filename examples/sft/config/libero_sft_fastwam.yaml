@@ -55,6 +55,9 @@ actor:
 
   model:
     model_type: "fastwam"
+    # Hide the frozen VAE encode behind DiT compute on a side stream.
+    encode_overlap: true
+    encode_prefetch_factor: 4
 
   optim:
     lr: 1.0e-4
@@ -75,6 +78,9 @@ actor:
     # Root-only sharding supports MoT's direct access to expert blocks.
     wrap_policy:
       no_split_names: ["__none__"]
+    # Keep the frozen VAE replicated so the encode-overlap side stream reads
+    # it without collecting DTensor shards.
+    ignored_module_classes: ["WanVideoVAE38"]
     use_orig_params: True
     # Match the upstream disabled checkpointing path.
     gradient_checkpointing: False

@@ -9,6 +9,13 @@ dataset_stats_path: /path/to/fastwam/libero_uncond_2cam224_dataset_stats.json
 # Train only the MoT experts and proprio encoder.
 freeze_non_dit: true
 
+# Overlap the VAE encode of upcoming batches with DiT compute on a dedicated
+# stream (see rlinf/workers/sft/encode_overlap.py). Requires the encoder's
+# module class to stay replicated via actor.fsdp_config.ignored_module_classes.
+encode_overlap: false
+# Encoded batches buffered ahead when encode_overlap is enabled.
+encode_prefetch_factor: 4
+
 fastwam:
   config_dir: null
   config_name: sim_libero
