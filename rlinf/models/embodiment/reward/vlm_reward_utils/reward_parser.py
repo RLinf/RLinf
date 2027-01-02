@@ -15,28 +15,43 @@
 import json
 import logging
 import re
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import torch
 
+from rlinf.utils.registry import LazyClassRegistry
+
 logger = logging.getLogger(__name__)
 
-REWARD_PARSER_REGISTRY: dict[str, type] = {}
+_ClsT = TypeVar("_ClsT", bound=type)
+
+REWARD_PARSER_REGISTRY: LazyClassRegistry[Any] = LazyClassRegistry(
+    kind="RewardParser", case_insensitive=True
+)
 
 
-def register_reward_parser(name: str):
-    def decorator(cls: type):
-        REWARD_PARSER_REGISTRY[name.lower()] = cls
-        return cls
+def register_reward_parser(
+    name: str, *, force: bool = False
+) -> Callable[[_ClsT], _ClsT]:
+    """Register a VLM reward output parser class under ``name``.
 
-    return decorator
+    Args:
+        name: Case-insensitive name selected by ``reward.model.reward_parser_name``.
+        force: Replace an existing registration when ``True``.
+
+    Returns:
+        Class decorator registering the decorated class.
+    """
+    return REWARD_PARSER_REGISTRY.decorator(name, force=force)
 
 
 def get_reward_parser(name: str) -> type:
-    name_lower = name.lower()
-    if name_lower not in REWARD_PARSER_REGISTRY:
-        raise ValueError(f"RewardParser '{name}' not registered")
-    return REWARD_PARSER_REGISTRY[name_lower]
+    """Resolve a registered VLM reward output parser class by name.
+
+    Loads ``RLINF_EXT_MODULE`` automatically on lookup when configured.
+    """
+    return REWARD_PARSER_REGISTRY.resolve(name)
 
 
 @register_reward_parser("base_reward_parser")

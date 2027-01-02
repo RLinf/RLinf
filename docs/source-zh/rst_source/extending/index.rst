@@ -62,7 +62,7 @@
      - ``register_reward``
      - :doc:`基于规则的 Reward <rule_reward>`
    * - 训练或自定义基于模型的具身 Reward
-     - ``BaseRewardModel`` 与 ``reward.use_reward_model``
+     - ``register_reward_model`` 与 ``BaseRewardModel``
      - :doc:`基于模型的 Reward <reward_model>`
    * - 新增 Advantage 或 Policy Loss
      - ``@register_advantage`` / ``@register_policy_loss``
@@ -70,7 +70,7 @@
 
 .. tip::
 
-   **无需 fork 主仓库：** 可以在独立仓库中注册自定义 Env、沙箱、模型、Advantage、Policy Loss、基于规则的 Reward 或工具调用解析器，只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`新增 Env <new_env>` 与 :doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions`\ ）。
+   **无需 fork 主仓库：** 可以在独立仓库中注册自定义 Env、沙箱、模型、Advantage、Policy Loss、基于规则的 Reward、Reward Model 或工具调用解析器，只需暴露 ``register()`` 函数并在启动前导出 ``RLINF_EXT_MODULE=<your_pkg.module>``\ （完整示例见 :doc:`新增 Env <new_env>`、:doc:`具身 RL 模型（FSDP） <new_model_fsdp>` 中的 :ref:`out-of-tree-extensions`，以及 :doc:`基于模型的 Reward <reward_model>` 与 :doc:`基于规则的 Reward <rule_reward>` 的 Out-of-Tree 页签）。
 
 按组件类别进入
 --------------
