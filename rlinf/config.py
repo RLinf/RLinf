@@ -110,6 +110,7 @@ SupportedModel.PSI0 = SupportedModel.register("psi0", force=True)
 SupportedModel.PI0_FAST = SupportedModel.register("pi0_fast", force=True)
 SupportedModel.STARVLA = SupportedModel.register("starvla", force=True)
 SupportedModel.MLP_POLICY = SupportedModel.register("mlp_policy", force=True)
+SupportedModel.QAM_POLICY = SupportedModel.register("qam_policy", force=True)
 SupportedModel.RLT_MLP_POLICY = SupportedModel.register("rlt_mlp_policy", force=True)
 SupportedModel.RLT_TD3_MLP_POLICY = SupportedModel.register(
     "rlt_td3_mlp_policy", force=True
@@ -1880,15 +1881,21 @@ def validate_env_training_cfg(
 
 
 def validate_eval_env_cfg(
-    cfg: DictConfig, env_world_size: int, stage_num: int, num_action_chunks: int
+    cfg: DictConfig,
+    env_world_size: int,
+    stage_num: int,
+    num_action_chunks: int,
+    *,
+    rollout_world_size: int,
 ) -> int:
-    """Resolve ``env.eval`` and check its env counts and horizons.
+    """Resolve ``env.eval`` and validate evaluation topology and horizons.
 
     Args:
         cfg: The run configuration.
         env_world_size: Number of env workers.
         stage_num: ``rollout.pipeline_stage_num``.
         num_action_chunks: Action chunks the policy emits per step.
+        rollout_world_size: Number of rollout workers.
 
     Returns:
         The number of eval envs each env worker runs per pipeline stage.
@@ -1918,6 +1925,29 @@ def validate_eval_env_cfg(
             f"actor.model.num_action_chunks ({num_action_chunks}), got "
             f"{eval_env_cfg.max_steps_per_rollout_epoch}."
         )
+        with open_dict(eval_env_cfg):
+            eval_env_cfg.early_stop_on_done = bool(
+                eval_env_cfg.get("early_stop_on_done", False)
+            )
+        if eval_env_cfg.early_stop_on_done:
+            assert not eval_env_cfg.auto_reset, (
+                f"{env_path}.early_stop_on_done requires {env_path}.auto_reset=false: "
+                "each eval rollout epoch is one episode."
+            )
+            assert stage_num == 1, (
+                f"{env_path}.early_stop_on_done requires rollout.pipeline_stage_num=1."
+            )
+            assert eval_envs_per_stage == 1, (
+                f"{env_path}.early_stop_on_done requires one eval env per worker "
+                f"(got {eval_envs_per_stage})."
+            )
+            assert rollout_world_size == env_world_size, (
+                f"{env_path}.early_stop_on_done requires equal env and rollout "
+                "worker counts."
+            )
+            assert not cfg.runner.get("enable_decoupled_mode", False), (
+                f"{env_path}.early_stop_on_done does not support decoupled mode."
+            )
     return eval_envs_per_stage
 
 
@@ -2461,9 +2491,6 @@ def validate_embodied_cfg(cfg):
             )
             for eval_env_cfg in EnvLayout.env_cfgs(cfg.env.eval, "env.eval").values():
                 eval_env_cfg.group_size = eval_env_cfg.get("group_size", 1)
-                eval_env_cfg.early_stop_on_done = bool(
-                    eval_env_cfg.get("early_stop_on_done", False)
-                )
         for mode, legacy_key in (
             ("train", "rollout_epoch"),
             ("eval", "eval_rollout_epoch"),
@@ -2785,32 +2812,13 @@ def validate_embodied_cfg(cfg):
             "runner.only_eval=True, or "
             "runner.task_type=embodied_eval."
         )
-        eval_envs_per_stage = validate_eval_env_cfg(
-            cfg, env_world_size, stage_num, model_cfg.num_action_chunks
+        validate_eval_env_cfg(
+            cfg,
+            env_world_size,
+            stage_num,
+            model_cfg.num_action_chunks,
+            rollout_world_size=component_placement.get_world_size("rollout"),
         )
-        for env_path, eval_env_cfg in EnvLayout.env_cfgs(
-            cfg.env.eval, "env.eval"
-        ).items():
-            if not eval_env_cfg.early_stop_on_done:
-                continue
-            assert not eval_env_cfg.auto_reset, (
-                f"{env_path}.early_stop_on_done requires {env_path}.auto_reset=false: "
-                "each eval rollout epoch is one episode."
-            )
-            assert stage_num == 1, (
-                f"{env_path}.early_stop_on_done requires rollout.pipeline_stage_num=1."
-            )
-            assert eval_envs_per_stage == 1, (
-                f"{env_path}.early_stop_on_done requires one eval env per worker "
-                f"(got {eval_envs_per_stage})."
-            )
-            assert component_placement.get_world_size("rollout") == env_world_size, (
-                f"{env_path}.early_stop_on_done requires equal env and rollout "
-                "worker counts."
-            )
-            assert not cfg.runner.get("enable_decoupled_mode", False), (
-                f"{env_path}.early_stop_on_done does not support decoupled mode."
-            )
 
     if not only_eval and algorithm_cfg.get("loss_type") != "embodied_refl":
         resolve_env_mode_cfg(cfg.env.train, "env.train", env_world_size)
@@ -3282,8 +3290,8 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     assert runner_local_update_steps_int > 0, (
         "runner.local_update_steps must be > 0 for offline training"
     )
-    assert runner_max_steps_int >= 0, (
-        f"runner.max_steps must be >= 0, got {runner_max_steps_int}"
+    assert runner_max_steps_int >= -1, (
+        f"runner.max_steps must be -1 or non-negative, got {runner_max_steps_int}"
     )
     assert actor_global_int >= actor_micro_int, (
         "actor.global_batch_size must be >= actor.micro_batch_size for offline training"
@@ -3291,6 +3299,8 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
 
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
+        if runner_max_steps_int == -1:
+            cfg.runner.max_steps = int(cfg.runner.max_epochs)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     if _parse_rollout_match_actor_precision(cfg):
         raw_model_type = OmegaConf.select(
@@ -3318,7 +3328,11 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         stage_num = cfg.rollout.pipeline_stage_num
         env_world_size = component_placement.get_world_size("env")
         validate_eval_env_cfg(
-            cfg, env_world_size, stage_num, cfg.actor.model.num_action_chunks
+            cfg,
+            env_world_size,
+            stage_num,
+            cfg.actor.model.num_action_chunks,
+            rollout_world_size=component_placement.get_world_size("rollout"),
         )
     return cfg
 
@@ -5373,7 +5387,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
     )
-
     if cfg.actor.training_backend == "megatron":
         cfg.actor = validate_megatron_cfg(cfg.actor)
         cfg.actor = validate_model_cfg_by_hf_config(

@@ -46,6 +46,12 @@ RL 算法示例
 
       在 LIBERO 上利用 teacher logprob 对 student on-policy 动作 token 做蒸馏。
 
+   .. grid-item-card:: QAM (OGBench)
+      :link: embodied/qam_ogbench
+      :link-type: doc
+
+      在 OGBench 上离线训练流策略。
+
    .. grid-item-card:: RECAP
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/recap.png
       :img-alt: RECAP 概览
@@ -95,6 +101,7 @@ RL 算法示例
    FlexRLT <embodied/flexrlt>
    IQL (D4RL) <embodied/iql_d4rl>
    OPD <embodied/opd>
+   QAM (OGBench) <embodied/qam_ogbench>
    RECAP <embodied/recap>
    RL Token <embodied/rlt>
    SAC-Flow <embodied/sac_flow>

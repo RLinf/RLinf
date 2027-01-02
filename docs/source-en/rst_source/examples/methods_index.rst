@@ -46,6 +46,12 @@ Pick this section when choosing a training method rather than a benchmark or mod
 
       Distill OpenVLA-OFT on LIBERO using teacher log-probabilities over on-policy student action tokens.
 
+   .. grid-item-card:: QAM (OGBench)
+      :link: embodied/qam_ogbench
+      :link-type: doc
+
+      Train a flow policy offline on OGBench.
+
    .. grid-item-card:: RECAP
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/recap.png
       :img-alt: RECAP overview
@@ -95,6 +101,7 @@ Pick this section when choosing a training method rather than a benchmark or mod
    FlexRLT <embodied/flexrlt>
    IQL (D4RL) <embodied/iql_d4rl>
    OPD <embodied/opd>
+   QAM (OGBench) <embodied/qam_ogbench>
    RECAP <embodied/recap>
    RL Token <embodied/rlt>
    SAC-Flow <embodied/sac_flow>

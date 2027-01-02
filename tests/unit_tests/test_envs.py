@@ -36,6 +36,7 @@ from rlinf.config import (
     validate_env_sandbox_cfg,
     validate_env_training_cfg,
     validate_eval_env_cfg,
+    validate_offline_cfg,
 )
 from rlinf.data.schema.embodied_types import PolicyInput
 from rlinf.envs.layout import EnvLayout
@@ -992,6 +993,54 @@ def test_config_rejects_per_env_settings_the_run_cannot_honor(algorithm, runner,
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
 
 
+@pytest.mark.parametrize(
+    ("env_workers", "rollout_workers", "stages", "early_stop", "error"),
+    [
+        (2, 1, 1, True, "requires equal env and rollout worker counts"),
+        (1, 1, 2, True, "requires rollout.pipeline_stage_num=1"),
+        (1, 1, 1, True, "requires one eval env per worker"),
+        (2, 2, 1, True, None),
+        (1, 1, 1, False, None),
+    ],
+)
+def test_offline_early_stop_uses_eval_topology(
+    monkeypatch, env_workers, rollout_workers, stages, early_stop, error
+):
+    import rlinf.config as config_mod
+
+    workers = {"env": env_workers, "rollout": rollout_workers}
+    monkeypatch.setattr(config_mod, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_mod,
+        "HybridComponentPlacement",
+        lambda cfg, cluster: SimpleNamespace(get_world_size=workers.__getitem__),
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "max_steps": 8,
+                "local_update_steps": 1,
+                "val_check_interval": 4,
+                "only_eval": False,
+            },
+            "actor": {
+                "seed": 0,
+                "global_batch_size": 8,
+                "micro_batch_size": 8,
+                "model": {"num_action_chunks": 1},
+            },
+            "algorithm": {"gamma": 0.99},
+            "rollout": {"pipeline_stage_num": stages},
+            "env": {"eval": _env("ogbench", 2, early_stop_on_done=early_stop)},
+        }
+    )
+    if error is not None:
+        with pytest.raises(AssertionError, match=error):
+            validate_offline_cfg(cfg)
+    else:
+        assert validate_offline_cfg(cfg).env.eval.early_stop_on_done is early_stop
+
+
 @pytest.mark.parametrize(("maniskill_steps", "accepted"), [(80, True), (84, False)])
 def test_config_checks_the_horizon_of_each_eval_env(maniskill_steps, accepted):
     # The envs' horizons differ, so env.eval itself carries none.
@@ -1011,12 +1060,15 @@ def test_config_checks_the_horizon_of_each_eval_env(maniskill_steps, accepted):
     )
 
     if accepted:
-        assert validate_eval_env_cfg(cfg, 2, 1, num_action_chunks=8) == 8
+        assert (
+            validate_eval_env_cfg(cfg, 2, 1, num_action_chunks=8, rollout_world_size=2)
+            == 8
+        )
         return
     with pytest.raises(
         AssertionError, match=r"env.eval.envs.maniskill.max_steps_per_rollout_epoch"
     ):
-        validate_eval_env_cfg(cfg, 2, 1, num_action_chunks=8)
+        validate_eval_env_cfg(cfg, 2, 1, num_action_chunks=8, rollout_world_size=2)
 
 
 def test_config_keeps_reward_models_to_one_env_configuration():
@@ -1296,7 +1348,13 @@ def test_validate_eval_env_cfg_defaults_missing_group_size():
     cfg = OmegaConf.create({"env": {"eval": eval_cfg}})
     OmegaConf.set_struct(cfg, True)
     assert (
-        validate_eval_env_cfg(cfg, env_world_size=2, stage_num=1, num_action_chunks=8)
+        validate_eval_env_cfg(
+            cfg,
+            env_world_size=2,
+            stage_num=1,
+            num_action_chunks=8,
+            rollout_world_size=2,
+        )
         == 2
     )
 
@@ -1311,6 +1369,85 @@ def test_config_needs_grpo_envs_to_stop_trajectories_at_their_first_done():
 
     with pytest.raises(AssertionError, match=r"env.train.envs.maniskill needs"):
         validate_env_training_cfg(cfg, layout, stage_num=1, actor_world_size=2)
+
+
+def test_ogbench_parallel_episodes_finish_independently(monkeypatch):
+    import gymnasium as gym
+
+    from rlinf.envs import ActionContext, EnvRegistry
+
+    class StaggeredEnv(gym.Env):
+        def __init__(self, finish_after, success):
+            self.finish_after = finish_after
+            self.success = success
+            self.steps = 0
+            self.closed = False
+            self.observation_space = gym.spaces.Box(-1, 1, shape=(29,))
+            self.action_space = gym.spaces.Box(-1, 1, shape=(8,))
+
+        def reset(self, *, seed=None, options=None):
+            self.steps = 0
+            self.seed = seed
+            return np.full(29, seed, dtype=np.float32), {}
+
+        def step(self, action):
+            assert not self.closed and self.steps < self.finish_after
+            assert np.asarray(action).shape == (8,)
+            self.steps += 1
+            reward = float(self.finish_after if self.steps == 1 else 1)
+            return (
+                np.full(29, self.steps, dtype=np.float32),
+                reward,
+                self.steps == self.finish_after,
+                False,
+                {"success": self.success if self.steps == self.finish_after else 0},
+            )
+
+        def close(self):
+            self.closed = True
+
+    environments = [StaggeredEnv(1, 1), StaggeredEnv(3, 0)]
+    monkeypatch.setitem(
+        sys.modules,
+        "ogbench",
+        SimpleNamespace(
+            make_env_and_datasets=lambda *args, **kwargs: environments.pop(0)
+        ),
+    )
+    cfg = OmegaConf.create(
+        {
+            "task_name": "antmaze-large-navigate-singletask-task1-v0",
+            "is_eval": True,
+            "auto_reset": False,
+            "early_stop_on_done": False,
+            "seed": 10001,
+            "evaluation_seed_offset": 1000000,
+            "max_steps_per_rollout_epoch": 4,
+            "video_cfg": {"save_video": False},
+        }
+    )
+    env = EnvRegistry.get("ogbench").resolve_env_cls(cfg)(cfg, num_envs=2)
+    first, _ = env.reset()
+    assert first["states"].shape == (2, 29)
+    assert [item.seed for item in env.envs] == [1010001, 1010002]
+    context = ActionContext(model_type="qam", num_action_chunks=4, action_dim=8)
+    actions = env.prepare_actions(torch.zeros(2, 4, 10), context)
+    states, rewards, terminated, truncated, infos = env.chunk_step(actions)
+    assert rewards.tolist() == [[1.0, 0.0, 0.0, 0.0], [3.0, 1.0, 1.0, 0.0]]
+    assert terminated.tolist() == [
+        [True, True, True, True],
+        [False, False, True, True],
+    ]
+    assert not truncated.any()
+    assert [item.steps for item in env.envs] == [1, 3]
+    torch.testing.assert_close(states[0]["states"][0], states[3]["states"][0])
+    episode = infos[-1]["episode"]
+    assert episode["success"].tolist() == [1.0, 0.0]
+    assert episode["return"].tolist() == [1.0, 5.0]
+    assert episode["episode_len"].tolist() == [1.0, 3.0]
+    env.close()
+    env.close()
+    assert all(item.closed for item in env.envs)
 
 
 def _make_fake_rmbench_checkout(
@@ -2176,6 +2313,7 @@ def test_hetero_model_envs_config_validation(monkeypatch):
         env_world_size=3,
         stage_num=cfg.rollout.pipeline_stage_num,
         num_action_chunks=cfg.actor.model.num_action_chunks,
+        rollout_world_size=3,
     )
     assert cfg.actor.model.model_path == cfg.rollout.model.model_path
     assert list(cfg.env.train.envs) == ["libero", "robodojo", "robolab"]
