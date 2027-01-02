@@ -192,22 +192,32 @@ class FrankyArm(BaseArm):
         """Connect the arm's libfranka session."""
         self._apply_rt_hardening()
         self._claim.acquire()
+        try:
+            import franky
 
-        import franky
-
-        self._franky = franky
-        mode = self.REALTIME_CONFIGS[self._realtime_config]
-        if self._realtime_config == "ignore" and not self._kernel_is_realtime():
-            self._logger.warning(
-                "The kernel is not PREEMPT_RT, so libfranka may miss control "
-                "deadlines under load. Set realtime_config: enforce to refuse it."
+            self._franky = franky
+            mode = self.REALTIME_CONFIGS[self._realtime_config]
+            if self._realtime_config == "ignore" and not self._kernel_is_realtime():
+                self._logger.warning(
+                    "The kernel is not PREEMPT_RT, so libfranka may miss control "
+                    "deadlines under load. Set realtime_config: enforce to refuse it."
+                )
+            self._robot = franky.Robot(
+                self._robot_ip, realtime_config=getattr(franky.RealtimeConfig, mode)
             )
-        self._robot = franky.Robot(
-            self._robot_ip, realtime_config=getattr(franky.RealtimeConfig, mode)
-        )
-        self._robot.recover_from_errors()
-        self._robot.relative_dynamics_factor = self.DYNAMICS_FACTOR
-        self._robot.set_collision_behavior(self.TORQUE_THRESHOLD, self.FORCE_THRESHOLD)
+            self._robot.recover_from_errors()
+            self._robot.relative_dynamics_factor = self.DYNAMICS_FACTOR
+            self._robot.set_collision_behavior(
+                self.TORQUE_THRESHOLD, self.FORCE_THRESHOLD
+            )
+        except BaseException:
+            try:
+                self.cleanup()
+            finally:
+                self._robot = None
+                self._franky = None
+                self._claim.release()
+            raise
         self._tracking_error = None
         self._logger.info(f"FrankyArm connected to robot at {self._robot_ip}")
         return self._robot
