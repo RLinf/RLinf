@@ -397,6 +397,9 @@ CRITIC_EXPLAINED_VARIANCE_ERRORS_SUM_KEY = (
 CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY = (
     f"{CRITIC_EXPLAINED_VARIANCE_STATS_PREFIX}errors_sq_sum"
 )
+# The centered sums below subtract two nearly equal float32 sums, so a return
+# variance this small relative to the raw second moment is rounding error.
+CRITIC_EXPLAINED_VARIANCE_RTOL = 1e-5
 CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_COUNT_KEY,
     CRITIC_EXPLAINED_VARIANCE_RETURNS_SUM_KEY,
@@ -654,7 +657,12 @@ def compute_critic_explained_variance_from_stats(
         return nan
 
     returns_centered_sq_sum = returns_sq_sum - returns_sum * returns_sum / count
-    if torch.isnan(returns_centered_sq_sum) or returns_centered_sq_sum == 0:
+    # Constant returns leave a small (possibly negative) remainder instead of
+    # an exact zero, which would make the ratio below arbitrarily large.
+    if (
+        torch.isnan(returns_centered_sq_sum)
+        or returns_centered_sq_sum <= CRITIC_EXPLAINED_VARIANCE_RTOL * returns_sq_sum
+    ):
         return nan
 
     errors_centered_sq_sum = errors_sq_sum - errors_sum * errors_sum / count
