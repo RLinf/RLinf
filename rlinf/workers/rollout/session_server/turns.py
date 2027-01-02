@@ -31,7 +31,57 @@ __all__ = [
     "new_turn_record",
     "kept_len",
     "classify_turns",
+    "merge_turns_enabled",
+    "align_turn_rewards",
 ]
+
+
+def merge_turns_enabled(setting: str | bool, *, multimodal: bool, verify: bool) -> bool:
+    """Use the same group-wide merge policy for reward validation and assembly."""
+    if verify:
+        return False
+    return multimodal if setting == "auto" else bool(setting)
+
+
+def align_turn_rewards(
+    scores: list[float],
+    continues_prev: list[bool],
+    *,
+    merge: bool,
+    group_id: int,
+    traj_index: int,
+) -> list[float]:
+    """Align scores to the training sequences after excluding rolled-back turns.
+
+    A continuous segment can take one score or a repeated score on every
+    turn. With merging off, every trained turn needs its own score.
+    """
+    count = len(continues_prev)
+    starts = (
+        [i for i, linked in enumerate(continues_prev) if not i or not linked]
+        if merge
+        else []
+    )
+    if merge and len(scores) == len(starts):
+        return scores
+    if len(scores) != count:
+        expected = f"{count} trained turns"
+        if merge:
+            expected += f" or {len(starts)} continuous segments"
+        raise ValueError(
+            f"turn_rewards for trajectory {traj_index} in group {group_id} "
+            f"has {len(scores)} scores, expected {expected}"
+        )
+    if not merge:
+        return scores
+    for start, end in zip(starts, [*starts[1:], count]):
+        if any(score != scores[start] for score in scores[start + 1 : end]):
+            raise ValueError(
+                f"turn_rewards varies across turns folded into one continuous "
+                f"segment of trajectory {traj_index} in group {group_id}. "
+                "Set session_server.merge_continuous_turns=false to train each turn separately."
+            )
+    return [scores[start] for start in starts]
 
 
 @dataclass

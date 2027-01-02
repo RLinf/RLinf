@@ -16,7 +16,7 @@
 
 The payload carries the engine view (what was sent and generated, per
 call); the finalize part carries the agent's verdicts (kept lengths,
-per-trajectory rewards, continuity). This module turns the two into one
+trajectory or turn rewards, continuity). This module turns the two into one
 :class:`DynamicRolloutResult`, either one sequence per turn or merged into
 continuous segments split wherever ``continues_prev`` is False (shared by
 text and multimodal rollouts).
@@ -43,6 +43,10 @@ from rlinf.workers.rollout.session_server.payload import (
 from rlinf.workers.rollout.session_server.payload_disk_store import (
     PayloadBlobClientPool,
     load_offloaded_blobs,
+)
+from rlinf.workers.rollout.session_server.turns import (
+    align_turn_rewards,
+    merge_turns_enabled,
 )
 
 __all__ = [
@@ -175,6 +179,7 @@ def assemble_group_payload(
         merge_continuous_turns: ``"auto"`` (merge multimodal / folded groups,
             keep plain text per-turn), ``True`` (merge continuous segments for
             both text and multimodal), or ``False`` (one sequence per turn).
+            Each merged segment must have a single unambiguous reward.
         processor: HuggingFace multimodal processor used for multimodal
             read-side placeholder expansion.
         processor_factory: Optional lazy factory for loading ``processor``
@@ -220,12 +225,11 @@ def assemble_group_payload(
     image_blobs = payload.image_blobs or {}
     if has_images and image_cache is None:
         image_cache = {}
-    if finalize.verify is not None:
-        do_merge = False
-    elif merge_continuous_turns == "auto":
-        do_merge = has_images or any_folded
-    else:
-        do_merge = bool(merge_continuous_turns)
+    do_merge = merge_turns_enabled(
+        merge_continuous_turns,
+        multimodal=has_images or any_folded,
+        verify=finalize.verify is not None,
+    )
 
     idx_to_traj: list[int] = []
     prompt_lengths: list[int] = []
@@ -289,6 +293,15 @@ def assemble_group_payload(
         ):
             processor = processor_factory()
 
+        score = finalize.rewards[traj_index]
+        if isinstance(score, list):
+            score = align_turn_rewards(
+                score,
+                [continues_prev[part.turn_index] for part in trained_parts],
+                merge=do_merge,
+                group_id=payload.group_id,
+                traj_index=traj_index,
+            )
         if not do_merge:
             for name, values in traj_fields.items():
                 if (
@@ -307,7 +320,7 @@ def assemble_group_payload(
             prev_output: Optional[list[int]] = None
             prev_kept_val: Optional[int] = None
             prev_hashes: list[str] = []
-            for part, kept in trained_turns:
+            for trained_index, (part, kept) in enumerate(trained_turns):
                 if part.prefix_len is not None:
                     assert prev_full_input is not None and prev_output is not None, (
                         f"trajectory {traj_index} turn {part.turn_index} of group "
@@ -429,7 +442,9 @@ def assemble_group_payload(
                         f"{payload.group_id} is missing topk_ids / topk_logprobs"
                     )
                 is_end.append(ended[part.turn_index])
-                rewards.append(finalize.rewards[traj_index])
+                rewards.append(
+                    score[trained_index] if isinstance(score, list) else score
+                )
                 version_start.append(part.version_start)
                 version_end.append(part.weight_version)
             continue
@@ -648,7 +663,7 @@ def assemble_group_payload(
                 )
             multi_modal_inputs.append(seg_mm_inputs)
             is_end.append(bool(ended[last_part.turn_index]))
-            rewards.append(finalize.rewards[traj_index])
+            rewards.append(score[seg_idx] if isinstance(score, list) else score)
             version_start.append(min(p.version_start for p, _ in segment))
             version_end.append(max(p.weight_version for p, _ in segment))
             for name, values in traj_fields.items():

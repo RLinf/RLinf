@@ -148,7 +148,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
    reward = float(text.strip() == answer.strip())
    return None, {}, reward
 
-Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练样本。若需返回 ``extra_fields_train``，用 ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}`` 替换上例的空字典，每个字段只填一个值。
+Runner 会关闭会话并上报奖励。上例只返回一个分数，两轮对话默认合成一条训练样本。若需返回 ``extra_fields_train``，用 ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}`` 替换上例的空字典，每个字段只填一个值。
 
 .. dropdown:: 排查图片或 token ID 不一致
 
@@ -179,6 +179,21 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 - **本地盘**\ （``shared_storage: false``）：写入 rollout 节点本地盘（如 NVMe）。Actor 从 rollout 侧 session server 拉取数据并在读取后删除，Buffer Worker 通过 HTTP 删除丢弃的组。
 
 设置 ``disk_offload.compression`` 为 ``"lz4"`` 或 ``"zstd"`` 可压缩落盘体积，设置 ``disk_offload.max_disk_bytes`` 可按单 server 限制实时磁盘占用并施加反压。完整配置见下文参考，磁盘占用监控见 :ref:`session-server-metrics`。
+
+按轮次打分
+----------
+
+要奖励任务执行过程中的进展，将 ``algorithm.adv_type`` 设为 ``grpo_dynamic``，将 ``algorithm.advantage_mode`` 设为 ``turn``。对同一道题，GRPO 会把各条轨迹中参与训练的每一轮得分放在一起归一化。
+
+将 ``session_server.merge_continuous_turns`` 设为 ``false``，让每轮各自生成一条训练样本。训练纯文本任务时，还要将 ``actor.pack_traj`` 设为 ``false``，避免 actor 合并前缀相同、得分不同的轮次。
+
+例如，第一轮答错时，可以用 ``return None, {}, [-0.25, reward]`` 给第一轮扣 0.25 分，第二轮沿用上例算出的分数。如果 Agent 逐轮返回结果，直接给每轮的 ``reward_score`` 赋值即可。
+
+使用 HTTP 客户端时，关闭会话前后都可以调用 ``POST /sessions/{sid}/reward``。整条轨迹只打一次分时发送 ``{"reward": 1.0}``，逐轮打分时发送 ``{"turn_rewards": [-0.25, 1.0]}``，两种格式选一种。按时间顺序为每个参与训练的轮次填写一个有限数值，跳过已回滚的轮次。
+
+开启合并后，可以为每个连续片段打一次分，也可以逐轮填写，同一片段内各轮的分数必须一致。组内所有轨迹都已关闭并上报分数后，服务端会核对分数个数和片段内的分数。关闭会话或上报分数时如果因分数不匹配收到 HTTP 400，按提示修正对应轨迹的分数并重新上报即可。
+
+按轮次计算 Advantage 时，如果一条轨迹中各轮得分不同，缓冲区就无法用单个分数代表这条轨迹。统计过滤前的 rollout 平均分时，缓冲区会跳过这条轨迹，并保留整组数据用于训练。
 
 选择路由策略
 ------------
@@ -323,7 +338,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 每个 Actor 进程读侧多模态图像预处理 CPU LRU 缓存的字节上限（设为 ``0`` 禁用缓存，设为 ``null`` 不限制字节数）。可配置 ``data.pixel_dtype``\ （如 ``bf16`` 或 ``fp16``）将缓存与传输中的像素张量体积减半。
       * - ``merge_continuous_turns``
         - ``"auto"``
-        - 将连续扩展前缀的多轮对话合并为一条训练序列：``"auto"`` 仅合并多模态轨迹，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。
+        - ``"auto"`` 仅合并多模态轨迹的连续轮次，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。只有下一轮输入完整保留了上一轮的输入和回复，才能合并这两轮。
       * - ``suppress_visual_special_tokens``
         - ``False``
         - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。

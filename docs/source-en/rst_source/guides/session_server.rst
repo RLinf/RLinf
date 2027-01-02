@@ -148,7 +148,7 @@ This example sends a Base64-encoded image (``image_b64``) in ``run_session_traje
    reward = float(text.strip() == answer.strip())
    return None, {}, reward
 
-The runner closes the session and reports the reward. All turns form a single training sequence. If you need ``extra_fields_train``, replace the empty dictionary with a mapping such as ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}``. Supply one value per field.
+The runner closes the session and reports the reward. With a single score, the two turns above form one training sequence by default. If you need ``extra_fields_train``, replace the empty dictionary with a mapping such as ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}``. Supply one value per field.
 
 .. dropdown:: Troubleshoot mismatched images or token IDs
 
@@ -179,6 +179,21 @@ Choose the storage mode that matches your cluster filesystem:
 - **Local disk** (``shared_storage: false``): Write to node-local storage such as NVMe on rollout nodes. Actors fetch offloaded blobs from the rollout node's session server and delete them on read; the buffer worker deletes dropped groups over HTTP.
 
 Set ``disk_offload.compression`` to ``"lz4"`` or ``"zstd"`` to reduce disk usage, and set ``disk_offload.max_disk_bytes`` to cap active offload space per server with backpressure. See the configuration reference below and :ref:`session-server-metrics` to monitor disk usage.
+
+Score Each Turn
+---------------
+
+To reward intermediate progress, set ``algorithm.adv_type`` to ``grpo_dynamic`` and ``algorithm.advantage_mode`` to ``turn``. GRPO normalizes the scores across all trained turns for each question.
+
+Set ``session_server.merge_continuous_turns`` to ``false`` to keep each turn separate. For text-only training, also set ``actor.pack_traj`` to ``false`` so the actor preserves the scores when turns share a prefix.
+
+For example, if the first reply was incorrect, use ``return None, {}, [-0.25, reward]`` to penalize that turn and keep the computed score for the second reply. If your Agent returns turn outputs, set each turn's ``reward_score`` instead.
+
+An HTTP client can call ``POST /sessions/{sid}/reward`` before or after closing the session. Send either ``{"reward": 1.0}`` for the whole trajectory or ``{"turn_rewards": [-0.25, 1.0]}`` for individual turns. List one finite score per trained turn in order, omitting rolled-back attempts.
+
+If you enable merging, provide one score per continuous segment or repeat the same score for every turn within each segment. Once all trajectories have closed and reported scores, the server checks the lengths and rejects conflicting scores within a segment. If either request returns HTTP 400 for a score mismatch, resubmit the corrected scores for the indicated trajectory.
+
+In turn mode, a trajectory with different scores has no single reward for the pre-filter rollout mean. The buffer excludes it from that mean and retains the group for training even when the other trajectories have equal scores.
 
 Choose a Routing Policy
 -----------------------
@@ -323,7 +338,7 @@ Configuration and Limits
         - Per-actor-rank CPU memory cap in bytes for the read-side multimodal image preprocessing LRU cache (``0`` disables caching, ``null`` removes the byte cap). Set ``data.pixel_dtype`` (for example, ``bf16`` or ``fp16``) to halve cached and transferred pixel tensor memory.
       * - ``merge_continuous_turns``
         - ``"auto"``
-        - Merge consecutive turns that extend the previous prefix into one training sequence: ``"auto"`` merges multimodal trajectories only, ``True`` merges all continuous turns, and ``False`` trains each turn separately.
+        - ``"auto"`` merges continuous multimodal turns, ``True`` merges all continuous turns, and ``False`` trains each turn separately. Each merged turn must extend the previous turn's token sequence.
       * - ``suppress_visual_special_tokens``
         - ``False``
         - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).

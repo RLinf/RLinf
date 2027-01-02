@@ -209,8 +209,18 @@ class SessionProxy:
         """Declare a trajectory's verdict; it produces no more tokens."""
         raise NotImplementedError
 
-    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
-        """Report a trajectory's score; returns whether the group is complete."""
+    async def reward(
+        self,
+        group_id: int,
+        session_id: str,
+        reward: Optional[float] = None,
+        *,
+        turn_rewards: Optional[list[float]] = None,
+    ) -> bool:
+        """Report either a scalar or ordered scores for trained turns or segments.
+
+        Returns whether the group is complete.
+        """
         raise NotImplementedError
 
     async def abort(self, group_id: int, reason: str) -> None:
@@ -571,11 +581,22 @@ class HttpSessionProxy(SessionProxy):
             retry_connect_errors=True,
         )
 
-    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+    async def reward(
+        self,
+        group_id: int,
+        session_id: str,
+        reward: Optional[float] = None,
+        *,
+        turn_rewards: Optional[list[float]] = None,
+    ) -> bool:
+        if (reward is None) == (turn_rewards is None):
+            raise ValueError("provide exactly one of reward or turn_rewards")
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/reward",
-            {"reward": reward},
+            {"reward": reward}
+            if turn_rewards is None
+            else {"turn_rewards": turn_rewards},
             retry_connect_errors=True,
         )
         return bool(resp.get("group_complete", False))
