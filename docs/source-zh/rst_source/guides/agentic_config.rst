@@ -50,6 +50,7 @@ algorithm
 
     clip_ratio_low: null
     clip_ratio_high: null
+    grpo_std_floor: null
 
     sampling_params:
       max_new_tokens: ${subtract:${runner.seq_length}, ${data.max_prompt_length}}
@@ -73,6 +74,8 @@ algorithm
      - 在优化步之前对 rollout 样本进行打乱。
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 非对称 PPO 裁剪界；``null`` 时回退到 ``ratio_clip_eps``\ （见 :doc:`basic_config`）。
+   * - ``algorithm.grpo_std_floor``
+     - 可选非负浮点数（默认 ``null``）。在 GRPO 优势归一化除法前为组内奖励标准差设置下界，避免组内奖励近乎坍缩时放大噪声优势。配置加载时校验其必须为有限值且 ``>= 0``。
    * - ``algorithm.sampling_params.max_new_tokens``
      - 最大生成 token 数；由 ``runner.seq_length`` 与 ``data.max_prompt_length`` 计算得到。
    * - ``algorithm.sampling_params.min_new_tokens``
@@ -108,6 +111,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
+    sync_fp32_modules: null       # 仅 SGLang + FSDP actor 支持；例如 ["A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -159,6 +163,8 @@ rollout
      - 最大并发解码请求数。
    * - ``rollout.cuda_graph_max_bs``
      - 可使用 CUDA 图的最大批大小。
+   * - ``rollout.sync_fp32_modules``
+     - 可选的点分隔参数/模块路径组件列表（默认 ``null``），用于在 FSDP actor 向 SGLang rollout 同步权重的传输阶段保持匹配张量为 FP32（例如 ``["A_log"]``，对应 SGLang 端本身以 FP32 存储的 Mamba/GDN 衰减参数）。此选项按完整 HF 参数名匹配（因此支持 ``A_log`` 等叶子参数）。该选项保证同步传输到 ``model.load_weights()`` 时不提前降精度；若要在 rollout 引擎内端到端保持 FP32，目标 rollout 参数本身也须以 FP32 初始化（否则 SGLang 默认权重加载器拷贝到目标参数时仍会按目标参数 dtype 如 BF16 舍入）。仅支持 ``rollout.rollout_backend: sglang``、``actor.training_backend: fsdp`` 且未配置 ``weight_syncer`` 时使用。
 
 **SGLang 后端（``rollout.sglang``）：**
 
@@ -308,6 +314,7 @@ actor
     enable_dp_load_balance: False
     calculate_flops: False
     seed: 1234
+    use_fp32_head: False
 
     model:
       precision: fp16
@@ -402,6 +409,10 @@ actor
       cpu_offload: False
       offload_pin_memory: False
       reshard_after_forward: True
+      activation_cpu_offload: False
+      activation_cpu_offload_pin_memory: True
+      activation_cpu_offload_gpu_limit_gb: 0.0
+      activation_cpu_offload_pinned_pool_gb: null
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -448,6 +459,8 @@ actor
      - 计算并记录 FLOPs 以供性能分析。
    * - ``actor.seed``
      - 用于可复现性的全局随机种子。
+   * - ``actor.use_fp32_head``
+     - 布尔值，默认 ``false``。在训练与推理/重计算阶段（含流水线/分离式部署中的独立 FSDP inference worker，同时支持 padded 与 ``enable_dynamic_batch_size`` packed 模式）按块以 FP32 计算 LM head 对数概率与熵，避免实例化完整 ``[batch, seq_len, vocab_size]`` logits。要求 ``actor.fsdp_config.strategy: fsdp2``\ （配置独立 inference 时同时要求 ``inference.fsdp_config.strategy: fsdp2``；仅支持 reasoning/agentic actor，critic、embodied、SFT 与 offline 配置将报错），且模型需暴露无 bias、未经 LoRA 包装且未启用 ``final_logit_softcapping`` / ``logit_scale`` 的 ``get_output_embeddings()`` 模块。
 
 **模型子节**
 
@@ -671,6 +684,14 @@ actor
      - FSDP2：使用固定（pinned）CPU 内存（仅当 ``cpu_offload`` 为 True）以加快传输。
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2：前向后重新分片参数以节省显存。
+   * - ``actor.fsdp_config.activation_cpu_offload``
+     - 布尔值，默认 ``false``。在 FSDP 推理/智能体 actor 前向/反向期间将较大的保存激活卸载到固定内存（pinned CPU）slab 池（critic、具身、SFT 与离线配置不可启用；内部默认最小卸载张量阈值为 1 MiB、单个 slab 上限为 4 GiB）。
+   * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
+     - 布尔值，默认 ``true``。启用 ``activation_cpu_offload`` 时使用可复用的固定内存（pinned）主机 slab 池。
+   * - ``actor.fsdp_config.activation_cpu_offload_gpu_limit_gb``
+     - 浮点数（单位 GiB），默认 ``0.0``。已分配显存超过该阈值后才触发激活卸载（``0.0`` 表示立即卸载）。
+   * - ``actor.fsdp_config.activation_cpu_offload_pinned_pool_gb``
+     - 可选浮点数（单位 GiB），默认 ``null``。限制激活卸载池占用的固定主机内存总上限。设为 ``null`` 时自动计算单 rank 有界默认值（最高占宿主机内存的 35% 按本机 rank 数均分，上限 128 GiB、下限 256 MiB；无法获取宿主机内存时回退为 16 GiB）。
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - 仅在最后一个微批后进行通信/更新。以显存换训练速度。
    * - ``actor.fsdp_config.forward_prefetch``

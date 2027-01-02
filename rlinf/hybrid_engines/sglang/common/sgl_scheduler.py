@@ -41,6 +41,7 @@ from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     RolloutSyncMode,
 )
+from rlinf.utils.precision import matches_fp32_module, normalize_fp32_modules
 from rlinf.workers.rollout.utils import (
     RankMapper,
 )
@@ -166,6 +167,8 @@ def patch_sglang_presharded_weights(model: torch.nn.Module) -> None:
 class Scheduler(_Scheduler):
     """Extend the SRT scheduler with RLinf weight synchronization and offload."""
 
+    _sync_fp32_modules: tuple[str, ...] = ()
+
     def __init__(self, *args, **kwargs):
         # Must run before super().__init__, which builds the model.
         patch_glm4_moe_lite_shared_expert_tp1()
@@ -206,6 +209,7 @@ class Scheduler(_Scheduler):
         self.weight_norm_dict = None
         self._sync_draft_model = None
         self._draft_static_state = None
+        self._sync_fp32_modules = ()
 
         try:
             sglang_version = parse(version("sglang"))
@@ -385,20 +389,39 @@ class Scheduler(_Scheduler):
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
+        fp32_modules = self._sync_fp32_modules
+
         batch_weight = []
         if rollout_sync_mode_collocated:
+            raw_weights = []
             for name, handle in state_dict.items():
                 func, args = handle
                 list_args = list(args)
                 # NOTE: the key is to change device id to the current device id
                 # in case two processes have different CUDA_VISIBLE_DEVICES
                 list_args[6] = Worker.torch_platform.current_device()
-                new_weight = func(*list_args)
-                batch_weight.append((rename(name), new_weight))
+                raw_weights.append((name, func(*list_args)))
         else:
             # disaggregate mode, recv tensor directly
-            for name, tensor in state_dict.items():
-                batch_weight.append((rename(name), tensor))
+            raw_weights = list(state_dict.items())
+
+        for name, tensor in raw_weights:
+            mapped_name = rename(name)
+            if (
+                fp32_modules
+                and (
+                    matches_fp32_module(mapped_name, fp32_modules)
+                    or matches_fp32_module(name, fp32_modules)
+                )
+                and tensor.is_floating_point()
+                and tensor.dtype != torch.float32
+            ):
+                # Keep the transferred tensor in FP32 when handing it to
+                # model.load_weights(). End-to-end FP32 retention still depends
+                # on the rollout model initializing the destination parameter in
+                # FP32 (default loaders copy into param.data's existing dtype).
+                tensor = tensor.to(dtype=torch.float32)
+            batch_weight.append((mapped_name, tensor))
 
         model.load_weights(batch_weight)
         if self._sync_draft_model is not None:
@@ -595,6 +618,10 @@ class Scheduler(_Scheduler):
         if weight_reload == "sync":
             self.cfg = config
             self._actor_group_name = self.cfg.actor.group_name
+            self._sync_fp32_modules = normalize_fp32_modules(
+                self.cfg.rollout.get("sync_fp32_modules", None),
+                field_name="rollout.sync_fp32_modules",
+            )
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode
             rollout_rank_map = RankMapper.get_rollout_rank_to_actor_rank_map(placement)

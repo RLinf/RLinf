@@ -1108,3 +1108,400 @@ def test_qwen35_ffn_validation_uses_its_target_tp(dp_attention, ffn_size):
             Qwen35Convertor(cfg)
     else:
         Qwen35Convertor(cfg)
+
+
+def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
+    from types import SimpleNamespace
+
+    import transformers
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _load_model_for_conversion,
+    )
+
+    class _RemoteImageTextConfig:
+        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    class _RemoteVision2SeqConfig:
+        auto_map = {"AutoModelForVision2Seq": "modeling_custom.CustomV2S"}
+
+    called: list[str] = []
+
+    class _FakeAutoImageText:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("image_text")
+            return SimpleNamespace(kind="image_text", config=config, kwargs=kwargs)
+
+    class _FakeAutoVision2Seq:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("vision2seq")
+            return SimpleNamespace(kind="vision2seq", config=config, kwargs=kwargs)
+
+    class _FakeAutoCausalLM:
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("causal")
+            return SimpleNamespace(kind="causal", config=config, kwargs=kwargs)
+
+    monkeypatch.setattr(
+        transformers, "AutoModelForImageTextToText", _FakeAutoImageText, raising=False
+    )
+    monkeypatch.setattr(
+        transformers, "AutoModelForVision2Seq", _FakeAutoVision2Seq, raising=False
+    )
+    monkeypatch.setattr(
+        transformers, "AutoModelForCausalLM", _FakeAutoCausalLM, raising=False
+    )
+
+    model_cfg = OmegaConf.create(
+        {
+            "model_path": "/tmp/fake_remote_vlm",
+            "model_type": "qwen3_8",
+            "precision": "bf16",
+            "trust_remote_code": True,
+        }
+    )
+
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteImageTextConfig()),
+    )
+    model = _load_model_for_conversion(model_cfg)
+    assert called == ["image_text"]
+    assert model.kind == "image_text"
+
+    # A remote-code VLM declaring only AutoModelForVision2Seq dispatches to
+    # AutoModelForVision2Seq even when AutoModelForImageTextToText exists.
+    called.clear()
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteVision2SeqConfig()),
+    )
+    model_v2s = _load_model_for_conversion(model_cfg)
+    assert called == ["vision2seq"]
+    assert model_v2s.kind == "vision2seq"
+
+
+def test_convert_pt_to_hf_pipeline_handles_unregistered_and_omitted_model_type(
+    monkeypatch, tmp_path
+):
+    import torch
+    import transformers
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _load_model_for_conversion,
+        _prepare_model_cfg,
+        _save_hf_checkpoint,
+        _verify_openpi_rlt_conversion,
+    )
+
+    src_dir = tmp_path / "src_hf"
+    src_dir.mkdir()
+    (src_dir / "config.json").write_text('{"model_type": "qwen3_8"}\n')
+
+    class _RemoteConfig:
+        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    class _FakeAutoImageText:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            del config, kwargs
+            return torch.nn.Linear(4, 4)
+
+    monkeypatch.setattr(
+        transformers, "AutoModelForImageTextToText", _FakeAutoImageText, raising=False
+    )
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteConfig()),
+    )
+
+    for raw_model_cfg in (
+        {
+            "model_path": str(src_dir),
+            "model_type": "qwen3_8",
+            "precision": "bf16",
+            "trust_remote_code": True,
+        },
+        {
+            "model_path": str(src_dir),
+            "precision": "bf16",
+            "trust_remote_code": True,
+        },
+    ):
+        model_cfg = _prepare_model_cfg(OmegaConf.create(raw_model_cfg))
+        model = _load_model_for_conversion(model_cfg)
+        sd = model.state_dict()
+        _verify_openpi_rlt_conversion(model, model_cfg, sd, [])
+        out_dir = tmp_path / f"out_{raw_model_cfg.get('model_type', 'omitted')}"
+        cfg = OmegaConf.create(
+            {"convertor": {"torch_dtype": "bf16", "merge_lora_weighs": True}}
+        )
+        _save_hf_checkpoint(model, model_cfg, cfg, str(out_dir))
+        assert (out_dir / "config.json").is_file()
+        assert list(out_dir.glob("*.safetensors"))
+
+
+def test_convert_pt_to_hf_tied_embeddings_and_mixed_dtype_preservation(
+    monkeypatch, tmp_path
+):
+    """F26 & F27: HF fallback keeps BF16 skeleton, preserves mixed dtypes, and leaves embodied path untouched."""
+    import torch
+    from omegaconf import OmegaConf
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+    from rlinf.config import SupportedModel
+    from rlinf.utils.ckpt_convertor.fsdp_convertor import convert_pt_to_hf as conv_mod
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _build_model_for_conversion,
+        _load_checkpoint_state_dict,
+        _save_hf_checkpoint,
+    )
+
+    src_dir = tmp_path / "src_qwen2"
+    hf_cfg = Qwen2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=True,
+    )
+    hf_cfg.save_pretrained(src_dir)
+    # Plant a stale shard index to verify single-file HF save removes it cleanly.
+    (src_dir / "model.safetensors.index.json").write_text('{"weight_map": {}}\n')
+
+    ref_model = Qwen2ForCausalLM(hf_cfg)
+    raw_sd = {}
+    for name, tensor in ref_model.state_dict().items():
+        if name == "model.norm.weight":
+            raw_sd[name] = torch.full_like(tensor, 1.0005, dtype=torch.float32)
+        else:
+            raw_sd[name] = tensor.to(dtype=torch.bfloat16)
+    # Keep tied weight values consistent as FSDP get_model_state_dict saves them.
+    raw_sd["lm_head.weight"] = raw_sd["model.embed_tokens.weight"].clone()
+
+    model_cfg = OmegaConf.create(
+        {
+            "model_path": str(src_dir),
+            "precision": "bf16",
+            "trust_remote_code": False,
+        }
+    )
+
+    def _read_exported_tensors(out_dir):
+        tensors = {}
+        for sf in sorted(out_dir.glob("*.safetensors")):
+            tensors.update(load_file(str(sf)))
+        return tensors
+
+    # 1. convertor.torch_dtype=None keeps BF16 skeleton (no 2x FP32 RAM spike),
+    #    preserves mixed dtypes (BF16 weights + FP32 norm=1.0005) via assign=True,
+    #    and saves/reloads tied embeddings without shared-memory errors.
+    model_null, used_fallback = _build_model_for_conversion(model_cfg)
+    assert used_fallback is True
+    assert model_null.model.embed_tokens.weight.dtype == torch.bfloat16
+    missing, unexpected = _load_checkpoint_state_dict(
+        model_null, raw_sd, strict=True, preserve_dtypes=used_fallback
+    )
+    assert not missing and not unexpected
+    assert (
+        model_null.lm_head.weight.data_ptr()
+        == model_null.model.embed_tokens.weight.data_ptr()
+    )
+    out_null = tmp_path / "out_null"
+    _save_hf_checkpoint(
+        model_null,
+        model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": None}}),
+        str(out_null),
+        use_hf_save_pretrained=used_fallback,
+    )
+    assert not (out_null / "model.safetensors.index.json").exists()
+    null_tensors = _read_exported_tensors(out_null)
+    assert null_tensors["model.norm.weight"].dtype == torch.float32
+    assert torch.allclose(
+        null_tensors["model.norm.weight"],
+        torch.full_like(null_tensors["model.norm.weight"], 1.0005),
+        atol=1e-6,
+    )
+    assert null_tensors["model.embed_tokens.weight"].dtype == torch.bfloat16
+    reloaded_null = AutoModelForCausalLM.from_pretrained(out_null)
+    assert (
+        reloaded_null.lm_head.weight.data_ptr()
+        == reloaded_null.model.embed_tokens.weight.data_ptr()
+    )
+    assert torch.allclose(
+        reloaded_null.model.norm.weight,
+        torch.full_like(reloaded_null.model.norm.weight, 1.0005),
+        atol=1e-6,
+    )
+
+    # 2. convertor.torch_dtype="fp32" exports exact FP32 norm=1.0005 (not rounded via BF16)
+    #    and reloads tied embeddings cleanly.
+    model_fp32, used_fallback_fp32 = _build_model_for_conversion(model_cfg)
+    assert used_fallback_fp32 is True
+    _load_checkpoint_state_dict(
+        model_fp32, raw_sd, strict=True, preserve_dtypes=used_fallback_fp32
+    )
+    out_fp32 = tmp_path / "out_fp32"
+    _save_hf_checkpoint(
+        model_fp32,
+        model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": "fp32"}}),
+        str(out_fp32),
+        use_hf_save_pretrained=used_fallback_fp32,
+    )
+    fp32_tensors = _read_exported_tensors(out_fp32)
+    assert fp32_tensors["model.norm.weight"].dtype == torch.float32
+    assert fp32_tensors["model.embed_tokens.weight"].dtype == torch.float32
+    assert torch.allclose(
+        fp32_tensors["model.norm.weight"],
+        torch.full_like(fp32_tensors["model.norm.weight"], 1.0005),
+        atol=1e-6,
+    )
+    reloaded_fp32 = AutoModelForCausalLM.from_pretrained(out_fp32, torch_dtype="auto")
+    assert (
+        reloaded_fp32.lm_head.weight.data_ptr()
+        == reloaded_fp32.model.embed_tokens.weight.data_ptr()
+    )
+    assert reloaded_fp32.model.norm.weight.dtype == torch.float32
+    assert torch.allclose(
+        reloaded_fp32.model.norm.weight,
+        torch.full_like(reloaded_fp32.model.norm.weight, 1.0005),
+        atol=1e-6,
+    )
+
+    # 3. Registered embodied PreTrainedModel types (e.g. openvla) stay on the original
+    #    save_state_dict_sharded_safetensors path without calling model.save_pretrained().
+    untied_cfg = Qwen2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        tie_word_embeddings=False,
+    )
+    embodied_pretrained = Qwen2ForCausalLM(untied_cfg)
+    save_pretrained_called = False
+
+    def _forbid_save_pretrained(*_a, **_kw):
+        nonlocal save_pretrained_called
+        save_pretrained_called = True
+        raise AssertionError("registered embodied model must not use save_pretrained")
+
+    monkeypatch.setattr(embodied_pretrained, "save_pretrained", _forbid_save_pretrained)
+    monkeypatch.setattr(conv_mod, "get_model", lambda _cfg: embodied_pretrained)
+    embodied_model_cfg = OmegaConf.create(
+        {
+            "model_path": str(src_dir),
+            "model_type": SupportedModel.OPENVLA.value,
+            "precision": "bf16",
+        }
+    )
+    built, built_fallback = _build_model_for_conversion(embodied_model_cfg)
+    assert built is embodied_pretrained and built_fallback is False
+    out_embodied = tmp_path / "out_embodied"
+    _save_hf_checkpoint(
+        built,
+        embodied_model_cfg,
+        OmegaConf.create({"convertor": {"torch_dtype": "bf16"}}),
+        str(out_embodied),
+    )
+    assert save_pretrained_called is False
+    assert (out_embodied / "model.safetensors.index.json").is_file()
+
+    # 4. Composite VLM where tie_word_embeddings=True lives only on text_config
+    #    (top-level config.tie_word_embeddings=False) still re-ties after assign=True
+    #    both when lm_head.weight is present (deduplicated on save) and when omitted.
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class _CompositeVLMConfig(PretrainedConfig):
+        model_type = "tiny_composite_vlm"
+
+        def __init__(self, **kwargs):
+            super().__init__(tie_word_embeddings=False, **kwargs)
+            self.text_config = PretrainedConfig(tie_word_embeddings=True)
+
+    class _CompositeVLM(PreTrainedModel):
+        config_class = _CompositeVLMConfig
+        _tied_weights_keys = ["lm_head.weight"]
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.embed_tokens = torch.nn.Embedding(16, 8)
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+            self.post_init()
+
+        def get_input_embeddings(self):
+            return self.embed_tokens
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+        def tie_weights(self):
+            if self.config.text_config.tie_word_embeddings:
+                self._tie_or_clone_weights(self.lm_head, self.embed_tokens)
+
+    comp_dir = tmp_path / "src_comp_vlm"
+    comp_dir.mkdir()
+    comp_cfg = _CompositeVLMConfig()
+    comp_ref = _CompositeVLM(comp_cfg)
+    assert comp_cfg.tie_word_embeddings is False
+    assert comp_ref.lm_head.weight.data_ptr() == comp_ref.embed_tokens.weight.data_ptr()
+
+    comp_sd = {
+        "embed_tokens.weight": torch.full((16, 8), 0.75, dtype=torch.bfloat16),
+        "lm_head.weight": torch.full((16, 8), 0.75, dtype=torch.bfloat16),
+    }
+    comp_model_full = _CompositeVLM(comp_cfg)
+    _load_checkpoint_state_dict(
+        comp_model_full, comp_sd, strict=True, preserve_dtypes=True
+    )
+    assert (
+        comp_model_full.lm_head.weight.data_ptr()
+        == comp_model_full.embed_tokens.weight.data_ptr()
+    )
+    out_comp = tmp_path / "out_comp"
+    _save_hf_checkpoint(
+        comp_model_full,
+        OmegaConf.create({"model_path": str(comp_dir), "precision": "bf16"}),
+        OmegaConf.create({"convertor": {"torch_dtype": None}}),
+        str(out_comp),
+        use_hf_save_pretrained=True,
+    )
+    comp_saved = _read_exported_tensors(out_comp)
+    assert "embed_tokens.weight" in comp_saved and "lm_head.weight" not in comp_saved
+
+    # When strict=False and lm_head.weight is omitted, tie_weights() restores the
+    # loaded embed_tokens weight instead of leaving skeleton random weights.
+    comp_model_partial = _CompositeVLM(comp_cfg)
+    _load_checkpoint_state_dict(
+        comp_model_partial,
+        {"embed_tokens.weight": comp_sd["embed_tokens.weight"]},
+        strict=False,
+        preserve_dtypes=True,
+    )
+    assert (
+        comp_model_partial.lm_head.weight.data_ptr()
+        == comp_model_partial.embed_tokens.weight.data_ptr()
+    )
+    assert torch.equal(
+        comp_model_partial.lm_head.weight, comp_sd["embed_tokens.weight"]
+    )

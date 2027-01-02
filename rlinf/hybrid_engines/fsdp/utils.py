@@ -244,6 +244,24 @@ def _pi0_fast_dtype_auto_wrap_policy(
     return _module_has_single_floating_dtype(module)
 
 
+def _default_no_split_module_names(module: torch.nn.Module) -> Optional[list[str]]:
+    """Return deduplicated HF module class names FSDP should wrap as single units."""
+    names: list[str] = []
+    language_model = getattr(module, "language_model", None)
+    if language_model is not None:
+        lm_names = getattr(language_model, "_no_split_modules", None) or ()
+        if lm_names:
+            names.extend(lm_names)
+        else:
+            names.extend(getattr(module, "_no_split_modules", None) or ())
+        visual = getattr(module, "visual", None)
+        if visual is not None:
+            names.extend(getattr(visual, "_no_split_modules", None) or ())
+    else:
+        names.extend(getattr(module, "_no_split_modules", None) or ())
+    return list(dict.fromkeys(names)) or None
+
+
 def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     """
     FSDP wrap policy that handles both standard transformer models and VLA models.
@@ -281,21 +299,7 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         )
 
     else:
-        if hasattr(module, "language_model"):
-            # For VLA models, get transformer classes from language_model submodule
-            default_transformer_cls_names_to_wrap = getattr(
-                module.language_model, "_no_split_modules", None
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", [])
-                )
-
-        else:
-            # For standard models, get transformer classes directly from module
-            default_transformer_cls_names_to_wrap = getattr(
-                module, "_no_split_modules", None
-            )
+        default_transformer_cls_names_to_wrap = _default_no_split_module_names(module)
 
         fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
             default_transformer_cls_names_to_wrap
@@ -518,18 +522,7 @@ def apply_fsdp2_to_model(
             wrap_policy_config.get("no_split_names")
         )
     else:
-        if hasattr(module, "language_model"):
-            default_transformer_cls_names_to_wrap = getattr(
-                module.language_model, "_no_split_modules", None
-            )
-            if hasattr(module, "visual"):
-                default_transformer_cls_names_to_wrap.extend(
-                    getattr(module.visual, "_no_split_modules", [])
-                )
-        else:
-            default_transformer_cls_names_to_wrap = getattr(
-                module, "_no_split_modules", None
-            )
+        default_transformer_cls_names_to_wrap = _default_no_split_module_names(module)
         fsdp_transformer_layer_cls_to_wrap = _normalize_wrap_targets(
             default_transformer_cls_names_to_wrap
         )

@@ -40,6 +40,9 @@ from rlinf.utils.placement import (
     PlacementMode,
 )
 from rlinf.utils.precision import (
+    normalize_fp32_modules,
+)
+from rlinf.utils.precision import (
     torch_dtype_from_precision as torch_dtype_from_precision,
 )
 
@@ -346,6 +349,53 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
+def _validate_sync_fp32_modules_cfg(
+    rollout_cfg: DictConfig | None,
+    actor_cfg: DictConfig | None = None,
+) -> None:
+    if rollout_cfg is None:
+        return
+    sync_fp32_modules = normalize_fp32_modules(
+        rollout_cfg.get("sync_fp32_modules", None),
+        field_name="rollout.sync_fp32_modules",
+    )
+    if not sync_fp32_modules:
+        return
+    rollout_backend = rollout_cfg.get("rollout_backend", "sglang")
+    if rollout_backend != "sglang":
+        raise ValueError(
+            "rollout.sync_fp32_modules is only supported with "
+            f"rollout.rollout_backend='sglang', got {rollout_backend!r}."
+        )
+    if actor_cfg is not None and actor_cfg.get("training_backend", None) not in (
+        None,
+        "fsdp",
+    ):
+        raise ValueError(
+            "rollout.sync_fp32_modules is only supported with "
+            "actor.training_backend='fsdp', got "
+            f"{actor_cfg.get('training_backend')!r}."
+        )
+
+
+def _validate_grpo_std_floor(algorithm_cfg: DictConfig | None) -> None:
+    if algorithm_cfg is None:
+        return
+    raw = algorithm_cfg.get("grpo_std_floor", None)
+    if raw is None:
+        return
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(
+            "algorithm.grpo_std_floor must be a non-negative number or None, "
+            f"got {raw!r}."
+        )
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"algorithm.grpo_std_floor must be finite and >= 0, got {raw!r}."
+        )
+
+
 def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
@@ -412,6 +462,7 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
         assert cfg.rollout_backend in SUPPORTED_ROLLOUT_BACKENDS, (
             f"rollout_backend must be one of {SUPPORTED_ROLLOUT_BACKENDS}."
         )
+        _validate_sync_fp32_modules_cfg(cfg, actor_cfg)
         cfg.sync_mtp = False
         qwen_megatron = (
             actor_cfg is not None
@@ -765,6 +816,174 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
+def _has_dedicated_actor_inference_placement(cfg: DictConfig) -> bool:
+    """Return True when ``cluster.component_placement`` allocates dedicated actor inference."""
+    placement = OmegaConf.select(cfg, "cluster.component_placement", default=None)
+    if not isinstance(placement, Mapping):
+        return False
+    for raw_key in placement:
+        for component in str(raw_key).split(","):
+            if component.strip() in ("inference", "actor_inference"):
+                return True
+    return False
+
+
+def _validate_use_fp32_head(cfg: DictConfig) -> None:
+    """Validate ``actor.use_fp32_head`` and ``critic.use_fp32_head`` across backends."""
+    actor_cfg = cfg.get("actor", None)
+    raw_actor = False
+    if actor_cfg is not None:
+        raw_actor = actor_cfg.get("use_fp32_head", False)
+        if not isinstance(raw_actor, bool):
+            raise ValueError(
+                f"actor.use_fp32_head must be a boolean, got {raw_actor!r}."
+            )
+        if raw_actor:
+            task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+            training_backend = actor_cfg.get("training_backend", None)
+            strategy = OmegaConf.select(actor_cfg, "fsdp_config.strategy", default=None)
+            if (
+                training_backend != "fsdp"
+                or strategy != "fsdp2"
+                or task_type not in ("reasoning", "coding_online_rl")
+            ):
+                raise ValueError(
+                    "actor.use_fp32_head=True is only supported for FSDP2 "
+                    "reasoning/agentic actor configs, got "
+                    f"training_backend={training_backend!r}, "
+                    f"strategy={strategy!r}, task_type={task_type!r}."
+                )
+            if _has_dedicated_actor_inference_placement(cfg):
+                inference_cfg = cfg.get("inference", None)
+                inference_strategy = (
+                    OmegaConf.select(
+                        inference_cfg, "fsdp_config.strategy", default=None
+                    )
+                    if inference_cfg is not None
+                    else None
+                )
+                if (
+                    inference_strategy is None
+                    or str(inference_strategy).lower() != "fsdp2"
+                ):
+                    raise ValueError(
+                        "actor.use_fp32_head=True requires "
+                        "inference.fsdp_config.strategy='fsdp2' when dedicated "
+                        "FSDP inference is configured, got "
+                        f"inference.fsdp_config.strategy={inference_strategy!r}."
+                    )
+
+    inference_cfg = cfg.get("inference", None)
+    if inference_cfg is not None and "use_fp32_head" in inference_cfg:
+        raw_inference = inference_cfg.get("use_fp32_head")
+        if not isinstance(raw_inference, bool):
+            raise ValueError(
+                f"inference.use_fp32_head must be a boolean, got {raw_inference!r}."
+            )
+        if raw_inference != raw_actor:
+            raise ValueError(
+                "inference.use_fp32_head must match actor.use_fp32_head "
+                f"(got inference={raw_inference!r}, actor={raw_actor!r}); "
+                "configure actor.use_fp32_head instead."
+            )
+
+    critic_cfg = cfg.get("critic", None)
+    if critic_cfg is not None:
+        raw_critic = critic_cfg.get("use_fp32_head", False)
+        if not isinstance(raw_critic, bool):
+            raise ValueError(
+                f"critic.use_fp32_head must be a boolean, got {raw_critic!r}."
+            )
+        if raw_critic:
+            raise ValueError(
+                "critic.use_fp32_head=True is not supported for critic models."
+            )
+
+
+def _validate_activation_cpu_offload_cfg(fsdp_cfg: DictConfig) -> None:
+    """Validate ``fsdp_config.activation_cpu_offload*`` keys at config load."""
+    enabled = fsdp_cfg.get("activation_cpu_offload", False)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"fsdp_config.activation_cpu_offload must be a boolean, got {enabled!r}."
+        )
+
+    pin_memory = fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+    if not isinstance(pin_memory, bool):
+        raise ValueError(
+            "fsdp_config.activation_cpu_offload_pin_memory must be a boolean, "
+            f"got {pin_memory!r}."
+        )
+
+    if "activation_cpu_offload_gpu_limit_gb" in fsdp_cfg:
+        raw_gpu_limit = fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb")
+        if (
+            isinstance(raw_gpu_limit, bool)
+            or not isinstance(raw_gpu_limit, (int, float))
+            or not math.isfinite(float(raw_gpu_limit))
+            or float(raw_gpu_limit) < 0.0
+        ):
+            raise ValueError(
+                "fsdp_config.activation_cpu_offload_gpu_limit_gb must be a finite "
+                f"non-negative number, got {raw_gpu_limit!r}."
+            )
+
+    raw_pinned_pool = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+    if raw_pinned_pool is not None and (
+        isinstance(raw_pinned_pool, bool)
+        or not isinstance(raw_pinned_pool, (int, float))
+        or not math.isfinite(float(raw_pinned_pool))
+        or float(raw_pinned_pool) < 0.0
+    ):
+        raise ValueError(
+            "fsdp_config.activation_cpu_offload_pinned_pool_gb must be a finite "
+            f"non-negative number or None, got {raw_pinned_pool!r}."
+        )
+
+
+def _validate_activation_cpu_offload_scope(cfg: DictConfig) -> None:
+    """Restrict ``fsdp_config.activation_cpu_offload=True`` to supported FSDP actors."""
+    actor_cfg = cfg.get("actor", None)
+    if actor_cfg is not None:
+        actor_fsdp_cfg = actor_cfg.get("fsdp_config", None)
+        if actor_fsdp_cfg is not None:
+            enabled = actor_fsdp_cfg.get("activation_cpu_offload", False)
+            if not isinstance(enabled, bool):
+                raise ValueError(
+                    "actor.fsdp_config.activation_cpu_offload must be a boolean, "
+                    f"got {enabled!r}."
+                )
+            if enabled:
+                task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+                training_backend = actor_cfg.get("training_backend", None)
+                if training_backend != "fsdp" or task_type not in (
+                    "reasoning",
+                    "coding_online_rl",
+                ):
+                    raise ValueError(
+                        "actor.fsdp_config.activation_cpu_offload=True is only "
+                        "supported for FSDP reasoning/agentic actor configs, got "
+                        f"training_backend={training_backend!r}, "
+                        f"task_type={task_type!r}."
+                    )
+
+    critic_cfg = cfg.get("critic", None)
+    if critic_cfg is not None:
+        critic_fsdp_cfg = critic_cfg.get("fsdp_config", None)
+        if critic_fsdp_cfg is not None:
+            enabled = critic_fsdp_cfg.get("activation_cpu_offload", False)
+            if not isinstance(enabled, bool):
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload must be a boolean, "
+                    f"got {enabled!r}."
+                )
+            if enabled:
+                raise ValueError(
+                    "critic.fsdp_config.activation_cpu_offload=True is not "
+                    "supported for critic models."
+                )
+
+
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
@@ -934,6 +1153,16 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
+        use_fp32_head = cfg.get("use_fp32_head", False)
+        if not isinstance(use_fp32_head, bool):
+            raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
+        if use_fp32_head and cfg.fsdp_config.strategy != "fsdp2":
+            raise ValueError(
+                "use_fp32_head=True requires fsdp_config.strategy='fsdp2', "
+                f"got {cfg.fsdp_config.strategy!r}."
+            )
+        _validate_activation_cpu_offload_cfg(cfg.fsdp_config)
+
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
             low_precision = any(
                 torch_dtype_from_precision(mixed_precision_config[field])
@@ -989,6 +1218,13 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
 def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
     OmegaConf.set_struct(cfg, True)
 
+    use_fp32_head = cfg.get("use_fp32_head", False)
+    if not isinstance(use_fp32_head, bool):
+        raise ValueError(f"use_fp32_head must be a boolean, got {use_fp32_head!r}.")
+    if use_fp32_head:
+        raise ValueError(
+            "use_fp32_head=True is not supported with training_backend='megatron'."
+        )
     _validate_megatron_mtp_cfg(cfg)
     with open_dict(cfg):
         if cfg.model.get("model_type") == SupportedModel.QWEN3_5.value:
@@ -2084,6 +2320,14 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
     syncer = cfg.get("weight_syncer")
     if syncer is None:
         return
+    if normalize_fp32_modules(
+        cfg.rollout.get("sync_fp32_modules", None),
+        field_name="rollout.sync_fp32_modules",
+    ):
+        raise ValueError(
+            "rollout.sync_fp32_modules is not supported when weight_syncer is "
+            "configured (patch weight syncer already preserves receiver parameter dtypes)."
+        )
     if syncer.get("type") != "patch":
         raise ValueError("Embodied SGLang weight_syncer must have type='patch'")
     patch = syncer.get("patch") or {}
@@ -2111,6 +2355,7 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+    _validate_sync_fp32_modules_cfg(cfg.rollout, cfg.get("actor", None))
     if cfg.rollout.rollout_backend == "sglang":
         if cfg.rollout.get("sglang") is None:
             raise ValueError(
@@ -5295,6 +5540,9 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.runner.task_type!r}."
             )
     _validate_lm_head_chunk_size(cfg)
+    _validate_use_fp32_head(cfg)
+    _validate_activation_cpu_offload_scope(cfg)
+    _validate_grpo_std_floor(cfg.get("algorithm", None))
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
             raise ValueError(

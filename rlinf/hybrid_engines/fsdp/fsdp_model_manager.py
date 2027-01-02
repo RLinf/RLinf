@@ -46,6 +46,10 @@ from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
 )
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.muon import build_muon
 from rlinf.hybrid_engines.fsdp.optim import (
@@ -69,6 +73,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import matches_fp32_module, normalize_fp32_modules
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(
@@ -84,6 +89,11 @@ class FSDPModelManager:
     """
 
     _critic_param_group_idx: int | None = None
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -160,6 +170,53 @@ class FSDPModelManager:
             pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
             thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
         )
+
+        fsdp_cfg = self._cfg.get("fsdp_config", {})
+        self._activation_cpu_offload = bool(
+            fsdp_cfg.get("activation_cpu_offload", False)
+        )
+        self._activation_cpu_offload_pin_memory = bool(
+            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
+        self._activation_cpu_offload_gpu_limit_bytes = int(
+            max(gpu_limit_gb, 0.0) * (1024**3)
+        )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
+        self._activation_offload_pool = None
+
+    def _activation_offload_context(self) -> ContextManager:
+        """Return an activation CPU offload context active only during autograd."""
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
+
+    def _resolve_sync_fp32_modules(
+        self, rollout_cfg: Optional[DictConfig] = None
+    ) -> tuple[str, ...]:
+        """Resolve ``rollout.sync_fp32_modules`` kept in FP32 during weight sync."""
+        raw = (
+            rollout_cfg.get("sync_fp32_modules", None)
+            if rollout_cfg is not None
+            else None
+        )
+        return normalize_fp32_modules(raw, field_name="rollout.sync_fp32_modules")
 
     def _create_amp_context(self) -> ContextManager:
         """
@@ -989,6 +1046,13 @@ class FSDPModelManager:
             model=model, is_last_micro_batch=is_last_micro_batch
         )
 
+    @staticmethod
+    def _rename_sync_key(key: str, agent_and_has_visual: bool) -> str:
+        """Map HF VLM language-model keys to the SGLang naming scheme when needed."""
+        if agent_and_has_visual and key.startswith("model.language_model."):
+            return "model." + key[21:]
+        return key
+
     def send_hf_weights(
         self,
         state_dict: dict,
@@ -1000,6 +1064,7 @@ class FSDPModelManager:
         cpu_offload: bool = False,
         version: int | None = None,
         rename_vlm_keys: bool = False,
+        fp32_modules: tuple[str, ...] = (),
     ) -> None:
         """Gather full parameter tensors and send buckets to rollout receivers.
 
@@ -1007,7 +1072,19 @@ class FSDPModelManager:
         The first bucket carries its count and an optional policy version.
         """
         has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
-        buckets = self.divide_model_to_bucket(state_dict, has_visual, dtype=dtype)
+        fp32_names: set[str] = set()
+        if fp32_modules:
+            for orig_key in state_dict:
+                if "_extra_state" in orig_key:
+                    continue
+                renamed_key = self._rename_sync_key(orig_key, has_visual)
+                if matches_fp32_module(
+                    renamed_key, fp32_modules
+                ) or matches_fp32_module(orig_key, fp32_modules):
+                    fp32_names.add(renamed_key)
+        buckets = self.divide_model_to_bucket(
+            state_dict, has_visual, dtype=dtype, fp32_modules=fp32_modules
+        )
         if not buckets:
             raise ValueError("Server weight synchronization requires nonempty state")
         if use_cuda_ipc and cpu_offload:
@@ -1015,9 +1092,17 @@ class FSDPModelManager:
         handles = []
         for index, bucket in enumerate(buckets):
             names = list(bucket.keys())
+            if fp32_modules:
+                target_dtypes: list[torch.dtype | None] | None = [
+                    torch.float32 if name in fp32_names else dtype for name in names
+                ]
+            elif dtype is not None:
+                target_dtypes = [dtype] * len(names)
+            else:
+                target_dtypes = None
             gathered = materialize_tensors(
                 list(bucket.values()),
-                dtypes=[dtype] * len(names) if dtype is not None else None,
+                dtypes=target_dtypes,
                 discard_output=not dst_ranks,
             )
             if not dst_ranks:
@@ -1049,25 +1134,31 @@ class FSDPModelManager:
         state_dict: dict[str, torch.Tensor | DTensor],
         agent_and_has_visual: bool = False,
         dtype: torch.dtype | None = None,
+        fp32_modules: tuple[str, ...] = (),
     ) -> list[dict[str, torch.Tensor | DTensor]]:
         bucket_capacity = self.bucket_capacity
         model_bucket_list = []
         current_capacity = 0
         model_bucket = {}
         for key, val in state_dict.items():
-            name = key
-            if "_extra_state" in name:
+            if "_extra_state" in key:
                 continue
-            if agent_and_has_visual:
-                # for agent, we use sglang backend so the name mapping is needed
-                if name.startswith("model.language_model."):
-                    name = "model." + name[21:]
+            # for agent, we use sglang backend so the name mapping is needed
+            name = self._rename_sync_key(key, agent_and_has_visual)
 
-            elem_size = (
-                dtype.itemsize
-                if dtype is not None and val.is_floating_point()
-                else val.element_size()
-            )
+            if (
+                fp32_modules
+                and val.is_floating_point()
+                and (
+                    matches_fp32_module(name, fp32_modules)
+                    or matches_fp32_module(key, fp32_modules)
+                )
+            ):
+                elem_size = torch.float32.itemsize
+            elif dtype is not None and val.is_floating_point():
+                elem_size = dtype.itemsize
+            else:
+                elem_size = val.element_size()
             # DTensor.numel() already reports the global element count.
             tensor_bytes = val.numel() * elem_size
             if model_bucket and current_capacity + tensor_bytes > bucket_capacity:

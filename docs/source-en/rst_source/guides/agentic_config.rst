@@ -51,6 +51,7 @@ algorithm
 
     clip_ratio_low: null
     clip_ratio_high: null
+    grpo_std_floor: null
 
     sampling_params:
       max_new_tokens: ${subtract:${runner.seq_length}, ${data.max_prompt_length}}
@@ -77,6 +78,12 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Asymmetric PPO clip bounds; ``null`` falls back to ``ratio_clip_eps``
        (see :doc:`basic_config`).
+   * - ``algorithm.grpo_std_floor``
+     - Optional non-negative float (default ``null``). Lower-bounds the
+       within-group reward standard deviation before dividing in GRPO advantage
+       normalization, preventing noisy advantage amplification when a group's
+       rewards nearly collapse. Must be finite and ``>= 0`` (validated at config
+       load).
    * - ``algorithm.sampling_params.max_new_tokens``
      - Max generated tokens; computed from ``runner.seq_length`` and
        ``data.max_prompt_length``.
@@ -113,6 +120,7 @@ rollout
 
     max_running_requests: 64
     cuda_graph_max_bs: 128
+    sync_fp32_modules: null       # SGLang + FSDP actor only; e.g. ["A_log"]
 
     sglang:
       backend_type: server        # [server, engine]
@@ -166,6 +174,18 @@ rollout
      - Max concurrent decode requests.
    * - ``rollout.cuda_graph_max_bs``
      - Max batch size eligible for CUDA graph.
+   * - ``rollout.sync_fp32_modules``
+     - Optional list of dot-delimited parameter/module path components (default
+       ``null``) whose tensors remain in FP32 during FSDP-to-SGLang weight
+       transfer (for example ``["A_log"]`` for Mamba/GDN decay parameters that
+       SGLang stores in FP32). Matches full HF parameter names (so leaf
+       parameters such as ``A_log`` are supported). This guarantees FP32
+       transfer into ``model.load_weights()``; preserving FP32 inside the
+       rollout engine also requires the destination rollout parameter itself to
+       be initialized in FP32 (otherwise SGLang's default weight loader rounds
+       the value back to the destination parameter's dtype such as BF16).
+       Supported only when ``rollout.rollout_backend: sglang``,
+       ``actor.training_backend: fsdp``, and ``weight_syncer`` is unset.
 
 **SGLang backend (``rollout.sglang``):**
 
@@ -316,6 +336,7 @@ actor
     enable_dp_load_balance: False
     calculate_flops: False
     seed: 1234
+    use_fp32_head: False
 
     model:
       precision: fp16
@@ -410,6 +431,10 @@ actor
       cpu_offload: False
       offload_pin_memory: False
       reshard_after_forward: True
+      activation_cpu_offload: False
+      activation_cpu_offload_pin_memory: True
+      activation_cpu_offload_gpu_limit_gb: 0.0
+      activation_cpu_offload_pinned_pool_gb: null
 
       enable_gradient_accumulation: True
       forward_prefetch: False
@@ -456,6 +481,18 @@ actor
      - Compute and log FLOPs for profiling.
    * - ``actor.seed``
      - Global seed for reproducibility.
+   * - ``actor.use_fp32_head``
+     - Boolean, default ``false``. Compute LM-head log-probs and entropy in
+       FP32 chunks without materializing full ``[batch, seq_len, vocab_size]``
+       logits across both padded and packed (``enable_dynamic_batch_size``)
+       training and inference/recompute passes (including dedicated FSDP
+       inference workers in pipeline/disaggregated mode). Requires
+       ``actor.fsdp_config.strategy: fsdp2`` (and
+       ``inference.fsdp_config.strategy: fsdp2`` when dedicated inference is
+       placed; reasoning/agentic actors only — rejected on critic, embodied,
+       SFT, and offline configs) and a model exposing an unbiased
+       ``get_output_embeddings()`` module without LoRA wrapping,
+       ``final_logit_softcapping``, or ``logit_scale``.
 
 **Model sub-section**
 
@@ -682,6 +719,25 @@ Used when ``actor.training_backend`` is ``fsdp``.
        transfers.
    * - ``actor.fsdp_config.reshard_after_forward``
      - FSDP2: re-shard parameters after the forward pass to save GPU memory.
+   * - ``actor.fsdp_config.activation_cpu_offload``
+     - Boolean, default ``false``. Offload large saved forward activations to a
+       pinned host slab pool during FSDP reasoning/agentic actor
+       forward/backward passes (rejected on critic, embodied, SFT, and offline
+       configs; internal defaults use a 1 MiB minimum tensor threshold and 4 GiB
+       slab cap).
+   * - ``actor.fsdp_config.activation_cpu_offload_pin_memory``
+     - Boolean, default ``true``. Back offloaded activations with a reusable
+       pinned host slab pool when ``activation_cpu_offload`` is enabled.
+   * - ``actor.fsdp_config.activation_cpu_offload_gpu_limit_gb``
+     - Float in GiB, default ``0.0``. Offload eligible activations only after
+       allocated GPU memory exceeds this threshold (``0.0`` offloads
+       immediately).
+   * - ``actor.fsdp_config.activation_cpu_offload_pinned_pool_gb``
+     - Optional float in GiB, default ``null``. Cap total pinned host memory
+       reserved by the activation offload pool. When ``null``, RLinf computes a
+       bounded per-rank default (up to 35% of host RAM divided by local ranks,
+       capped at 128 GiB and floored at 256 MiB, with a 16 GiB fallback if host
+       RAM cannot be queried).
    * - ``actor.fsdp_config.enable_gradient_accumulation``
      - Communicate/update only after the last micro-batch. Speeds up training at
        the cost of GPU memory.

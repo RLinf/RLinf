@@ -306,6 +306,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     dtype=rollout_dtype,
                     cpu_offload=True,
                     version=publication_version,
+                    fp32_modules=self._resolve_sync_fp32_modules(
+                        self.cfg.get("rollout", None)
+                    ),
                 )
         elif self.rollout_backend in ("huggingface", "phyai"):
 
