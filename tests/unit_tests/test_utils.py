@@ -9340,3 +9340,134 @@ def test_policy_loss_and_entropy_respect_valid_action_mask():
         expected_actor = -3.0 if lp_mode == "token_level" else -1.0
         assert actor_loss.item() == pytest.approx(expected_actor)
         assert critic_loss.item() == pytest.approx(0.5)
+
+
+def _reference_drq_crop_bchw(x: torch.Tensor, pad: int) -> torch.Tensor:
+    import torch.nn.functional as F
+
+    B, _C, H, W = x.shape
+    padded = F.pad(x, (pad, pad, pad, pad), mode="replicate")
+    top = torch.randint(0, 2 * pad + 1, (B,), device=x.device)
+    left = torch.randint(0, 2 * pad + 1, (B,), device=x.device)
+    windows = padded.unfold(2, H, 1).unfold(3, W, 1)
+    batch_idx = torch.arange(B, device=x.device)
+    return windows[batch_idx, :, top, left, :, :].contiguous()
+
+
+@pytest.mark.parametrize("layout", ["bchw", "bhwc", "bvchw", "bvhwc"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.uint8])
+@pytest.mark.parametrize("pad", [0, 4, 8])
+def test_drq_direct_gather_matches_replicate_pad_across_layouts(layout, dtype, pad):
+    from rlinf.utils.drq import drq_crop_extra, drq_crop_main
+
+    gen = torch.Generator().manual_seed(42)
+    if layout == "bchw":
+        x = torch.randint(0, 255, (6, 3, 24, 32), generator=gen).to(dtype)
+        torch.manual_seed(100)
+        ref = _reference_drq_crop_bchw(x, pad)
+        torch.manual_seed(100)
+        out = drq_crop_main(x, pad=pad)
+    elif layout == "bhwc":
+        x = torch.randint(0, 255, (6, 3, 24, 32), generator=gen).to(dtype)
+        x = x.permute(0, 2, 3, 1).contiguous()
+        torch.manual_seed(100)
+        ref = _reference_drq_crop_bchw(x.permute(0, 3, 1, 2), pad).permute(0, 2, 3, 1)
+        torch.manual_seed(100)
+        out = drq_crop_main(x, pad=pad)
+    elif layout == "bvchw":
+        x = torch.randint(0, 255, (3, 2, 3, 20, 28), generator=gen).to(dtype)
+        torch.manual_seed(100)
+        ref = _reference_drq_crop_bchw(x.reshape(6, 3, 20, 28), pad).view(
+            3, 2, 3, 20, 28
+        )
+        torch.manual_seed(100)
+        out = drq_crop_extra(x, pad=pad)
+    else:
+        x = torch.randint(0, 255, (3, 2, 3, 20, 28), generator=gen).to(dtype)
+        x = x.permute(0, 1, 3, 4, 2).contiguous()
+        torch.manual_seed(100)
+        ref = (
+            _reference_drq_crop_bchw(
+                x.permute(0, 1, 4, 2, 3).contiguous().view(6, 3, 20, 28), pad
+            )
+            .view(3, 2, 3, 20, 28)
+            .permute(0, 1, 3, 4, 2)
+        )
+        torch.manual_seed(100)
+        out = drq_crop_extra(x, pad=pad)
+
+    assert out.is_contiguous()
+    assert out.dtype == dtype
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+def test_drq_edge_cases_and_validation():
+    from rlinf.utils.drq import (
+        apply_drq,
+        crop_bchw_fast,
+        drq_crop_extra,
+        drq_crop_main,
+    )
+
+    x_nhwc = torch.arange(4 * 3 * 12 * 16, dtype=torch.float32).view(4, 12, 16, 3)
+    x_cl = x_nhwc.permute(0, 3, 1, 2)
+    assert not x_cl.is_contiguous()
+    torch.manual_seed(7)
+    ref_cl = _reference_drq_crop_bchw(x_cl.contiguous(), pad=5)
+    torch.manual_seed(7)
+    out_cl = crop_bchw_fast(x_cl, pad=5)
+    torch.testing.assert_close(out_cl, ref_cl, rtol=0, atol=0)
+
+    x_pad0 = torch.arange(2 * 3 * 8 * 8, dtype=torch.float32).view(2, 3, 8, 8)
+    out_pad0 = crop_bchw_fast(x_pad0, pad=0)
+    torch.testing.assert_close(out_pad0, x_pad0, rtol=0, atol=0)
+    out_pad0.zero_()
+    assert x_pad0.sum().item() > 0
+
+    extra_base = torch.arange(4 * 2 * 3 * 10 * 12, dtype=torch.float32).view(
+        4, 2, 3, 10, 12
+    )
+    extra_slice = extra_base[::2]
+    torch.manual_seed(11)
+    ref_extra = _reference_drq_crop_bchw(
+        extra_slice.contiguous().view(4, 3, 10, 12), pad=3
+    ).view(2, 2, 3, 10, 12)
+    torch.manual_seed(11)
+    out_extra = drq_crop_extra(extra_slice, pad=3)
+    torch.testing.assert_close(out_extra, ref_extra, rtol=0, atol=0)
+
+    empty_bchw = torch.empty((0, 3, 16, 16), dtype=torch.float32)
+    assert crop_bchw_fast(empty_bchw, pad=4).shape == (0, 3, 16, 16)
+    empty_bhwc = torch.empty((0, 16, 16, 3), dtype=torch.float32)
+    assert drq_crop_main(empty_bhwc, pad=4).shape == (0, 16, 16, 3)
+    assert drq_crop_extra(None, pad=4) is None
+
+    obs = {
+        "main_images": torch.arange(2 * 3 * 10 * 10, dtype=torch.float32).view(
+            2, 3, 10, 10
+        ),
+        "extra_view_images": None,
+        "state": torch.ones(2, 4),
+    }
+    out_obs = apply_drq(obs, pad=2)
+    assert out_obs is obs
+    assert out_obs["main_images"].shape == (2, 3, 10, 10)
+
+    with pytest.raises(ValueError, match="pad must be non-negative"):
+        crop_bchw_fast(x_pad0, pad=-1)
+    with pytest.raises(ValueError, match="pad must be non-negative"):
+        drq_crop_main(x_pad0, pad=-2)
+    with pytest.raises(ValueError, match="pad must be non-negative"):
+        drq_crop_extra(extra_base, pad=-1)
+    with pytest.raises(ValueError, match="spatial dimensions must be positive"):
+        crop_bchw_fast(torch.empty((2, 3, 0, 8)), pad=4)
+    with pytest.raises(ValueError, match="spatial dimensions must be positive"):
+        drq_crop_main(torch.empty((2, 8, 0, 3)), pad=4)
+    with pytest.raises(ValueError, match="main_images expected 4D"):
+        drq_crop_main(torch.zeros((2, 3, 8)))
+    with pytest.raises(ValueError, match="main_images expected"):
+        drq_crop_main(torch.zeros((2, 4, 8, 8)))
+    with pytest.raises(ValueError, match="extra_view_images expected 5D"):
+        drq_crop_extra(torch.zeros((2, 3, 8, 8)))
+    with pytest.raises(ValueError, match="extra_view_images expected"):
+        drq_crop_extra(torch.zeros((2, 1, 4, 8, 8)))
