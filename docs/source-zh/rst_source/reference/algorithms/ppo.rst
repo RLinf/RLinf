@@ -199,6 +199,11 @@ LLM 推理任务的配置与具身任务的配置有相似之处。
       ...
        
 
+单轮推理训练中，``rollout/importance_sampling_ess_ratio`` 衡量裁剪前的重要性权重是否集中在少数 token 上。对每个有效回答 token，用 actor 重算的概率 :math:`p_i` 除以 rollout 记录的概率 :math:`q_i`，得到权重 :math:`w_i`。设所有数据并行进程共有 :math:`N` 个有效回答 token，相对有效样本量为 :math:`(\sum_i w_i)^2 / (N \sum_i w_i^2)`。权重相等时该值为 1，数值越低，权重越集中。
+
+任一有效 token 缺少对数概率，或两组对数概率之差为非有限值时，RLinf 会省略该指标。两组数据齐全但没有有效 token 时，RLinf 记录 0。
+
+
 3.3. 多轮 Agent 任务
 ~~~~~~~~~~~~~~~~~~~~
 
