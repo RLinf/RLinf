@@ -141,9 +141,8 @@ OpenPI 在同时满足以下条件时支持 ``algorithm.kl_clip_target``：
 
 每次 rollout 更新会按全部有效动作块统计以下指标（在 ``train/`` 命名空间下记录，完整列表见 :doc:`训练指标 <../metrics>`）：
 
-- ``train/actor/conditional_kl_mean``：有效动作块的平均条件 KL。
-- ``train/actor/kl_clip_tightened_fraction``：有效动作块中 clip 范围收紧的比例。
-- ``train/actor/kl_clip_extra_fraction``：有效动作块中仅因 clip 范围收紧而触发 PPO clip 的比例。
+- ``train/actor/kl_clip/kl``：有效动作块的平均条件 KL。
+- ``train/actor/kl_clip/scale``：有效动作块的平均 PPO 裁剪缩放系数（``1.0`` 表示未收紧，低于 ``1.0`` 表示裁剪范围按该比例收紧，最低 ``0.25``）。
 
 ``algorithm.kl_clip_target`` 只收紧概率比的 clip 范围，不会提前终止更新，也不会改变配置的更新轮数。
 

@@ -17,8 +17,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,49 +30,68 @@ from rlinf.algorithms.utils import (
     align_valid_action_mask,
     normalize_valid_action_mask,
 )
+from rlinf.config import KLStopCfg, validate_positive_target_kl
+from rlinf.utils.logging import get_logger
 
 KL_CLIP_TRANSITION_MEAN = "kl_clip_transition_mean"
-KL_CLIP_TRANSITION_STD = "kl_clip_transition_std"
 MIN_CLIP_SCALE = 0.25
 
 _SUPPORTED_LOSS_TYPES = ("actor", "actor_critic")
-_KL_STOP_KEYS = frozenset({"enabled", "target_kl", "cache_prefix"})
 _KL_CLIP_STAT_KEYS = (
     "_kl_clip_kl_sum",
     "_kl_clip_kl_count",
+    "_kl_clip_scale_sum",
     "_kl_clip_valid_count",
-    "_kl_clip_tightened_count",
-    "_kl_clip_extra_count",
 )
 
+logger = get_logger()
 
-def validate_positive_target_kl(value: Any, field: str) -> float:
-    """Validate and return a finite positive KL threshold."""
-    if type(value) not in (int, float) or not 0 < value < float("inf"):
-        raise ValueError(f"Expected a finite positive {field}, got {value!r}.")
-    return float(value)
+
+def _validate_flow_sde_fields(
+    *,
+    noise_method: Any,
+    noise_level: Any,
+    joint_logprob: bool,
+    is_nft: bool,
+    num_steps: Any,
+    prefix: str,
+    role: str | None = None,
+    allow_none_num_steps: bool = False,
+) -> None:
+    field_prefix = f"{role}.model.openpi." if role is not None else ""
+    step_label = f"integer {role} num_steps" if role is not None else "num_steps"
+    if noise_method != "flow_sde":
+        raise ValueError(
+            f"{prefix}{field_prefix}noise_method='flow_sde', got {noise_method!r}."
+        )
+    if (
+        isinstance(noise_level, bool)
+        or not isinstance(noise_level, (int, float))
+        or not 0 < noise_level < float("inf")
+    ):
+        raise ValueError(
+            f"{prefix}finite positive {field_prefix}noise_level, got {noise_level!r}."
+        )
+    if joint_logprob:
+        raise ValueError(f"{prefix}{field_prefix}joint_logprob=False.")
+    if is_nft:
+        raise ValueError(f"{prefix}{field_prefix}is_nft=False.")
+    if num_steps is None and allow_none_num_steps:
+        return
+    if type(num_steps) is not int or num_steps < 1:
+        raise ValueError(f"{prefix}{step_label} >= 1, got {num_steps!r}.")
 
 
 def validate_openpi_rl_transition_cfg(rl_cfg: Any, num_steps: int) -> None:
     """Require one stochastic Flow-SDE transition per action chunk on ``Pi0RL``."""
-    if rl_cfg.noise_method != "flow_sde":
-        raise ValueError(
-            "OpenPI transition statistics require noise_method='flow_sde', "
-            f"got {rl_cfg.noise_method!r}."
-        )
-    if not (math.isfinite(rl_cfg.noise_level) and rl_cfg.noise_level > 0):
-        raise ValueError(
-            "OpenPI transition statistics require a finite positive noise_level, "
-            f"got {rl_cfg.noise_level!r}."
-        )
-    if rl_cfg.joint_logprob:
-        raise ValueError("OpenPI transition statistics require joint_logprob=False.")
-    if rl_cfg.is_nft:
-        raise ValueError("OpenPI transition statistics require is_nft=False.")
-    if num_steps < 1:
-        raise ValueError(
-            f"OpenPI transition statistics require num_steps >= 1, got {num_steps!r}."
-        )
+    _validate_flow_sde_fields(
+        noise_method=rl_cfg.noise_method,
+        noise_level=rl_cfg.noise_level,
+        joint_logprob=rl_cfg.joint_logprob,
+        is_nft=rl_cfg.is_nft,
+        num_steps=num_steps,
+        prefix="OpenPI transition statistics require ",
+    )
 
 
 def _to_cfg(value: Any) -> DictConfig:
@@ -81,9 +100,7 @@ def _to_cfg(value: Any) -> DictConfig:
     return value if OmegaConf.is_config(value) else OmegaConf.create(value)
 
 
-def _resolve_openpi_kl_fields(
-    model_cfg: Any, role: str
-) -> tuple[str, Any, Any, bool, bool, Any, Any, Any]:
+def _resolve_openpi_kl_fields(model_cfg: Any, role: str) -> tuple[Any, ...]:
     openpi_cfg = model_cfg.get("openpi")
     if openpi_cfg is not None and not isinstance(openpi_cfg, Mapping):
         raise ValueError(
@@ -92,60 +109,41 @@ def _resolve_openpi_kl_fields(
     openpi_cfg = openpi_cfg or {}
     raw_task = openpi_cfg.get("task")
     task = str(raw_task).lower() if raw_task is not None else "sft"
-    noise_method = openpi_cfg.get("noise_method", "flow_ode")
-    noise_level = openpi_cfg.get("noise_level", 0.0)
-    joint_logprob = bool(openpi_cfg.get("joint_logprob", False))
-    is_nft = bool(openpi_cfg.get("is_nft", False))
     num_steps = openpi_cfg.get("num_steps", None)
-    if num_steps is None:
-        num_steps = model_cfg.get("num_steps", None)
     action_chunk = openpi_cfg.get("action_chunk", None)
-    if action_chunk is None:
-        action_chunk = model_cfg.get("num_action_chunks", None)
     action_env_dim = openpi_cfg.get("action_env_dim", None)
-    if action_env_dim is None:
-        action_env_dim = model_cfg.get("action_dim", None)
     return (
         task,
-        noise_method,
-        noise_level,
-        joint_logprob,
-        is_nft,
-        num_steps,
-        action_chunk,
-        action_env_dim,
+        openpi_cfg.get("noise_method", "flow_ode"),
+        openpi_cfg.get("noise_level", 0.0),
+        bool(openpi_cfg.get("joint_logprob", False)),
+        bool(openpi_cfg.get("is_nft", False)),
+        model_cfg.get("num_steps", None) if num_steps is None else num_steps,
+        model_cfg.get("num_action_chunks", None)
+        if action_chunk is None
+        else action_chunk,
+        model_cfg.get("action_dim", None) if action_env_dim is None else action_env_dim,
     )
 
 
 def _validate_openpi_role_fields(
-    fields: tuple[str, Any, Any, bool, bool, Any, Any, Any],
-    *,
-    role: str,
-    feature: str,
+    fields: tuple[Any, ...], *, role: str, feature: str
 ) -> None:
     task, noise_method, noise_level, joint_logprob, is_nft, num_steps, _, _ = fields
     if task != "rl":
         raise ValueError(
             f"{feature} requires {role}.model.openpi.task='rl', got {task!r}."
         )
-    if noise_method != "flow_sde":
-        raise ValueError(
-            f"{feature} requires {role}.model.openpi.noise_method='flow_sde', "
-            f"got {noise_method!r}."
-        )
-    if type(noise_level) not in (int, float) or not 0 < noise_level < float("inf"):
-        raise ValueError(
-            f"{feature} requires a finite positive {role}.model.openpi.noise_level, "
-            f"got {noise_level!r}."
-        )
-    if joint_logprob:
-        raise ValueError(f"{feature} requires {role}.model.openpi.joint_logprob=False.")
-    if is_nft:
-        raise ValueError(f"{feature} requires {role}.model.openpi.is_nft=False.")
-    if num_steps is not None and (type(num_steps) is not int or num_steps < 1):
-        raise ValueError(
-            f"{feature} requires integer {role} num_steps >= 1, got {num_steps!r}."
-        )
+    _validate_flow_sde_fields(
+        noise_method=noise_method,
+        noise_level=noise_level,
+        joint_logprob=joint_logprob,
+        is_nft=is_nft,
+        num_steps=num_steps,
+        prefix=f"{feature} requires ",
+        role=role,
+        allow_none_num_steps=True,
+    )
 
 
 def _validate_shared_algo_modes(
@@ -161,192 +159,101 @@ def _validate_shared_algo_modes(
             f"{feature} requires actor.training_backend='fsdp', "
             f"got {actor.get('training_backend')!r}."
         )
-
     raw_envs = algorithm.get("envs")
     if raw_envs is not None and not isinstance(raw_envs, Mapping):
         raise ValueError(f"Expected mapping for algorithm.envs, got {raw_envs!r}.")
-
     scopes: list[tuple[str, Mapping[str, Any]]] = [("algorithm", algorithm)]
     for env_name, env_overrides in (raw_envs or {}).items():
         if not isinstance(env_overrides, Mapping):
             raise ValueError(
-                f"Expected mapping for algorithm.envs.{env_name}, "
-                f"got {env_overrides!r}."
+                f"Expected mapping for algorithm.envs.{env_name}, got {env_overrides!r}."
             )
         scopes.append((f"algorithm.envs.{env_name}", env_overrides))
-
-    base_loss_type = algorithm.get("loss_type")
-    base_logprob_type = algorithm.get("logprob_type")
-    base_reward_type = algorithm.get("reward_type")
     for prefix, scope in scopes:
-        loss_type = scope.get("loss_type", base_loss_type)
+        loss_type = scope.get("loss_type", algorithm.get("loss_type"))
         if loss_type not in _SUPPORTED_LOSS_TYPES:
             raise ValueError(
                 f"{feature} requires {prefix}.loss_type in "
                 f"{_SUPPORTED_LOSS_TYPES!r}, got {loss_type!r}."
             )
-        logprob_type = scope.get("logprob_type", base_logprob_type)
-        if logprob_type != "chunk_level":
-            raise ValueError(
-                f"{feature} requires {prefix}.logprob_type='chunk_level', "
-                f"got {logprob_type!r}."
-            )
-        reward_type = scope.get("reward_type", base_reward_type)
-        if reward_type != "chunk_level":
-            raise ValueError(
-                f"{feature} requires {prefix}.reward_type='chunk_level', "
-                f"got {reward_type!r}."
-            )
+        for field in ("logprob_type", "reward_type"):
+            val = scope.get(field, algorithm.get(field))
+            if val != "chunk_level":
+                raise ValueError(
+                    f"{feature} requires {prefix}.{field}='chunk_level', got {val!r}."
+                )
 
 
-def _parse_kl_stop_cfg(algorithm: Mapping[str, Any]) -> tuple[bool, float | None, bool]:
-    raw_kl_stop = algorithm.get("kl_stop")
-    if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
-        raise ValueError(
-            f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
-        )
-    kl_stop = raw_kl_stop or {}
-    unknown_keys = sorted(set(kl_stop.keys()) - _KL_STOP_KEYS)
-    if unknown_keys:
-        raise ValueError(
-            f"Unexpected keys in algorithm.kl_stop: {unknown_keys}; "
-            f"expected only {sorted(_KL_STOP_KEYS)}."
-        )
-    enabled = kl_stop.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise ValueError(
-            f"Expected boolean algorithm.kl_stop.enabled, got {enabled!r}."
-        )
-    if not enabled:
-        return False, None, False
-    cache_prefix = kl_stop.get("cache_prefix", False)
-    if not isinstance(cache_prefix, bool):
-        raise ValueError(
-            f"Expected boolean algorithm.kl_stop.cache_prefix, got {cache_prefix!r}."
-        )
-    target_kl = validate_positive_target_kl(
-        kl_stop.get("target_kl"), "algorithm.kl_stop.target_kl"
-    )
-    return True, target_kl, cache_prefix
-
-
-def validate_openpi_kl_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
-    """Validate OpenPI ``algorithm.kl_clip_target`` and ``algorithm.kl_stop``.
-
-    When ``algorithm.kl_clip_target`` is active, derives
-    ``actor.model.openpi._collect_kl_stats = True`` so rollout and actor
-    ``Pi0RL`` instances collect rollout transition stats without modifying
-    shared rollout workers.
-    """
-    if only_eval:
-        return
-
+def validate_openpi_kl_cfg(
+    cfg: DictConfig, *, kl_clip_target: float | None, kl_stop: KLStopCfg
+) -> None:
+    """Validate OpenPI ``algorithm.kl_clip_target`` and ``algorithm.kl_stop``."""
     algorithm = cfg.get("algorithm") or {}
-    kl_clip_target = algorithm.get("kl_clip_target")
-    kl_stop_enabled, _, cache_prefix = _parse_kl_stop_cfg(algorithm)
-    kl_clip_enabled = kl_clip_target is not None
-    if not kl_clip_enabled and not kl_stop_enabled:
-        return
-    if kl_clip_enabled:
-        validate_positive_target_kl(kl_clip_target, "algorithm.kl_clip_target")
-
     actor = cfg.get("actor") or {}
     rollout = cfg.get("rollout") or {}
     actor_model_cfg = _to_cfg(actor.get("model"))
     actor_fields = _resolve_openpi_kl_fields(actor_model_cfg, "actor")
+    feature = "algorithm.kl_stop" if kl_stop.enabled else "algorithm.kl_clip_target"
+    _validate_shared_algo_modes(cfg, algorithm, feature=feature)
+    _validate_openpi_role_fields(actor_fields, role="actor", feature=feature)
 
-    if kl_stop_enabled:
-        _validate_shared_algo_modes(cfg, algorithm, feature="algorithm.kl_stop")
+    if kl_stop.enabled:
         update_epoch = algorithm.get("update_epoch", 1)
         if type(update_epoch) is not int or update_epoch < 1:
             raise ValueError(
                 "algorithm.kl_stop requires integer algorithm.update_epoch >= 1, "
                 f"got {update_epoch!r}."
             )
-        _validate_openpi_role_fields(
-            actor_fields, role="actor", feature="algorithm.kl_stop"
-        )
         actor_openpi = actor_model_cfg.get("openpi") or {}
-        if cache_prefix and not actor_openpi.get("train_expert_only", False):
+        if kl_stop.cache_prefix and not actor_openpi.get("train_expert_only", False):
             raise ValueError(
                 "algorithm.kl_stop.cache_prefix requires "
                 "actor.model.openpi.train_expert_only=True."
             )
 
-    if kl_clip_enabled:
-        _validate_shared_algo_modes(cfg, algorithm, feature="algorithm.kl_clip_target")
-        rollout_backend = rollout.get("rollout_backend", "huggingface")
-        if rollout_backend != "huggingface":
-            raise ValueError(
-                "algorithm.kl_clip_target requires "
-                f"rollout.rollout_backend='huggingface', got {rollout_backend!r}."
-            )
-        if bool(algorithm.get("recompute_logprobs", False)):
-            raise ValueError(
-                "algorithm.kl_clip_target requires "
-                "algorithm.recompute_logprobs=False, got True."
-            )
-
-        _validate_openpi_role_fields(
-            actor_fields, role="actor", feature="algorithm.kl_clip_target"
+    if kl_clip_target is None:
+        return
+    rollout_backend = rollout.get("rollout_backend", "huggingface")
+    if rollout_backend != "huggingface":
+        raise ValueError(
+            "algorithm.kl_clip_target requires "
+            f"rollout.rollout_backend='huggingface', got {rollout_backend!r}."
         )
-        rollout_model_override = _to_cfg(rollout.get("model"))
-        raw_rollout_openpi = rollout_model_override.get("openpi")
-        if raw_rollout_openpi is not None and not isinstance(
-            raw_rollout_openpi, Mapping
-        ):
-            raise ValueError(
-                "Expected mapping for rollout.model.openpi, "
-                f"got {raw_rollout_openpi!r}."
-            )
-        with ExitStack() as stack:
-            for node in (cfg, actor_model_cfg, actor_model_cfg.get("openpi")):
-                if isinstance(node, DictConfig):
-                    stack.enter_context(open_dict(node))
-            merged_rollout_model_cfg = OmegaConf.merge(
-                actor_model_cfg, rollout_model_override
-            )
-        rollout_fields = _resolve_openpi_kl_fields(merged_rollout_model_cfg, "rollout")
-        _validate_openpi_role_fields(
-            rollout_fields, role="rollout", feature="algorithm.kl_clip_target"
+    if bool(algorithm.get("recompute_logprobs", False)):
+        raise ValueError(
+            "algorithm.kl_clip_target requires algorithm.recompute_logprobs=False, got True."
         )
-
-        if float(actor_fields[2]) != float(rollout_fields[2]):
-            raise ValueError(
-                "algorithm.kl_clip_target requires matching actor and rollout "
-                f"openpi.noise_level, got actor={actor_fields[2]!r} and "
-                f"rollout={rollout_fields[2]!r}."
-            )
-        if actor_fields[5] != rollout_fields[5]:
-            raise ValueError(
-                "algorithm.kl_clip_target requires matching actor and rollout "
-                f"denoise num_steps, got actor={actor_fields[5]!r} and "
-                f"rollout={rollout_fields[5]!r}."
-            )
-        if actor_fields[6] != rollout_fields[6]:
-            raise ValueError(
-                "algorithm.kl_clip_target requires matching actor and rollout "
-                f"action_chunk, got actor={actor_fields[6]!r} and "
-                f"rollout={rollout_fields[6]!r}."
-            )
-        if actor_fields[7] != rollout_fields[7]:
-            raise ValueError(
-                "algorithm.kl_clip_target requires matching actor and rollout "
-                f"action_env_dim, got actor={actor_fields[7]!r} and "
-                f"rollout={rollout_fields[7]!r}."
-            )
-
-        raw_actor_model = actor.get("model")
-        raw_actor_openpi = (
-            raw_actor_model.get("openpi")
-            if isinstance(raw_actor_model, Mapping)
-            else None
+    rollout_model_override = _to_cfg(rollout.get("model"))
+    raw_rollout_openpi = rollout_model_override.get("openpi")
+    if raw_rollout_openpi is not None and not isinstance(raw_rollout_openpi, Mapping):
+        raise ValueError(
+            f"Expected mapping for rollout.model.openpi, got {raw_rollout_openpi!r}."
         )
-        if isinstance(raw_actor_openpi, DictConfig):
-            with open_dict(raw_actor_openpi):
-                raw_actor_openpi["_collect_kl_stats"] = True
-        elif isinstance(raw_actor_openpi, dict):
-            raw_actor_openpi["_collect_kl_stats"] = True
+    with ExitStack() as stack:
+        for node in (cfg, actor_model_cfg, actor_model_cfg.get("openpi")):
+            if isinstance(node, DictConfig):
+                stack.enter_context(open_dict(node))
+        merged_rollout_model_cfg = OmegaConf.merge(
+            actor_model_cfg, rollout_model_override
+        )
+    rollout_fields = _resolve_openpi_kl_fields(merged_rollout_model_cfg, "rollout")
+    _validate_openpi_role_fields(
+        rollout_fields, role="rollout", feature="algorithm.kl_clip_target"
+    )
+
+    for idx, label in (
+        (2, "openpi.noise_level"),
+        (5, "denoise num_steps"),
+        (6, "action_chunk"),
+        (7, "action_env_dim"),
+    ):
+        actor_val = float(actor_fields[idx]) if idx == 2 else actor_fields[idx]
+        rollout_val = float(rollout_fields[idx]) if idx == 2 else rollout_fields[idx]
+        if actor_val != rollout_val:
+            raise ValueError(
+                f"algorithm.kl_clip_target requires matching actor and rollout {label}, "
+                f"got actor={actor_fields[idx]!r} and rollout={rollout_fields[idx]!r}."
+            )
 
 
 @torch.no_grad()
@@ -360,10 +267,8 @@ def gaussian_transition_kl(
 ) -> torch.Tensor:
     """Return per-sample Gaussian KL over stochastic OpenPI transition dims.
 
-    Dimensions where both standard deviations are zero have zero log-probability
-    under ``rl_sampler.gaussian_logprob`` and contribute zero KL; dimensions
-    where only one side is deterministic contribute ``+inf``; negative standard
-    deviations yield ``NaN`` without a host sync.
+    Dimensions where both stds are zero contribute zero KL; mismatched
+    zero/positive stds contribute ``+inf``; negative stds yield ``NaN``.
     """
     old_mean, old_std = old_mean.float(), old_std.float()
     new_mean, new_std = new_mean.float(), new_std.float()
@@ -446,7 +351,7 @@ class OpenPIUpdateKLProbe:
             target_kl, "algorithm.kl_stop.target_kl"
         )
         self._cache_prefix = cache_prefix
-        self.capture_kwargs: dict[str, Any] = {"denoise_probe": "capture"}
+        self._replay_cache: str | None = None
         self._remaining = 0
         self._captured: list[_ProbeBatch] = []
         self._reference: list[_ProbeBatch] | None = None
@@ -457,10 +362,20 @@ class OpenPIUpdateKLProbe:
 
     def configure_capture(self, choose_cache: Callable[[bool], str]) -> None:
         """Resolve the model's replay cache before FSDP wraps parameters."""
-        self.capture_kwargs["replay_cache"] = choose_cache(self._cache_prefix)
+        self._replay_cache = choose_cache(self._cache_prefix)
+
+    def capture_kwargs(self) -> dict[str, Any]:
+        """Return forward kwargs capturing up to the remaining probe quota."""
+        kwargs: dict[str, Any] = {
+            "denoise_probe": "capture",
+            "denoise_probe_count": self._remaining,
+        }
+        if self._replay_cache is not None:
+            kwargs["replay_cache"] = self._replay_cache
+        return kwargs
 
     def begin_round(self, batch_size_per_rank: int) -> None:
-        """Select the leading samples of the first optimizer batch as the probe."""
+        """Select the leading samples of the first policy update batch as the probe."""
         self._reference = None
         self._captured.clear()
         self._remaining = min(128, batch_size_per_rank)
@@ -471,8 +386,13 @@ class OpenPIUpdateKLProbe:
 
     @property
     def needs_reference(self) -> bool:
-        """Whether the training forward should return reference statistics."""
+        """Whether the training forward should capture reference statistics."""
         return self._remaining > 0
+
+    @property
+    def has_captured_reference(self) -> bool:
+        """Whether reference microbatches are staged and awaiting ``finish_reference``."""
+        return bool(self._captured)
 
     def capture_reference(
         self,
@@ -481,7 +401,7 @@ class OpenPIUpdateKLProbe:
         *,
         valid_action_mask: torch.Tensor | None = None,
     ) -> None:
-        """Record reference statistics from a microbatch in the first update."""
+        """Record reference statistics from a microbatch in the first policy update."""
         count = min(self._remaining, stats["mean"].size(0))
         self._remaining -= count
         mean = stats["mean"][:count]
@@ -513,6 +433,7 @@ class OpenPIUpdateKLProbe:
 
     def finish_reference(self) -> None:
         """Assemble the reference after the first gradient accumulation."""
+        self._remaining = 0
         valid = torch.cat([batch.valid for batch in self._captured])
         valid_count = valid.sum()
         dist.all_reduce(valid_count, group=self._group)
@@ -520,14 +441,11 @@ class OpenPIUpdateKLProbe:
         self._reference = list(self._captured) if self.valid_count > 0 else None
         self._captured.clear()
 
-    @contextmanager
-    def check(self) -> Iterator[None]:
-        """Reduce the current KL while the caller handles host-only bookkeeping."""
+    def check(self) -> None:
+        """Measure and all-reduce the current conditional KL against the reference."""
         reference = self._reference
         if not reference:
-            yield
             return
-
         # Replay each microbatch with its original shape so heterogeneous envs
         # with differing action dimensions do not need cross-batch concatenation.
         kl_sum: torch.Tensor | None = None
@@ -544,12 +462,7 @@ class OpenPIUpdateKLProbe:
             batch_kl = chunk_kl.masked_fill(~entry.valid, 0.0).sum()
             kl_sum = batch_kl if kl_sum is None else kl_sum + batch_kl
         assert kl_sum is not None
-        reduction = dist.all_reduce(kl_sum, group=self._group, async_op=True)
-        try:
-            yield
-        finally:
-            reduction.wait()
-
+        dist.all_reduce(kl_sum, group=self._group)
         kl = kl_sum.item() / self.valid_count
         if not math.isfinite(kl):
             raise RuntimeError(f"Expected finite policy update KL, got {kl}.")
@@ -574,272 +487,157 @@ class OpenPIUpdateKLProbe:
         return metrics
 
     def end_round(self) -> None:
-        """Release the staged inputs and reference tensors for the completed round."""
+        """Release staged probe inputs and reference tensors."""
         self._reference = None
         self._captured.clear()
         self._remaining = 0
 
 
-@dataclass(frozen=True)
-class _MicroBatchKLState:
-    behavior_stats: dict[str, torch.Tensor] | None
-    captured_probe: bool
+class OpenPIKLClipper:
+    """Per-chunk conditional-KL clip scaler and round-level sufficient statistics."""
 
-
-class OpenPIKLController:
-    """Actor-side controller for OpenPI KL-adaptive clipping and KL early stop."""
-
-    def __init__(
-        self,
-        *,
-        kl_clip_target: float | None = None,
-        probe: OpenPIUpdateKLProbe | None = None,
-    ) -> None:
-        self._kl_clip_target = (
-            validate_positive_target_kl(kl_clip_target, "algorithm.kl_clip_target")
-            if kl_clip_target is not None
-            else None
+    def __init__(self, target_kl: float) -> None:
+        self._target_kl = validate_positive_target_kl(
+            target_kl, "algorithm.kl_clip_target"
         )
-        self._probe = probe
-        self._kl_clip_totals: torch.Tensor | None = None
+        self._totals: torch.Tensor | None = None
 
-    @property
-    def has_step_check(self) -> bool:
-        """Whether optimizer-step KL early stopping is enabled."""
-        return self._probe is not None
-
-    @property
-    def stopped(self) -> bool:
-        """Whether the current update round reached the early-stop threshold."""
-        return self._probe is not None and self._probe.stopped
-
-    def begin_round(self, batch_size_per_rank: int) -> None:
-        """Reset per-round probe and clipping accumulators."""
-        self._kl_clip_totals = None
-        if self._probe is not None:
-            self._probe.begin_round(batch_size_per_rank)
-
-    def before_forward(
+    def prepare_forward(
         self, forward_inputs: dict[str, Any] | None
-    ) -> tuple[dict[str, Any] | None, dict[str, Any], _MicroBatchKLState]:
-        """Extract rollout transition stats before FSDP input casting and select forward kwargs."""
-        extra_kwargs: dict[str, Any] = {}
-        behavior_stats = None
-        captured_probe = False
-
-        if self._probe is not None and self._probe.needs_reference:
-            extra_kwargs.update(self._probe.capture_kwargs)
-            captured_probe = True
-
-        if self._kl_clip_target is not None:
-            if forward_inputs is None or (
-                KL_CLIP_TRANSITION_MEAN not in forward_inputs
-                or KL_CLIP_TRANSITION_STD not in forward_inputs
-            ):
-                raise ValueError(
-                    "algorithm.kl_clip_target requires rollout transition stats "
-                    f"({KL_CLIP_TRANSITION_MEAN}, {KL_CLIP_TRANSITION_STD}) in "
-                    "forward_inputs."
-                )
-            behavior_stats = {
-                "mean": forward_inputs[KL_CLIP_TRANSITION_MEAN],
-                "std": forward_inputs[KL_CLIP_TRANSITION_STD],
-            }
-            # Copy without mutating the caller's dict so later epochs reuse it,
-            # and keep rollout stats out of FSDP forward-input casting.
-            forward_inputs = {
-                key: value
-                for key, value in forward_inputs.items()
-                if key not in (KL_CLIP_TRANSITION_MEAN, KL_CLIP_TRANSITION_STD)
-            }
-            extra_kwargs["return_transition_stats"] = True
-
-        return (
-            forward_inputs,
-            extra_kwargs,
-            _MicroBatchKLState(
-                behavior_stats=behavior_stats, captured_probe=captured_probe
-            ),
-        )
-
-    def after_forward(
-        self,
-        output_dict: dict[str, Any],
-        loss_kwargs: dict[str, Any],
-        state: _MicroBatchKLState,
-    ) -> None:
-        """Record probe references and tighten per-chunk PPO clip bounds in ``loss_kwargs``."""
-        valid_action_mask = loss_kwargs.get("valid_action_mask")
-        if state.captured_probe and self._probe is not None:
-            self._probe.capture_reference(
-                output_dict.pop("denoise_probe"),
-                loss_kwargs.get("loss_mask"),
-                valid_action_mask=valid_action_mask,
+    ) -> tuple[dict[str, Any], torch.Tensor]:
+        """Strip rollout transition mean before FSDP casting without mutating caller state."""
+        if forward_inputs is None or KL_CLIP_TRANSITION_MEAN not in forward_inputs:
+            raise ValueError(
+                "algorithm.kl_clip_target requires rollout transition mean "
+                f"({KL_CLIP_TRANSITION_MEAN}) in forward_inputs."
             )
-
-        if self._kl_clip_target is None:
-            return
-
-        assert state.behavior_stats is not None
-        current_stats = output_dict.pop("transition_stats")
-        conditional_kl = gaussian_transition_kl(
-            state.behavior_stats["mean"],
-            state.behavior_stats["std"],
-            current_stats["mean"],
-            current_stats["std"],
-            valid_action_mask=valid_action_mask,
-        )
-        self._apply_kl_clip(conditional_kl, loss_kwargs)
+        old_mean = forward_inputs[KL_CLIP_TRANSITION_MEAN]
+        clean_inputs = {
+            key: value
+            for key, value in forward_inputs.items()
+            if key != KL_CLIP_TRANSITION_MEAN
+        }
+        return clean_inputs, old_mean
 
     @torch.no_grad()
-    def _apply_kl_clip(
-        self, conditional_kl: torch.Tensor, loss_kwargs: dict[str, Any]
-    ) -> None:
-        assert self._kl_clip_target is not None
-        logprobs = loss_kwargs["logprobs"].detach()
-        old_logprobs = loss_kwargs["old_logprobs"].detach()
-        advantages = loss_kwargs["advantages"].detach().flatten()
-        bsz = logprobs.shape[0]
-        raw_mask = loss_kwargs.get("loss_mask")
-        if raw_mask is None:
-            loss_mask = torch.ones(bsz, device=logprobs.device, dtype=torch.bool)
-        else:
-            loss_mask = raw_mask.detach()
-        valid_action_mask = loss_kwargs.get("valid_action_mask")
+    def compute_scale(
+        self,
+        old_mean: torch.Tensor,
+        current_stats: dict[str, torch.Tensor],
+        loss_mask: torch.Tensor | None,
+        *,
+        valid_action_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute per-chunk clip scale and accumulate KL statistics for the round.
+
+        Flow-SDE transition std depends only on ``(num_steps, noise_level,
+        denoise_ind)``, which validation requires to match between rollout and
+        actor, so ``current_stats["std"]`` equals the rollout std.
+        """
+        cur_mean = current_stats["mean"]
+        cur_std = current_stats["std"]
+        conditional_kl = gaussian_transition_kl(
+            old_mean.to(device=cur_mean.device),
+            cur_std,
+            cur_mean,
+            cur_std,
+            valid_action_mask=valid_action_mask,
+        )
+        bsz = cur_mean.shape[0]
+        mask = (
+            torch.ones(bsz, device=cur_mean.device, dtype=torch.bool)
+            if loss_mask is None
+            else loss_mask.detach()
+        )
         if valid_action_mask is not None:
-            chunk_count = valid_action_mask.shape[1]
             action_mask = normalize_valid_action_mask(
                 valid_action_mask,
                 batch_size=bsz,
-                chunk_count=chunk_count,
-                device=logprobs.device,
+                chunk_count=cur_mean.shape[1],
+                device=cur_mean.device,
             )
-            loss_mask = loss_mask.to(device=logprobs.device, dtype=torch.bool).reshape(
+            mask = mask.to(device=cur_mean.device, dtype=torch.bool).reshape(
                 bsz
             ) & action_mask.any(dim=1)
-            logprobs = logprobs.reshape(bsz, chunk_count, -1).masked_fill(
-                ~action_mask.unsqueeze(-1), 0.0
-            )
-            old_logprobs = old_logprobs.reshape(bsz, chunk_count, -1).masked_fill(
-                ~action_mask.unsqueeze(-1), 0.0
-            )
-
         scale, kl, valid_mask = compute_kl_clip_scale(
-            conditional_kl.to(device=logprobs.device),
-            loss_mask,
-            self._kl_clip_target,
+            conditional_kl, mask, self._target_kl
         )
-        base_low = float(loss_kwargs["clip_ratio_low"])
-        base_high = float(loss_kwargs["clip_ratio_high"])
-        scaled_low = base_low * scale
-        scaled_high = base_high * scale
-        loss_kwargs["clip_ratio_low"] = scaled_low
-        loss_kwargs["clip_ratio_high"] = scaled_high
-
-        # Chunk-level ratio matching ``preprocess_loss_inputs`` + ``compute_ppo_actor_loss``.
-        chunk_lp = logprobs.float().reshape(bsz, -1).sum(dim=1)
-        chunk_old_lp = old_logprobs.float().reshape(bsz, -1).sum(dim=1)
-        log_ratio = torch.where(valid_mask, chunk_lp - chunk_old_lp, 0.0)
-        clip_min_lr = loss_kwargs.get("clip_log_ratio_min")
-        if clip_min_lr is not None:
-            log_ratio = torch.clamp(log_ratio, min=clip_min_lr)
-        clip_max_lr = loss_kwargs.get("clip_log_ratio_max")
-        if clip_max_lr is not None:
-            log_ratio = torch.clamp(log_ratio, max=clip_max_lr)
-        ratio = torch.where(valid_mask, torch.exp(log_ratio), 0.0)
-
-        loss1 = -advantages * ratio
-        adapted_clip = loss1 < -advantages * ratio.clamp(
-            min=1.0 - scaled_low, max=1.0 + scaled_high
-        )
-        standard_clip = loss1 < -advantages * ratio.clamp(
-            min=1.0 - base_low, max=1.0 + base_high
-        )
-        extra_clipped = adapted_clip & ~standard_clip & valid_mask
-
         finite_mask = valid_mask & torch.isfinite(kl)
         finite_kl = torch.where(finite_mask, kl, 0.0)
-        tightened = valid_mask & (scale < 1.0)
+        valid_scale = torch.where(valid_mask, scale, 0.0)
         batch_totals = torch.stack(
             (
                 finite_kl.sum(),
                 finite_mask.sum().float(),
+                valid_scale.sum(),
                 valid_mask.sum().float(),
-                tightened.sum().float(),
-                extra_clipped.sum().float(),
             )
         )
-        self._kl_clip_totals = (
-            batch_totals
-            if self._kl_clip_totals is None
-            else self._kl_clip_totals + batch_totals
+        self._totals = (
+            batch_totals if self._totals is None else self._totals + batch_totals
         )
-
-    def finish_reference(self) -> None:
-        """Reduce captured probe counts after the first global batch."""
-        if self._probe is not None:
-            self._probe.finish_reference()
-
-    def check_step(self) -> AbstractContextManager[None]:
-        """Run the post-step KL early-stopping check, overlapping async all-reduce."""
-        if self._probe is not None:
-            return self._probe.check()
-        return nullcontext()
-
-    def round_metrics(
-        self, steps_used: int, step_budget: int
-    ) -> dict[str, int | float]:
-        """Return per-round early-stopping metrics, if enabled."""
-        if self._probe is not None:
-            return self._probe.round_metrics(steps_used, step_budget)
-        return {}
-
-    def end_round(self) -> None:
-        """Release staged GPU probe tensors at the end of a training round."""
-        if self._probe is not None:
-            self._probe.end_round()
+        return scale
 
     def reduce_round_metrics(
         self, all_reduce_fn: Callable[..., dict[str, float]]
     ) -> dict[str, float]:
-        """Sum-reduce per-chunk KL-clipping sufficient statistics across DP ranks."""
-        if self._kl_clip_target is None or self._kl_clip_totals is None:
-            self._kl_clip_totals = None
+        """Sum-reduce per-chunk KL-clipping statistics across DP ranks."""
+        if self._totals is None:
             return {}
-        totals = self._kl_clip_totals.detach().cpu().tolist()
-        self._kl_clip_totals = None
-        stats = dict(zip(_KL_CLIP_STAT_KEYS, (float(x) for x in totals), strict=True))
+        totals = self._totals.detach().cpu().tolist()
+        self._totals = None
+        stats = dict(
+            zip(
+                _KL_CLIP_STAT_KEYS,
+                (float(x) for x in totals),
+                strict=True,
+            )
+        )
         reduced = all_reduce_fn(stats, op=dist.ReduceOp.SUM)
-        kl_sum, kl_count, valid_count, tightened, extra = (
+        kl_sum, kl_count, scale_sum, valid_count = (
             reduced[key] for key in _KL_CLIP_STAT_KEYS
         )
+        nonfinite = valid_count - kl_count
+        if nonfinite > 0:
+            logger.warning(
+                "openpi kl_clip: observed %.0f non-finite conditional KL sample(s) "
+                "out of %.0f valid chunk(s); NaN rows kept standard clip bounds "
+                "and +inf rows contracted to MIN_CLIP_SCALE=%.2f.",
+                nonfinite,
+                valid_count,
+                MIN_CLIP_SCALE,
+            )
         return {
-            "actor/conditional_kl_mean": kl_sum / kl_count if kl_count else 0.0,
-            "actor/kl_clip_tightened_fraction": (
-                tightened / valid_count if valid_count else 0.0
-            ),
-            "actor/kl_clip_extra_fraction": (
-                extra / valid_count if valid_count else 0.0
-            ),
+            "actor/kl_clip/kl": kl_sum / kl_count if kl_count else 0.0,
+            "actor/kl_clip/scale": scale_sum / valid_count if valid_count else 1.0,
         }
 
 
-def build_openpi_kl_controller(
-    cfg: DictConfig,
-    model: Any,
-    *,
-    score_fn: Callable[..., dict[str, Any]],
-    group: dist.ProcessGroup | None,
-) -> OpenPIKLController | None:
-    """Build an ``OpenPIKLController`` before FSDP wraps ``model``."""
+def enable_openpi_kl_rollout(model: Any) -> None:
+    """Enable rollout transition stats on a ``Pi0RL`` rollout model."""
     from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
 
-    algorithm = cfg.get("algorithm") or {}
-    kl_clip_target = algorithm.get("kl_clip_target")
-    kl_stop_enabled, kl_stop_target, cache_prefix = _parse_kl_stop_cfg(algorithm)
-    if kl_clip_target is None and not kl_stop_enabled:
-        return None
+    if not isinstance(model, Pi0RL):
+        raise NotImplementedError(
+            "OpenPI KL clipping requires Pi0RL (rollout.model.openpi.task='rl'), "
+            f"got {type(model).__name__}."
+        )
+    model.enable_transition_stats()
 
+
+def build_openpi_kl_controls(
+    model: Any,
+    *,
+    kl_clip_target: float | None,
+    kl_stop: KLStopCfg,
+    score_fn: Callable[..., dict[str, Any]],
+    group: dist.ProcessGroup | None,
+) -> tuple[OpenPIKLClipper | None, OpenPIUpdateKLProbe | None]:
+    """Build ``(OpenPIKLClipper, OpenPIUpdateKLProbe)`` before FSDP wraps ``model``."""
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL
+
+    if kl_clip_target is None and not kl_stop.enabled:
+        return None, None
     if not isinstance(model, Pi0RL):
         raise NotImplementedError(
             "OpenPI KL controls require Pi0RL (actor.model.openpi.task='rl'), "
@@ -847,15 +645,15 @@ def build_openpi_kl_controller(
         )
     model.validate_transition_stats_support()
 
+    clipper = OpenPIKLClipper(kl_clip_target) if kl_clip_target is not None else None
     probe = None
-    if kl_stop_enabled:
-        assert kl_stop_target is not None
+    if kl_stop.enabled:
+        assert kl_stop.target_kl is not None
         probe = OpenPIUpdateKLProbe(
             lambda probe_inputs: score_fn(probe_inputs, denoise_probe="score"),
-            target_kl=kl_stop_target,
+            target_kl=kl_stop.target_kl,
             group=group,
-            cache_prefix=cache_prefix,
+            cache_prefix=kl_stop.cache_prefix,
         )
         probe.configure_capture(model.select_replay_cache)
-
-    return OpenPIKLController(kl_clip_target=kl_clip_target, probe=probe)
+    return clipper, probe

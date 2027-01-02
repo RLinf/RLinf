@@ -8842,6 +8842,7 @@ def test_rollout_value_only_bootstrap_checks_policy_capability_and_config(monkey
                 "runner": {},
             }
         )
+        worker.only_eval = False
         worker.value_only_bootstrap = True
         worker.enable_opd = False
         worker.enable_cuda_graph = False

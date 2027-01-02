@@ -46,7 +46,7 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
-from rlinf.models import get_model
+from rlinf.models import configure_model_kl_rollout, get_model
 from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.scheduler import (
     Channel,
@@ -230,6 +230,12 @@ class MultiStepRolloutWorker(Worker):
         if self.cfg.rollout.get("seed", None) is not None:
             torch.manual_seed(int(self.cfg.rollout.seed) + self._rank)
         self.hf_model: BasePolicy = get_model(rollout_model_config)
+        configure_model_kl_rollout(
+            self.cfg,
+            self.hf_model,
+            rollout_model_config.model_type,
+            only_eval=self.only_eval,
+        )
         if self.value_only_bootstrap and getattr(
             type(self.hf_model), "predict_value_batch", None
         ) in (None, BasePolicy.predict_value_batch):

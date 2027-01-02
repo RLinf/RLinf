@@ -3809,6 +3809,7 @@ def test_multi_step_rollout_worker_init_worker_match_actor_precision(
         }
     )
     for attr, val in (
+        ("only_eval", False),
         ("value_only_bootstrap", False),
         ("enable_opd", False),
         ("enable_cuda_graph", False),
@@ -4547,6 +4548,8 @@ def test_embodied_fsdp_actor_forwards_algorithm_cfg_to_policy_loss(monkeypatch):
     actor.optimizer_steps = 0
     actor.critic_warmup_steps = 0
     actor.enable_sft_co_train = False
+    actor._kl_clip = None
+    actor._kl_stop = None
     actor.model = _TinyEmbodiedPolicy()
     actor.cfg = OmegaConf.create(
         {
@@ -4888,6 +4891,8 @@ def test_embodied_and_fsdp_actors_unify_clip_ratio_c_without_model_allowlist(
             actor.optimizer_steps = 0
             actor.critic_warmup_steps = 0
             actor.enable_sft_co_train = False
+            actor._kl_clip = None
+            actor._kl_stop = None
             actor.model = _TinyEmbodiedPolicy()
             actor.cfg = OmegaConf.create(
                 {
