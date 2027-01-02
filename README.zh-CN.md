@@ -47,6 +47,7 @@ rlinf train maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/12] 🔥 RLinf 支持使用 FSDP 在 LIBERO 示范数据上全参数微调 GR00T-N1.7。文档：[GR00T-N1.7 监督微调](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_gr00t.html)。
 - [2026/12] 🔥 RLinf 在推理与智能体训练中支持 checkpoint 异步保存、每步临时保存和旧文件自动清理，兼容 FSDP 与 Megatron 后端。文档：[断点续训](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/resume.html)。
 - [2026/12] 🔥 RLinf 支持在昆仑芯 XPU 上用 XProfiler 做性能剖析（`cluster.profiling` 的 `xprofiler` 后端），并补充昆仑芯上的 OpenVLA、OpenVLA-OFT、GR00T 与 π₀/π₀.₅ 训练及剖析文档。文档：[性能剖析](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/guides/profile.html)。
 - [2026/12] 🔥 RLinf 新增 EXPO-FT 离策略强化学习算法：冻结的 VLA 采样候选动作块，actor 在限定范围内修正，再由双 critic 打分选优；配套 ManiSkill 末端预插入任务、数据采集与 checkpoint 导出工具，提供 2 卡异步训练配置。论文：[EXPO-FT](https://arxiv.org/abs/2605.25477)，文档：[EXPO-FT 算法](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/reference/algorithms/expo_ft.html)、[FlexRLT 示例](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/flexrlt.html)。
@@ -249,7 +250,7 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/pi0_fast.html">π₀-FAST (LeRobot)</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/maniskill.html">OpenVLA</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/openvla_oft.html">OpenVLA-OFT</a> ✅</li>
-              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html">GR00T (N1.5, N1.6, N1.7)</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/gr00t.html">GR00T (N1.5, N1.6, N1.7)</a> ✅ · <a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/sft_gr00t.html">N1.7 SFT</a></li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/dexbotic.html">Dexbotic</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/starvla.html">StarVLA</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/lingbotvla.html">LingbotVLA 1.0</a> ✅</li>
