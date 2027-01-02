@@ -1,0 +1,19 @@
+defaults:
+  - qwen2.5-1.5b-grpo-llm_judge-fsdp
+  - _self_
+
+algorithm:
+  # CUDA FlashAttention entropy kernels are unavailable on Ascend.
+  entropy_op_type: torch
+
+rollout:
+  sglang:
+    # Use the Ascend-native SGLang attention backend.
+    attention_backend: ascend
+  # Avoid loading a duplicate HF model for first-sync validation.
+  validate_weight_first_sync: False
+
+actor:
+  model:
+    attn_implementation: flash_attention_2
+    variable_seq_lengths: True

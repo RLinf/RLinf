@@ -23,7 +23,6 @@ import torch.nn as nn
 from omegaconf import DictConfig
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.distributed.tensor import DTensor
-from torch.multiprocessing.reductions import reduce_tensor
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -67,6 +66,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
+from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
 from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
@@ -145,7 +145,7 @@ class FSDPModelManager:
         self.amp_context = self._create_amp_context()
 
         Worker.torch_platform.set_device(int(os.environ["LOCAL_RANK"]))
-        self.device = Worker.torch_platform.current_device()
+        self.device = Worker.current_device()
 
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
@@ -208,13 +208,13 @@ class FSDPModelManager:
         assert Worker.torch_platform.is_available(), (
             f"Accelerator type {Worker.torch_device_type} is not available."
         )
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        device = torch.device(f"{Worker.torch_device_type}:{local_rank}")
 
+        requested_attention = cfg.model.get("attn_implementation")
+        attn_implementation = resolve_attn_implementation(requested_attention)
         model_config = AutoConfig.from_pretrained(
             cfg.model.model_path,
             trust_remote_code=True,
-            attn_implementation=resolve_attn_implementation(),
+            attn_implementation=attn_implementation,
         )
 
         if use_gptq:
@@ -222,7 +222,7 @@ class FSDPModelManager:
 
             model_wrapper = AutoGPTQForCausalLM.from_quantized(
                 cfg.model.model_path,
-                device=device,
+                device=self.device,
                 use_triton=use_triton,
             )
             model = model_wrapper.model
@@ -250,6 +250,11 @@ class FSDPModelManager:
 
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
+
+        if requested_attention == attn_implementation:
+            AcceleratorUtil.prepare_hf_model(
+                Worker.accelerator_type, model, attn_implementation
+            )
 
         if cfg.fsdp_config.use_liger_kernel:
             self._optimize_with_liger_kernel(model)
@@ -579,12 +584,14 @@ class FSDPModelManager:
             self.ema.offload()
         self.is_weight_offloaded = True
 
-    def load_param_and_grad(self, device_id: int, load_grad: bool = False) -> None:
+    def load_param_and_grad(
+        self, device_id: int | torch.device, load_grad: bool = False
+    ) -> None:
         """
         Load FSDP parameters and gradients(options) to the specified device.
 
         Args:
-            device_id: the target device id to load parameters and gradients.
+            device_id: the target device to load parameters and gradients.
             load_grad: whether to load gradients.
         """
         self._strategy.onload_param_and_grad(self.model, device_id, load_grad)
@@ -602,12 +609,12 @@ class FSDPModelManager:
         self._strategy.offload_optimizer(self.optimizer)
         self.is_optimizer_offloaded = True
 
-    def load_optimizer(self, device_id: int) -> None:
+    def load_optimizer(self, device_id: int | torch.device) -> None:
         """
         Load optimizer states to the specified device.
 
         Args:
-            device_id: the target device id to load optimizer states.
+            device_id: the target device to load optimizer states.
         """
         if isinstance(self.optimizer, StreamedAdamW):
             self.is_optimizer_offloaded = False
@@ -1027,7 +1034,12 @@ class FSDPModelManager:
                 assert tensor is not None
                 if cpu_offload:
                     tensor = tensor.cpu()
-                buffer[name] = reduce_tensor(tensor) if use_cuda_ipc else tensor
+                # Accelerator extensions can replace the reducer after module import.
+                buffer[name] = (
+                    torch.multiprocessing.reductions.reduce_tensor(tensor)
+                    if use_cuda_ipc
+                    else tensor
+                )
             del gathered
             if index == 0:
                 buffer["bucket_length"] = torch.tensor(

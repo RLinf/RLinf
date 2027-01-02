@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import transformers.utils as transformers_utils
 
+from rlinf.scheduler import Worker
+from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -46,14 +48,17 @@ def _is_available(implementation: str) -> bool:
         return False
 
 
-def resolve_attn_implementation(preferred: str = "flash_attention_2") -> str:
-    """Return `preferred`, or the closest implementation this venv can run.
+def resolve_attn_implementation(preferred: str | None = None) -> str:
+    """Resolve an explicit backend or default to the installed flash variants.
 
-    Images built for sm90+ ship FA4 instead of FA2, and platforms without
-    flash-attn (Ascend, MUSA) ship neither, so a hard-coded ``flash_attention_2``
-    fails there. Fall back to another installed flash variant when there is one,
-    and to ``sdpa`` otherwise.
+    Explicit requests can use accelerator-native implementations. Automatic
+    selection prefers the FA2 package, then other flash variants, then SDPA.
     """
+    if preferred and AcceleratorUtil.supports_native_attention(
+        Worker.accelerator_type, preferred
+    ):
+        return preferred
+    preferred = preferred or "flash_attention_2"
     if _is_available(preferred):
         return preferred
     for implementation in _FLASH_IMPLEMENTATIONS:

@@ -17,8 +17,18 @@ from omegaconf import DictConfig
 from rlinf.scheduler.worker.worker import Worker
 
 
-def get_actor_worker(cfg: DictConfig) -> type[Worker]:
+def get_actor_worker(cfg: DictConfig, *, multi_agent: bool = False) -> type[Worker]:
+    """Select the actor for the configured training backend.
+
+    Args:
+        cfg: Training configuration.
+        multi_agent: Use the multi-agent actor for dynamic rollout batches.
+    """
     if cfg.actor.training_backend == "fsdp":
+        if multi_agent:
+            from .ma_fsdp_actor_worker import MAFSDPActor
+
+            return MAFSDPActor
         if cfg.runner.get("task_type", None) == "embodied" and cfg.runner.get(
             "use_training_pipeline", False
         ):
@@ -41,6 +51,10 @@ def get_actor_worker(cfg: DictConfig) -> type[Worker]:
 
         return FSDPActor
     elif cfg.actor.training_backend == "megatron":
+        if multi_agent:
+            from .ma_megatron_actor_worker import MAMegatronActor
+
+            return MAMegatronActor
         from .megatron_actor_worker import MegatronActor
 
         return MegatronActor

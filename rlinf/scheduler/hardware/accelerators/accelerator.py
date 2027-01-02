@@ -181,6 +181,7 @@ class DeviceIpcRuntime:
 class AcceleratorManager:
     """Base Manager for accelerator-related operations."""
 
+    statistics_dtype: ClassVar[torch.dtype] = torch.float64
     manager_register: dict[AcceleratorType, type["AcceleratorManager"]] = {}
     profiling_config_register: dict[AcceleratorType, type["ProfileConfig"]] = {}
     profile_backend_register: dict[str, type["ProfileConfig"]] = {}
@@ -328,6 +329,16 @@ class AcceleratorManager:
     @staticmethod
     def setup_worker_torch() -> None:
         """Install torch adaptations for a worker process on this accelerator."""
+        return None
+
+    @staticmethod
+    def supports_native_attention(implementation: str) -> bool:
+        """Return whether the accelerator provides this HF attention implementation."""
+        return False
+
+    @staticmethod
+    def prepare_hf_model(model: torch.nn.Module, implementation: str) -> None:
+        """Prepare a newly loaded HF model for the selected attention implementation."""
         return None
 
     @staticmethod
@@ -553,6 +564,14 @@ class AcceleratorUtil:
         return visible_devices
 
     @staticmethod
+    def get_statistics_dtype(device_type: str) -> torch.dtype:
+        """Return the reduction precision supported by the tensor's device type."""
+        for manager in AcceleratorManager.manager_register.values():
+            if manager.get_device_type() == device_type:
+                return manager.statistics_dtype
+        return torch.float64
+
+    @staticmethod
     def get_ccl_backend(accelerator_type: AcceleratorType):
         """Get the CCL backend based on the accelerator type.
 
@@ -659,6 +678,23 @@ class AcceleratorUtil:
         manager = AcceleratorManager.manager_register.get(accelerator_type)
         if manager is not None:
             manager.setup_worker_torch()
+
+    @staticmethod
+    def supports_native_attention(
+        accelerator_type: AcceleratorType, implementation: str
+    ) -> bool:
+        """Check for native attention support independent of installed flash-attn packages."""
+        manager = AcceleratorManager.manager_register.get(accelerator_type)
+        return manager is not None and manager.supports_native_attention(implementation)
+
+    @staticmethod
+    def prepare_hf_model(
+        accelerator_type: AcceleratorType, model: torch.nn.Module, implementation: str
+    ) -> None:
+        """Apply the accelerator's attention setup before wrapping an HF model."""
+        manager = AcceleratorManager.manager_register.get(accelerator_type)
+        if manager is not None:
+            manager.prepare_hf_model(model, implementation)
 
     @staticmethod
     def get_device_type(accelerator_type: AcceleratorType) -> str | None:

@@ -1118,7 +1118,7 @@ def all_reduce_valid_tokens(
     device = (
         "cpu"
         if torch.distributed.get_backend(dp_group) == "gloo" or torch_platform is None
-        else torch_platform.current_device()
+        else Worker.current_device(torch_platform)
     )
     total = count_valid_tokens(mask, device=device)
     torch.distributed.all_reduce(

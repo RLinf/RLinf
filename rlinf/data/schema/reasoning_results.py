@@ -581,8 +581,8 @@ class RolloutResult:
         max_response_len = training_seq_length - data_seq_length
 
         # when do_down_sample is enabled, there might be no valid rewards
+        device = Worker.current_device()
         if self.rewards is not None and self.rewards.numel() == 0:
-            device = Worker.torch_device_type
             batch = {
                 "input_ids": torch.zeros(
                     (0, training_seq_length), dtype=torch.long, device=device
@@ -664,13 +664,13 @@ class RolloutResult:
         )  # [B, training_seq_length]
 
         batch = {
-            "input_ids": input_ids.to(Worker.torch_device_type),
-            "attention_mask": attention_mask.to(Worker.torch_device_type),
-            "response_mask": response_mask.to(Worker.torch_device_type),
-            "is_end": is_end.to(Worker.torch_device_type),
-            "position_ids": position_ids.to(Worker.torch_device_type),
-            "prompt_lengths": prompt_lengths.to(Worker.torch_device_type),
-            "response_lengths": response_lengths.to(Worker.torch_device_type),
+            "input_ids": input_ids.to(device),
+            "attention_mask": attention_mask.to(device),
+            "response_mask": response_mask.to(device),
+            "is_end": is_end.to(device),
+            "position_ids": position_ids.to(device),
+            "prompt_lengths": prompt_lengths.to(device),
+            "response_lengths": response_lengths.to(device),
         }
 
         if (
@@ -681,7 +681,7 @@ class RolloutResult:
 
         if self.advantages is not None:
             if isinstance(self.advantages, torch.Tensor):
-                batch["advantages"] = self.advantages.to(Worker.torch_device_type)
+                batch["advantages"] = self.advantages.to(device)
             else:
                 response_attention_mask = attention_mask[
                     :, -max_response_len:
@@ -689,17 +689,17 @@ class RolloutResult:
                 advantages = torch.tensor(self.advantages, dtype=torch.float32).reshape(
                     -1, 1
                 )  # [B, 1]
-                advantages = response_attention_mask.float().to(
-                    Worker.torch_device_type
-                ) * advantages.to(Worker.torch_device_type)
-                batch["advantages"] = advantages.to(Worker.torch_device_type)
+                advantages = response_attention_mask.float().to(device) * advantages.to(
+                    device
+                )
+                batch["advantages"] = advantages.to(device)
 
         if self.rewards is not None:
-            batch["rewards"] = self.rewards.to(Worker.torch_device_type)
+            batch["rewards"] = self.rewards.to(device)
         if self.values is not None:
-            batch["values"] = self.values.to(Worker.torch_device_type)
+            batch["values"] = self.values.to(device)
         if self.returns is not None:
-            batch["returns"] = self.returns.to(Worker.torch_device_type)
+            batch["returns"] = self.returns.to(device)
         if self.rollout_logprobs is not None:
             logprobs = batch_pad_to_fixed_len(
                 [
@@ -709,13 +709,11 @@ class RolloutResult:
                 max_batch_len=max_response_len,
                 pad_token=0,
             )
-            batch["rollout_logprobs"] = logprobs.to(Worker.torch_device_type)
+            batch["rollout_logprobs"] = logprobs.to(device)
         if self.recomputed_logprobs is not None:
-            batch["recomputed_logprobs"] = self.recomputed_logprobs.to(
-                Worker.torch_device_type
-            )
+            batch["recomputed_logprobs"] = self.recomputed_logprobs.to(device)
         if self.ref_logprobs is not None:
-            batch["ref_logprobs"] = self.ref_logprobs.to(Worker.torch_device_type)
+            batch["ref_logprobs"] = self.ref_logprobs.to(device)
         return batch
 
     @staticmethod

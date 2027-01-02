@@ -1206,6 +1206,23 @@ class Worker(metaclass=WorkerMeta):
 
         return Channel.connect(name=channel_name, current_worker=self)
 
+    @classmethod
+    def current_device(cls, torch_platform: Any = None) -> torch.device:
+        """Resolve the active device, preserving the worker type for integer indices.
+
+        Args:
+            torch_platform: Platform providing the current device. Defaults to the
+                worker's platform.
+        """
+        if torch_platform is None:
+            if cls.torch_device_type in (None, "cpu"):
+                return torch.device("cpu")
+            torch_platform = cls.torch_platform
+        current = torch_platform.current_device()
+        if isinstance(current, (str, torch.device)):
+            return torch.device(current)
+        return torch.device(cls.torch_device_type, current)
+
     def _resolve_http_local_device(self) -> torch.device:
         if (
             not self.has_accelerator
