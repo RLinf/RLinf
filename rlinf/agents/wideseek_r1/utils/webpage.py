@@ -37,6 +37,7 @@ class WebPageCache:
         self.cache_file = cache_file
         self.cache = OrderedDict()
         self.lock = threading.Lock()
+        self._save_lock = threading.Lock()
         self.stats = {"hits": 0, "misses": 0, "evictions": 0}
         self.save_interval = save_interval
         self.operations_since_save = 0
@@ -124,20 +125,21 @@ class WebPageCache:
 
     def save_to_file(self):
         try:
-            with self.lock:
-                ordered_cache = []
-                for key, value in self.cache.items():
-                    ordered_cache.append((key, value))
+            with self._save_lock:
+                with self.lock:
+                    ordered_cache = []
+                    for key, value in self.cache.items():
+                        ordered_cache.append((key, value))
 
-                cache_data = {
-                    "cache_ordered": ordered_cache,
-                    "stats": self.stats,
-                    "max_size": self.max_size,
-                    "saved_at": time.time(),
-                }
+                    cache_data = {
+                        "cache_ordered": ordered_cache,
+                        "stats": self.stats,
+                        "max_size": self.max_size,
+                        "saved_at": time.time(),
+                    }
 
-            with open(self.cache_file, "w", encoding="utf-8") as f:
-                json.dump(cache_data, f, indent=2, ensure_ascii=False)
+                with open(self.cache_file, "w", encoding="utf-8") as f:
+                    json.dump(cache_data, f, indent=2, ensure_ascii=False)
 
         except Exception as e:
             print(
