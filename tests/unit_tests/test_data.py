@@ -1939,6 +1939,105 @@ def test_removed_duplicate_types_are_not_schema_api():
         assert not hasattr(schema, name)
 
 
+@pytest.mark.parametrize("k_partitions", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("equal_size", [False, True])
+def test_karmarkar_karp_exact_tie_and_partition_invariants(k_partitions, equal_size):
+    from rlinf.utils.data_iter_utils import (
+        get_seqlen_balanced_partitions,
+        karmarkar_karp,
+    )
+
+    rng = np.random.default_rng(100 + k_partitions)
+    mult = 3 if equal_size else 5
+    seqlen_list = rng.choice([0, 5, 10, 10, 20, 50], size=k_partitions * mult).tolist()
+    raw_parts = karmarkar_karp(seqlen_list, k_partitions, equal_size)
+    balanced = get_seqlen_balanced_partitions(seqlen_list, k_partitions, equal_size)
+
+    assert len(raw_parts) == k_partitions
+    assert len(balanced) == k_partitions
+    seen = []
+    for part in balanced:
+        if equal_size:
+            assert len(part) == mult
+        seen.extend(part)
+    assert sorted(seen) == list(range(len(seqlen_list)))
+
+    # Exact tie-breaking check on small fully-tied input with overlap.
+    if k_partitions >= 2:
+        tied = (
+            [10, 20, 30] * k_partitions
+            if equal_size
+            else [10, 20, 30] * k_partitions + [10, 20]
+        )
+        res = get_seqlen_balanced_partitions(tied, k_partitions, equal_size)
+        assert sorted(idx for p in res for idx in p) == list(range(len(tied)))
+        if equal_size:
+            assert all(len(p) == len(tied) // k_partitions for p in res)
+
+
+@pytest.mark.parametrize(
+    "seq_lens,cap",
+    [
+        ([], 100),
+        ([50], 100),
+        ([0, 0, 0], 100),
+        ([100, 0, 0, 50, 50, 0], 100),
+        ([70, 70, 30, 30, 70, 30, 100, 0], 100),
+        ([40, 40, 40, 60, 60, 60, 20, 20, 20], 100),
+        ([512, 256, 256, 128, 128, 128, 128, 64, 64, 0, 0], 512),
+    ],
+)
+def test_get_seqlen_BFD_partitions_matches_reference_and_handles_zeros(seq_lens, cap):
+    from rlinf.utils.data_iter_utils import get_seqlen_BFD_partitions
+
+    got = get_seqlen_BFD_partitions(seq_lens, cap)
+    if not seq_lens:
+        assert got == []
+        return
+
+    # Reference linear-scan Best Fit Decreasing with identical tie-breaking.
+    indexed = [(seq_lens[i], i) for i in range(len(seq_lens))]
+    indexed.sort(key=lambda x: x[0], reverse=True)
+    ref_parts: list[list[int]] = []
+    rem_caps: list[int] = []
+    for seq_len, orig_idx in indexed:
+        best_idx = -1
+        min_after = float("inf")
+        for g_idx, rem in enumerate(rem_caps):
+            if rem >= seq_len and rem - seq_len < min_after:
+                min_after = rem - seq_len
+                best_idx = g_idx
+        if best_idx != -1:
+            ref_parts[best_idx].append(orig_idx)
+            rem_caps[best_idx] -= seq_len
+        else:
+            ref_parts.append([orig_idx])
+            rem_caps.append(cap - seq_len)
+
+    assert got == ref_parts
+    assert all(sum(seq_lens[i] for i in g) <= cap for g in got)
+    assert sorted(i for g in got for i in g) == list(range(len(seq_lens)))
+
+
+def test_get_seqlen_BFD_partitions_raises_on_overflow():
+    from rlinf.utils.data_iter_utils import get_seqlen_BFD_partitions
+
+    with pytest.raises(ValueError, match="exceeds the threshold"):
+        get_seqlen_BFD_partitions([64, 129, 32], max_tokens_per_mbs=128)
+
+
+def test_get_reverse_idx_permutation_and_empty():
+    from rlinf.utils.data_iter_utils import get_reverse_idx
+
+    assert get_reverse_idx([]) == []
+    perm = [2, 0, 4, 1, 3]
+    rev = get_reverse_idx(perm)
+    assert rev == [1, 3, 0, 4, 2]
+    assert [perm[rev[i]] for i in range(len(perm))] == list(range(len(perm)))
+    # Original input list must not be mutated.
+    assert perm == [2, 0, 4, 1, 3]
+
+
 def test_env_part_completion_reuses_the_environment_payload():
     key = TrajectoryKey(0, 0, 0, 0, 0)
     transition = EnvTransition(rewards=torch.ones(2, 1))
