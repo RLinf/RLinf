@@ -73,6 +73,8 @@ actor:
     relative_action: True
     relative_action_per_horizon: False
     load_to_device: False
+    # Compile each DiT block with torch.compile instead of four attention helpers.
+    compile_dit_blocks: False
 
   optim:
     lr: 1.0e-5
