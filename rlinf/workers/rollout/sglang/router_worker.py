@@ -383,34 +383,45 @@ class SGLangRouterWorker(Worker):
             )
         self._registered[server_url] = worker_id
 
-        deadline = time.perf_counter() + timeout
-        status: dict = {}
-        while time.perf_counter() < deadline:
-            time.sleep(poll_interval)
-            r = client.request("GET", f"/workers/{worker_id}", timeout_s=10.0)
-            if r.status == 404:
-                continue  # router hasn't persisted the row yet — keep polling
-            r.raise_for_status(f"{self._router_url}/workers/{worker_id}")
-            status = r.json()
-            job = status.get("job_status") or {}
-            if job.get("status") == "failed":
-                raise RuntimeError(f"Router refused worker {server_url!r}: {job!r}")
-            if job.get("status") in ("pending", "processing"):
-                # is_healthy flips true mid-workflow, before the
-                # registration job finishes; verifying that early races
-                # the metadata attach.
-                continue
-            if status.get("is_healthy"):
-                self.log_info(
-                    f"Worker {server_url!r} active (id={worker_id}, "
-                    f"model_id={status.get('model_id')!r})."
+        try:
+            deadline = time.perf_counter() + timeout
+            status: dict = {}
+            while time.perf_counter() < deadline:
+                time.sleep(poll_interval)
+                r = client.request("GET", f"/workers/{worker_id}", timeout_s=10.0)
+                if r.status == 404:
+                    continue  # router hasn't persisted the row yet — keep polling
+                r.raise_for_status(f"{self._router_url}/workers/{worker_id}")
+                status = r.json()
+                job = status.get("job_status") or {}
+                if job.get("status") == "failed":
+                    raise RuntimeError(f"Router refused worker {server_url!r}: {job!r}")
+                if job.get("status") in ("pending", "processing"):
+                    # is_healthy flips true mid-workflow, before the
+                    # registration job finishes; verifying that early races
+                    # the metadata attach.
+                    continue
+                if status.get("is_healthy"):
+                    self.log_info(
+                        f"Worker {server_url!r} active (id={worker_id}, "
+                        f"model_id={status.get('model_id')!r})."
+                    )
+                    self._verify_worker_metadata(server_url, worker_id)
+                    return status
+            raise RuntimeError(
+                f"Worker {server_url!r} (id={worker_id}) did not become healthy "
+                f"within {timeout:.0f}s; last status={status!r}."
+            )
+        except BaseException:
+            try:
+                if self._registered.get(server_url) == worker_id:
+                    self.unregister_server(server_url)
+            except Exception as cleanup_error:
+                self.log_warning(
+                    f"Failed to unregister worker {server_url!r} (id={worker_id}) "
+                    f"after registration failure: {cleanup_error}"
                 )
-                self._verify_worker_metadata(server_url, worker_id)
-                return status
-        raise RuntimeError(
-            f"Worker {server_url!r} (id={worker_id}) did not become healthy "
-            f"within {timeout:.0f}s; last status={status!r}."
-        )
+            raise
 
     def _verify_worker_metadata(self, server_url: str, worker_id: str) -> None:
         """Read a registered worker's row back and require /server_info metadata.
