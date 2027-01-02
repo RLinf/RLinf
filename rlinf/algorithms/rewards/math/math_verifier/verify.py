@@ -344,6 +344,39 @@ def call_with_timeout(func, *args, timeout=3, **kwargs):
     return output_queue.get()
 
 
+_PERCENT_MARK = re.compile(r"%|(^|\W)percent(age)?($|\W)")
+
+
+def _has_percent(text: str) -> bool:
+    """Whether an answer, before ``strip_string``, is written as a percent."""
+    return _PERCENT_MARK.search(text) is not None
+
+
+def _percent_as_fraction(value: str) -> list[str]:
+    """Return a plain number whose percent mark was stripped, divided by 100."""
+    return [str(parse_digits(value) / 100)] if is_digit(value) else []
+
+
+def _percent_equal(
+    raw_answer: str, answer: str, raw_solution: str, solution: str
+) -> bool:
+    """Compare two stripped answers, reading a percent on one side as a fraction.
+
+    A percent on one side also matches its fraction (50\\% and 0.5). Scaling by
+    100 without a percent would pay 500 or 0.05 for a reference of 5.
+    """
+    answers, solutions = [answer], [solution]
+    if _has_percent(raw_answer) and not _has_percent(raw_solution):
+        answers += _percent_as_fraction(answer)
+    elif _has_percent(raw_solution) and not _has_percent(raw_answer):
+        solutions += _percent_as_fraction(solution)
+    return any(
+        math_equal(a, s, include_percentage=False, timeout=False)
+        for a in answers
+        for s in solutions
+    )
+
+
 def process_results(answer, solution):
     try:
         extracted_answer = extract_answer(answer, "math", use_last_number=False)
@@ -359,10 +392,20 @@ def process_results(answer, solution):
             "",
         ]:
             retval = False
-        elif math_equal(extracted_answer, extracted_solution, timeout=False):
-            retval = True
         else:
-            retval = False
+            raw_answer = extract_answer(
+                answer, "math", use_last_number=False, strip=False
+            )
+            raw_solution = extract_answer(
+                solution,
+                "math",
+                use_last_number=False,
+                must_match_pattern=False,
+                strip=False,
+            )
+            retval = _percent_equal(
+                raw_answer, extracted_answer, raw_solution, extracted_solution
+            )
 
         return retval, (extracted_answer, extracted_solution)
     except Exception:

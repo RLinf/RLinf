@@ -372,7 +372,10 @@ def choice_answer_clean(pred: str):
     return pred
 
 
-def extract_answer(pred_str, data_name, use_last_number=True, must_match_pattern=True):
+def extract_answer(
+    pred_str, data_name, use_last_number=True, must_match_pattern=True, strip=True
+):
+    """Extract the final answer; ``strip=False`` skips ``strip_string``, which drops ``%``."""
     pred_str = pred_str.replace("\u043a\u0438", "")
     if data_name in ["mmlu_stem", "sat_math", "aqua", "gaokao2023"]:
         return choice_answer_clean(pred_str)
@@ -440,5 +443,7 @@ def extract_answer(pred_str, data_name, use_last_number=True, must_match_pattern
         pred = pred[:-1]
     if pred != "" and pred[-1] == "/":
         pred = pred[:-1]
+    if not strip:
+        return pred
     pred = strip_string(pred, skip_unit=data_name in ["carp_en", "minerva_math"])
     return pred
