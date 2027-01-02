@@ -2108,6 +2108,68 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
         raise ValueError("SGLang patch sync requires resident serving weights")
 
 
+def _validate_openpi_batch_invariant_cfg(cfg: DictConfig, only_eval: bool) -> None:
+    """Validate OpenPI ``batch_invariant_ops`` across actor and rollout configs."""
+    actor_openpi_cfg = (
+        OmegaConf.select(cfg, "actor.model.openpi", default=None)
+        if not only_eval
+        else None
+    )
+    rollout_openpi_cfg = OmegaConf.select(cfg, "rollout.model.openpi", default=None)
+
+    actor_value = False
+    if actor_openpi_cfg is not None and "batch_invariant_ops" in actor_openpi_cfg:
+        actor_value = actor_openpi_cfg.get("batch_invariant_ops")
+        if not isinstance(actor_value, bool):
+            raise ValueError(
+                "Expected a boolean for actor.model.openpi.batch_invariant_ops, "
+                f"got {actor_value!r}."
+            )
+
+    has_rollout_override = (
+        rollout_openpi_cfg is not None and "batch_invariant_ops" in rollout_openpi_cfg
+    )
+    rollout_value = None
+    if has_rollout_override:
+        rollout_value = rollout_openpi_cfg.get("batch_invariant_ops")
+        if not isinstance(rollout_value, bool):
+            raise ValueError(
+                "Expected a boolean for rollout.model.openpi.batch_invariant_ops, "
+                f"got {rollout_value!r}."
+            )
+
+    rollout_cfg = cfg.get("rollout") or {}
+    rollout_backend = rollout_cfg.get("rollout_backend", "huggingface")
+
+    if only_eval:
+        if rollout_value and rollout_backend != "huggingface":
+            raise ValueError(
+                "rollout.model.openpi.batch_invariant_ops=True requires "
+                "rollout.rollout_backend='huggingface', "
+                f"got rollout_backend={rollout_backend!r}."
+            )
+        return
+
+    if (actor_value or rollout_value) and rollout_backend != "huggingface":
+        raise ValueError(
+            "openpi.batch_invariant_ops=True requires "
+            "rollout.rollout_backend='huggingface', "
+            f"got rollout_backend={rollout_backend!r}."
+        )
+    if (
+        rollout_backend == "huggingface"
+        and has_rollout_override
+        and rollout_value != actor_value
+    ):
+        logging.warning(
+            "rollout.model.openpi.batch_invariant_ops=%s overrides "
+            "actor.model.openpi.batch_invariant_ops=%s; rollout and actor will "
+            "use different operator paths.",
+            rollout_value,
+            actor_value,
+        )
+
+
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -2207,6 +2269,7 @@ def validate_embodied_cfg(cfg):
         if not only_eval:
             build_prefix_off_policy_algorithm(cfg)
     if model_type == SupportedModel.OPENPI:
+        _validate_openpi_batch_invariant_cfg(cfg, only_eval)
         if only_eval and model_cfg.openpi.get("short_memory", False):
             eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
             for env_path, env_cfg in eval_env_cfgs.items():

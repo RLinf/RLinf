@@ -28,7 +28,7 @@ import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .short_memory import factorized_space_time_attention, fixed_relative_time_encoding
-from .utils import _str_to_dtype
+from .utils import _str_to_dtype, linear_cls_for_ops
 
 PatchEmbedFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
 LinearFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
@@ -54,8 +54,18 @@ def posemb_sincos_2d(
 class Float32Conv2d(nn.Conv2d):
     """Run patch embedding in FP32 through the module's forward boundary."""
 
-    def __init__(self, *args, patch_embed_fn: PatchEmbedFn | None = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        patch_embed_fn: PatchEmbedFn | None = None,
+        batch_invariant_ops: bool = False,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
+        if batch_invariant_ops and patch_embed_fn is None:
+            from .batch_invariant import batch_invariant_patch_embedding
+
+            patch_embed_fn = batch_invariant_patch_embedding
         self.patch_embed_fn = patch_embed_fn
 
     @property
@@ -93,11 +103,13 @@ class MlpBlock(nn.Module):
         dim: int,
         mlp_dim: int | None = None,
         dropout: float = 0.0,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
         mlp_dim = mlp_dim or 4 * dim
-        self.fc1 = nn.Linear(dim, mlp_dim)
-        self.fc2 = nn.Linear(mlp_dim, dim)
+        linear_cls = linear_cls_for_ops(batch_invariant_ops)
+        self.fc1 = linear_cls(dim, mlp_dim)
+        self.fc2 = linear_cls(mlp_dim, dim)
         self.dropout = nn.Dropout(dropout)
 
         nn.init.xavier_uniform_(self.fc1.weight)
@@ -123,17 +135,30 @@ class Encoder1DBlock(nn.Module):
         mlp_dim: int | None = None,
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
+        batch_invariant_ops: bool = False,
         linear_fn: LinearFn | None = None,
+        batch_invariant_attention: bool | None = None,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        if batch_invariant_ops and linear_fn is None:
+            from .batch_invariant import batch_invariant_linear
+
+            linear_fn = batch_invariant_linear
         self.linear_fn = linear_fn
+        self.batch_invariant_attention = (
+            batch_invariant_ops
+            if batch_invariant_attention is None
+            else batch_invariant_attention
+        )
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         self.attn = nn.MultiheadAttention(
             dim, num_heads, dropout=dropout, batch_first=True
         )
-        self.mlp = MlpBlock(dim, mlp_dim, dropout)
+        self.mlp = MlpBlock(
+            dim, mlp_dim, dropout, batch_invariant_ops=batch_invariant_ops
+        )
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
 
@@ -160,19 +185,23 @@ class Encoder1DBlock(nn.Module):
             y = factorized_space_time_attention(
                 self.attn, y.reshape(shape), frame_mask
             ).reshape_as(x)
-        elif self.linear_fn is not None:
+        elif self.linear_fn is not None or self.batch_invariant_attention:
             batch, length, width = y.shape
             heads = self.attn.num_heads
-            qkv = self.linear_fn(
-                y, self.attn.in_proj_weight, self.attn.in_proj_bias
-            ).reshape(batch, length, 3, heads, width // heads)
+            proj_fn = self.linear_fn if self.linear_fn is not None else F.linear
+            qkv = proj_fn(y, self.attn.in_proj_weight, self.attn.in_proj_bias).reshape(
+                batch, length, 3, heads, width // heads
+            )
             q, k, v = (part.transpose(1, 2) for part in qkv.unbind(dim=2))
             dropout_p = self.attn.dropout if self.training else 0.0
-            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            if self.batch_invariant_attention:
+                with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                    y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+            else:
                 y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
             y = y.transpose(1, 2).reshape(batch, length, width)
             out_proj = self.attn.out_proj
-            if type(out_proj) in (
+            if self.linear_fn is not None and type(out_proj) in (
                 nn.Linear,
                 nn.modules.linear.NonDynamicallyQuantizableLinear,
             ):
@@ -223,6 +252,7 @@ class Encoder(nn.Module):
         use_gradient_checkpointing: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
         self.temporal_layers = tuple(temporal_layers)
@@ -249,6 +279,7 @@ class Encoder(nn.Module):
                     mlp_dim,
                     dropout,
                     pytorch_numerics=pytorch_numerics,
+                    batch_invariant_ops=batch_invariant_ops,
                 )
                 for _ in range(depth)
             ]
@@ -308,6 +339,7 @@ class SigLIPViT(nn.Module):
         pytorch_numerics: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
+        batch_invariant_ops: bool = False,
     ):
         super().__init__()
 
@@ -330,6 +362,7 @@ class SigLIPViT(nn.Module):
             stride=self.patch_size,
             padding=0,
             bias=True,
+            batch_invariant_ops=batch_invariant_ops,
         )
 
         # Positional embedding — stored as learnable parameter (matching JAX)
@@ -349,11 +382,13 @@ class SigLIPViT(nn.Module):
             use_gradient_checkpointing=use_gradient_checkpointing,
             temporal_layers=temporal_layers,
             drop_history_layer=drop_history_layer,
+            batch_invariant_ops=batch_invariant_ops,
         )
 
         # Output head: projects width -> num_classes (used when num_classes matches PaliGemma width)
         if num_classes > 0:
-            self.head = nn.Linear(self.width, num_classes)
+            linear_cls = linear_cls_for_ops(batch_invariant_ops)
+            self.head = linear_cls(self.width, num_classes)
             nn.init.zeros_(self.head.weight)
             nn.init.zeros_(self.head.bias)
         else:
@@ -365,7 +400,12 @@ class SigLIPViT(nn.Module):
 
         # MAP head for pool_type="map"
         if pool_type == "map":
-            self.map_head = MAPHead(self.width, self.num_heads, self.mlp_dim)
+            self.map_head = MAPHead(
+                self.width,
+                self.num_heads,
+                self.mlp_dim,
+                batch_invariant_ops=batch_invariant_ops,
+            )
 
         # Determine expected input size for pos emb
         # Default input is 224x224, so features = 14x14 with patch_size=16
@@ -467,13 +507,19 @@ class SigLIPViT(nn.Module):
 class MAPHead(nn.Module):
     """Multihead Attention Pooling head."""
 
-    def __init__(self, dim: int, num_heads: int, mlp_dim: int | None = None):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        mlp_dim: int | None = None,
+        batch_invariant_ops: bool = False,
+    ):
         super().__init__()
         self.probe = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.xavier_uniform_(self.probe)
         self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
         self.norm = nn.LayerNorm(dim, eps=1e-6)
-        self.mlp = MlpBlock(dim, mlp_dim)
+        self.mlp = MlpBlock(dim, mlp_dim, batch_invariant_ops=batch_invariant_ops)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B = x.shape[0]
