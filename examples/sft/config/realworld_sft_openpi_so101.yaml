@@ -47,6 +47,7 @@ actor:
     openpi:
       embed_dtype: bf16
       task: sft
+      embed_dtype: bf16
     openpi_data:
       norm_stats_path: /path/to/norm_stats.json
   optim:
