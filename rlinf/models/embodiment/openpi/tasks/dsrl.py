@@ -20,7 +20,7 @@ from typing import Any, Literal, Sequence
 import torch
 import torch.nn.functional as F
 
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.modules.compact_encoders import (
     CompactMultiQHead,
     CompactStateEncoder,
@@ -42,7 +42,7 @@ class Pi0DSRLConfig:
     hidden_dims: tuple[int, ...] = (128, 128, 128)
 
 
-class Pi0DSRL(EnvIO, Pi0):
+class Pi0DSRL(EnvIO, Pi0, BasePolicy):
     """Off-policy DSRL: SAC in noise space with a frozen Pi0 decoder."""
 
     def __init__(
@@ -182,6 +182,12 @@ class Pi0DSRL(EnvIO, Pi0):
             return self.sac_q_forward(**kwargs)
         raise NotImplementedError(
             f"{type(self).__name__} only supports SAC / SAC_Q; got {forward_type!r}."
+        )
+
+    def default_forward(self, **kwargs):
+        del kwargs
+        raise NotImplementedError(
+            "Pi0DSRL trains through ForwardType.SAC / SAC_Q and does not support default_forward."
         )
 
     def sac_forward(

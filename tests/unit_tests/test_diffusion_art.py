@@ -45,11 +45,12 @@ from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
 from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
+from rlinf.utils.nested_dict_process import select_nested_rows
 from rlinf.workers.actor.fsdp_art_policy_worker import (
     EmbodiedARTFSDPPolicy,
     _art_mask_count_metrics,
 )
-from rlinf.workers.rollout.hf.art_huggingface_worker import ARTMultiStepRolloutWorker
+from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
 def test_art_velocity_target_validation_and_prompt_windows(monkeypatch):
@@ -351,9 +352,11 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     torch.testing.assert_close(inputs["art_sigmas"], 1 - selected / 4)
     torch.testing.assert_close(inputs["art_sigmas_next"], 0.75 - selected / 4)
     assert selected.shape == (rows, 2)
+    from rlinf.algorithms.diffusion.velocity import filter_velocity_condition_inputs
+
     for window in windows:
-        batch = worker._index_nested(worker.rollout_batch, window)
-        replay = worker._model_forward_inputs(batch["forward_inputs"])
+        batch = select_nested_rows(worker.rollout_batch, window)
+        replay = filter_velocity_condition_inputs(batch["forward_inputs"])
         # Flattened rows are decision-major, so the episode is the row modulo 4.
         assert replay["observation/state"][:, 0].tolist() == (window % 4).tolist()
         assert not any(key.startswith("art_") for key in replay)
@@ -611,10 +614,10 @@ class _VelocityPolicy(torch.nn.Module):
         super().__init__()
         self.offset = torch.nn.Parameter(torch.zeros(4, 4, 3))
 
-    def forward(self, forward_type, forward_inputs, art_inputs, compute_values):
+    def forward(self, forward_type, forward_inputs, velocity_inputs, compute_values):
         ids = forward_inputs["observation/state"][:, 0].long()
-        assert forward_type == ForwardType.ART
-        return {"v_theta": art_inputs["x_t"] + self.offset[ids]}
+        assert forward_type == ForwardType.VELOCITY
+        return {"v_theta": velocity_inputs["x_t"] + self.offset[ids]}
 
 
 @pytest.fixture
@@ -950,10 +953,12 @@ def test_image_video_art_keep_full_latents_and_recompute_the_reference(
             super().__init__()
             self.offset = torch.nn.Parameter(torch.zeros(4, *latent_shape))
 
-        def forward(self, forward_type, forward_inputs, art_inputs, compute_values):
+        def forward(
+            self, forward_type, forward_inputs, velocity_inputs, compute_values
+        ):
             ids = forward_inputs["observation/state"][:, 0].long()
-            assert forward_type == ForwardType.ART
-            return {"v_theta": art_inputs["x_t"] + self.offset[ids]}
+            assert forward_type == ForwardType.VELOCITY
+            return {"v_theta": velocity_inputs["x_t"] + self.offset[ids]}
 
     actor = _cpu_art_actor(cpu_art_backend)
     actor.cfg.actor.model.model_type = model_type
@@ -1112,15 +1117,13 @@ def test_diffusion_art_forward_preserves_nft_velocity(model_type, cfg_enabled):
         mask = torch.ones_like(condition)
         mask[:, :, 0] = 0
         inputs.update(latent_condition=condition, first_frame_mask=mask)
-    art = model(
-        forward_type=ForwardType.ART, forward_inputs=inputs, art_inputs=state_inputs
+    velocity = model(
+        forward_type=ForwardType.VELOCITY,
+        forward_inputs=inputs,
+        velocity_inputs=state_inputs,
     )["v_theta"]
-    nft = model(
-        forward_type=ForwardType.NFT, forward_inputs=inputs, nft_inputs=state_inputs
-    )["v_theta"]
-    assert art.shape == nft.shape == shape
-    torch.testing.assert_close(art, nft)
-    art.sum().backward()
+    assert velocity.shape == shape
+    velocity.sum().backward()
     assert model.transformer.scale.grad.abs() > 0
 
 
@@ -1146,56 +1149,81 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
     }
     state_inputs = {"x_t": torch.randn(2, 4, 4), "timesteps": torch.full((2,), 0.5)}
     with torch.no_grad():
-        art = model(
-            forward_type=ForwardType.ART,
+        full_velocity = model(
+            forward_type=ForwardType.VELOCITY,
             forward_inputs=forward_inputs,
-            art_inputs=state_inputs,
+            velocity_inputs=state_inputs,
         )["v_theta"]
         model.rl_cfg = replace(model.rl_cfg, rl_mode="default", is_nft=True)
-        nft = model(
-            forward_type=ForwardType.NFT,
+        default_nft_velocity = model(
+            forward_type=ForwardType.VELOCITY,
             forward_inputs=forward_inputs,
-            nft_inputs=state_inputs,
+            velocity_inputs=state_inputs,
         )["v_theta"]
-    assert art.shape == (2, 4, 4)
-    assert nft.shape == (2, 2, 4)
-    torch.testing.assert_close(art[:, :2], nft)
+        full_nft_velocity = model(
+            forward_type=ForwardType.VELOCITY,
+            forward_inputs=forward_inputs,
+            velocity_inputs=state_inputs,
+            executed_only=False,
+        )["v_theta"]
+        executed_velocity = model(
+            forward_type=ForwardType.VELOCITY,
+            forward_inputs=forward_inputs,
+            velocity_inputs=state_inputs,
+            executed_only=True,
+        )["v_theta"]
+    assert full_velocity.shape == (2, 4, 4)
+    assert default_nft_velocity.shape == (2, 2, 4)
+    assert full_nft_velocity.shape == (2, 4, 4)
+    assert executed_velocity.shape == (2, 2, 4)
+    torch.testing.assert_close(full_velocity[:, :2], default_nft_velocity)
+    torch.testing.assert_close(full_velocity, full_nft_velocity)
+    torch.testing.assert_close(full_velocity[:, :2], executed_velocity)
 
     model.rl_cfg = replace(model.rl_cfg, rl_mode="art", is_nft=False)
     assert model.train() is model
     assert model.training and model.llm.training
     assert model.img.training is not train_expert_only
     training_velocity = model(
-        forward_type=ForwardType.ART,
+        forward_type=ForwardType.VELOCITY,
         forward_inputs=forward_inputs,
-        art_inputs=state_inputs,
+        velocity_inputs=state_inputs,
     )["v_theta"]
     if train_expert_only:
-        torch.testing.assert_close(training_velocity, art, rtol=0, atol=0)
+        torch.testing.assert_close(training_velocity, full_velocity, rtol=0, atol=0)
     training_velocity.sum().backward()
     assert model.action_out_proj.weight.grad.abs().sum() > 0
 
 
-def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
+def test_art_rollout_shares_reference_and_keeps_eval_unchanged(
+    single_thread_eager_torch,
+):
     from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 
-    worker = object.__new__(ARTMultiStepRolloutWorker)
-    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
-    worker.version = 2
-    calls = []
-    worker.hf_model = SimpleNamespace(
-        action_horizon=4,
-        model_action_dim=3,
-        predict_action_batch=lambda **kwargs: (
-            calls.append(kwargs) or (torch.zeros(1, 1), {"forward_inputs": {}})
-        ),
-    )
-    reference = worker._art_anchor_noise()
-    assert reference.shape == (4, 3)
-    assert torch.equal(reference, worker._art_anchor_noise())
-    worker.version = 3
-    assert not torch.equal(reference, worker._art_anchor_noise())
+    model, config = _tiny_art_pi0()
+    model.rl_cfg = replace(model.rl_cfg, seed=3)
+    model._art_anchor_cache = None
+    model.eval()
 
+    fake = config.fake_obs(batch_size=1)
+
+    def _transform_sample(sample):
+        return {
+            "image": {k: v[0].numpy() for k, v in fake.images.items()},
+            "image_mask": {k: v[0].numpy() for k, v in fake.image_masks.items()},
+            "state": sample["observation/state"],
+            "tokenized_prompt": fake.tokenized_prompt[0].numpy(),
+            "tokenized_prompt_mask": fake.tokenized_prompt_mask[0].numpy(),
+        }
+
+    model._input_transform_fn = _transform_sample
+
+    worker = object.__new__(MultiStepRolloutWorker)
+    worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
+    worker.version = 0
+    worker.global_step = 0
+    worker._decoupled_step = 0
+    worker.hf_model = model
     worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
     worker.algorithm_cfg = OmegaConf.create({})
     worker.enable_dagger = False
@@ -1206,22 +1234,79 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
     worker._eval_sampling_params = {}
     worker._timer_metrics = {}
     worker._accelerator_type = AcceleratorType.NO_ACCEL
-    policy_inputs = {"art_cluster_features": torch.ones(1, 26)}
-    _, result = worker._predict_rollout_actions(
-        PolicyInput(obs={"policy_inputs": policy_inputs}),
+
+    policy_inputs = {"art_cluster_features": torch.ones(2, 26)}
+    base_obs = {
+        "main_images": torch.zeros(2, 4, 4, 3, dtype=torch.uint8),
+        "states": torch.zeros(2, 4, dtype=torch.float32),
+        "task_descriptions": ["pick", "pick"],
+    }
+
+    worker.version = 2
+    worker.set_global_step(2)
+    assert model.global_step == 2
+    torch.manual_seed(11)
+    actions_a, train_a = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
         mode="train",
-        policy_kwargs={"unnorm_key": "libero_10"},
-        dagger_beta=0.5,
     )
-    torch.testing.assert_close(result["forward_inputs"], policy_inputs)
-    assert torch.equal(calls[0]["art_anchor_noise"], worker._art_anchor_noise())
-    assert calls[0]["unnorm_key"] == "libero_10"
-    _, result = worker._predict_rollout_actions(
-        PolicyInput(obs={}), mode="eval", policy_kwargs={"unnorm_key": "libero_10"}
+    torch.manual_seed(12)
+    actions_b, train_b = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
     )
-    assert "art_anchor_noise" not in calls[1]
-    assert calls[1]["unnorm_key"] == "libero_10"
-    assert not result["forward_inputs"]
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_anchor"],
+        train_b["forward_inputs"]["art_anchor"],
+    )
+    assert not torch.equal(actions_a, actions_b)
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_cluster_features"],
+        policy_inputs["art_cluster_features"],
+    )
+
+    # Advancing global_step without a weight sync (weight_sync_interval > 1)
+    # keeps the same per-version anchor.
+    worker.set_global_step(3)
+    assert model.global_step == 3
+    torch.manual_seed(13)
+    _, train_same_version = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
+    )
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_anchor"],
+        train_same_version["forward_inputs"]["art_anchor"],
+    )
+
+    # Updating the synced policy version draws a fresh shared anchor.
+    worker.version = 3
+    torch.manual_seed(11)
+    _, train_next = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
+    )
+    assert not torch.equal(
+        train_a["forward_inputs"]["art_anchor"],
+        train_next["forward_inputs"]["art_anchor"],
+    )
+
+    # Direct predict_action_batch without art_anchor_noise does not run an
+    # implicit anchor ODE.
+    torch.manual_seed(11)
+    _, direct_train = model.predict_action_batch(base_obs, mode="train")
+    assert "art_anchor" not in direct_train["forward_inputs"]
+
+    torch.manual_seed(21)
+    eval_actions, eval_result = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="eval",
+    )
+    torch.manual_seed(21)
+    direct_eval_actions, _ = model.predict_action_batch(base_obs, mode="eval")
+    torch.testing.assert_close(eval_actions, direct_eval_actions)
+    assert "art_anchor" not in eval_result["forward_inputs"]
+    assert "art_cluster_features" not in eval_result["forward_inputs"]
 
 
 def test_cluster_training_gathers_states_across_ranks(tmp_path):

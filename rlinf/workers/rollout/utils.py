@@ -387,16 +387,6 @@ def get_rollout_backend_worker(cfg: DictConfig) -> type[Worker]:
                 )
 
                 return SuperMimicRolloutWorker
-            if (
-                not only_eval
-                and loss_type == "embodied_art"
-                and cfg.actor.model.model_type == "openpi"
-            ):
-                from rlinf.workers.rollout.hf.art_huggingface_worker import (
-                    ARTMultiStepRolloutWorker,
-                )
-
-                return ARTMultiStepRolloutWorker
             from rlinf.workers.rollout.hf.huggingface_worker import (
                 MultiStepRolloutWorker,
             )
