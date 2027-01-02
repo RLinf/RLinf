@@ -13,11 +13,15 @@
 # limitations under the License.
 
 
-from typing import Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from ..cluster import Cluster, NodeGroupInfo
 from ..hardware import Accelerator
 from .placement import MultiNodeGroupResolver, Placement, PlacementStrategy
+
+if TYPE_CHECKING:
+    from ..cluster import NodeInfo
+    from ..hardware import AcceleratorType
 
 
 class FlexiblePlacementStrategy(PlacementStrategy):
@@ -86,6 +90,9 @@ class FlexiblePlacementStrategy(PlacementStrategy):
         super().__init__()
         assert len(hardware_ranks_list) > 0, (
             "The hardware_ranks_list must not be empty."
+        )
+        assert all(len(hw_ranks) > 0 for hw_ranks in hardware_ranks_list), (
+            "Each process in hardware_ranks_list must have at least one hardware rank."
         )
 
         if node_group_label is None:
@@ -192,26 +199,31 @@ class FlexiblePlacementStrategy(PlacementStrategy):
         assert resolver.hardware_resource_count > 0, (
             "No available hardware resources found in the selected node groups."
         )
-        # Verify and sort the hardware ranks for each process
-        for i, hw_ranks in enumerate(self._hardware_ranks_list):
+        # Verify and sort the hardware ranks for each process without mutating caller inputs
+        sorted_ranks_list: list[list[int]] = []
+        for hw_ranks in self._hardware_ranks_list:
             self._verify_hw_ranks_for_process(hw_ranks, resolver)
-            self._hardware_ranks_list[i] = sorted(hw_ranks)
+            sorted_ranks_list.append(sorted(hw_ranks))
         # Sort the list of hardware ranks for processes based on the first hardware rank in each list
-        self._hardware_ranks_list.sort(key=lambda x: x[0])
+        sorted_ranks_list.sort(key=lambda x: x[0])
 
-        cluster_node_ranks = [
-            resolver.get_node_by_hardware_rank(hw_ranks[0]).node_rank
-            for hw_ranks in self._hardware_ranks_list
-        ]
-        cluster_node_rank_hw_ranks: list[tuple[int, list[int]]] = list(
-            zip(cluster_node_ranks, self._hardware_ranks_list)
-        )
-
+        node_info_cache: dict[int, tuple[NodeInfo, int, AcceleratorType]] = {}
         placements: list[Placement] = []
-        for rank, (cluster_node_rank, hw_ranks) in enumerate(
-            cluster_node_rank_hw_ranks
-        ):
-            target_node = cluster.get_node_info(cluster_node_rank)
+        for rank, hw_ranks in enumerate(sorted_ranks_list):
+            first_rank = hw_ranks[0]
+            node_group_label = resolver.get_node_group_label(first_rank)
+            hardware_type = resolver.get_hardware_type_for_rank(first_rank)
+            cluster_node_rank = resolver.get_node_by_hardware_rank(first_rank).node_rank
+            cached = node_info_cache.get(cluster_node_rank)
+            if cached is None:
+                target_node = cluster.get_node_info(cluster_node_rank)
+                cached = (
+                    target_node,
+                    target_node.num_accelerators,
+                    target_node.accelerator_type,
+                )
+                node_info_cache[cluster_node_rank] = cached
+            target_node, num_accelerators, accel_type = cached
             if not target_node.alive:
                 raise RuntimeError(
                     f"Cannot place worker rank {rank} on dead node {cluster_node_rank} "
@@ -220,31 +232,23 @@ class FlexiblePlacementStrategy(PlacementStrategy):
             local_hw_ranks = [
                 resolver.get_local_hardware_rank(hw_rank) for hw_rank in hw_ranks
             ]
-            node_group_label = resolver.get_node_group_label(hw_ranks[0])
-            hardware_type = resolver.get_hardware_type_for_rank(hw_ranks[0])
             if isolate_accelerator and hardware_type == Accelerator.HW_TYPE:
-                local_accel_ranks = local_hw_ranks
                 visible_accelerators = [
-                    str(accel_rank) for accel_rank in local_accel_ranks
+                    str(accel_rank) for accel_rank in local_hw_ranks
                 ]
+                local_accel_rank = local_hw_ranks[0]
             else:
-                local_accel_ranks = list(
-                    range(cluster.get_node_info(cluster_node_rank).num_accelerators)
-                )
                 visible_accelerators = [
-                    str(accel_rank) for accel_rank in local_accel_ranks
+                    str(accel_rank) for accel_rank in range(num_accelerators)
                 ]
+                local_accel_rank = 0 if num_accelerators > 0 else -1
             placements.append(
                 Placement(
                     rank=rank,
                     cluster_node_rank=cluster_node_rank,
                     placement_node_rank=-1,
-                    accelerator_type=cluster.get_node_info(
-                        cluster_node_rank
-                    ).accelerator_type,
-                    local_accelerator_rank=local_accel_ranks[0]
-                    if len(local_accel_ranks) > 0
-                    else -1,
+                    accelerator_type=accel_type,
+                    local_accelerator_rank=local_accel_rank,
                     local_rank=-1,
                     local_world_size=0,
                     visible_accelerators=visible_accelerators,
