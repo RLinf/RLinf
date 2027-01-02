@@ -27,10 +27,21 @@ vLLM          0.8.5           cu12       2.6.0    ``agentic --engine vllm``
 
 ``agentic`` 默认安装同时支持 CUDA 12/13 的 SGLang 0.5.12.post1 与 vLLM 0.23.0（均基于 torch 2.11）。SGLang 0.5.22 仅提供 CUDA 13 wheel（需驱动 580 及以上），在 CUDA 13 主机上显式传 ``--sglang 0.5.22`` 即可安装。CUDA 分支跟随 torch wheel 而非驱动，没有 cu13 构建的 torch 版本即使在 CUDA 13 主机上也会留在 cu12 分支。
 
+ROCm Megatron 镜像
+-------------------------
+
+``agentic --platform amd`` 复用镜像自带的 PyTorch、Transformer Engine 和 rollout 引擎。要切换引擎版本，请更换镜像。
+
+使用 Megatron Bridge 0.5.0 时，请选择带 Python 3.12 的镜像，保留默认的 ``transformers`` 5.8.1。
+
+在 ``rocm/primus:v26.5`` 中，训练脚本应先导入 ``torch``，再导入 ``transformer_engine``。在 Megatron Bridge 的模型配置中设置 ``provider.attention_backend = AttnBackend.fused``。
+
 每个 venv 只装一个引擎
 -------------------------
 
-一个 venv 只包含一个引擎。SGLang 与 vLLM 会把同一批 kernel 库（``nvidia-cutlass-dsl``、``flashinfer-python``、``tilelang``、``tokenspeed-mla``）固定到不同版本，有时 torch 版本也不同；若共用一个 venv，后安装的引擎会静默降级先装的 kernel，直到真正调用 kernel 时才暴露。用 ``--engine`` 选择引擎；需要两者时用不同的 ``--venv`` 各装一次：
+在 CUDA 上，每个 venv 只装一个引擎。SGLang 与 vLLM 依赖的 kernel 库版本不同，有时 torch 版本也不同。共用一个 venv 时，后装的引擎可能会降级另一个引擎的依赖，直到运行 kernel 时才会报错。
+
+用 ``--engine`` 选择引擎；需要两者时用不同的 ``--venv`` 各装一次：
 
 .. code-block:: bash
 

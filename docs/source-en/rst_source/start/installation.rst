@@ -115,6 +115,12 @@ Pass any of the values below to ``--model``, ``--env``, ``--engine``, or ``--pla
    * - ``--platform``
      - ``nvidia`` (default), ``amd``, ``ascend``, ``musa``, ``kunlun``, ``biren``, ``metax``, ``iluvatar`` (``iluvatar`` keeps the installed Iluvatar CoreX PyTorch; Intel XPU uses a PyTorch XPU environment and has no ``--platform`` value; see :ref:`the hardware matrix <model-hardware-support>`)
 
+For ``agentic --platform amd``, run the installer inside a ROCm Megatron image
+such as ``rocm/primus``. Use the image's Python and a separate target virtual
+environment. The installer reuses the image's PyTorch and Transformer Engine
+for ROCm. If the image lacks the selected rollout engine, the installer warns
+you and sets up Megatron training only.
+
 .. dropdown:: More installer flags (optional)
 
    .. list-table::
