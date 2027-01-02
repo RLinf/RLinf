@@ -41,7 +41,11 @@ from rlinf.data.schema.embodied_types import (
 from rlinf.envs import ActionContext, EnvClient, ShardConfig, SyncEnvClient
 from rlinf.envs.layout import EnvAssignment, EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
-from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
+from rlinf.envs.utils import (
+    get_env_attr,
+    get_rollout_info_receiver,
+    warn_on_all_zero_images,
+)
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
 from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
@@ -77,12 +81,14 @@ class EnvWorker(Worker):
     should_stop = False
     _session_proxy = None
     _root_env_clients: list[SyncEnvClient] | None = None
+    _checked_reset_env_ids: set[int] | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
 
         self.cfg = cfg
         self._session_proxy = None
+        self._checked_reset_env_ids = set()
         self._pending_proxy_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._pending_proxy_commits: list[asyncio.Task] = []
         self._active_proxy_eval_tasks: dict[int, asyncio.Task] = {}
@@ -379,13 +385,27 @@ class EnvWorker(Worker):
         override_cfg["reward_image_key"] = env_cfg.main_image_key
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
-    @staticmethod
-    def _reset_env_start(env: Any) -> tuple[Any, Any]:
+    def _check_initial_reset_images(self, env: Any, obs: Any) -> None:
+        """Warn once per environment instance if its first reset returns black frames."""
+        checked = self._checked_reset_env_ids
+        if checked is None:
+            checked = set()
+            self._checked_reset_env_ids = checked
+        env_id = id(env)
+        if env_id in checked:
+            return
+        checked.add(env_id)
+        warn_on_all_zero_images(obs, context=type(env).__name__)
+
+    def _reset_env_start(self, env: Any) -> tuple[Any, Any]:
         """Reset ``env`` at episode start, forwarding ``is_start=True`` to clients."""
         if isinstance(env, SyncEnvClient):
-            return env.reset(is_start=True)
-        env.is_start = True
-        return env.reset()
+            obs, infos = env.reset(is_start=True)
+        else:
+            env.is_start = True
+            obs, infos = env.reset()
+        self._check_initial_reset_images(env, obs)
+        return obs, infos
 
     @staticmethod
     def _close_env_safely(env: Any) -> None:
@@ -635,6 +655,7 @@ class EnvWorker(Worker):
             if self.enable_train:
                 if self.train_assignment.cfg.auto_reset:
                     extracted_obs, _ = self.env_list[i].reset()
+                    self._check_initial_reset_images(self.env_list[i], extracted_obs)
                     self.last_obs_list.append(extracted_obs)
                     self.last_intervened_info_list.append((None, None))
                 if self.train_enable_offload and self.train_assignment.cfg.get(
