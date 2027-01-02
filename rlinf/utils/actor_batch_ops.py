@@ -19,6 +19,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from typing import Any, Callable, ContextManager, Iterator, Optional, Sequence, TypeVar
 
+import numpy as np
 import torch
 
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -47,6 +48,186 @@ from rlinf.utils.utils import cpu_dict, validate_valid_token_scale_cfg
 
 _RowT = TypeVar("_RowT")
 
+_TORCH_TO_NUMPY_DTYPE: dict[torch.dtype, np.dtype[Any]] = {
+    torch.float32: np.dtype(np.float32),
+    torch.float64: np.dtype(np.float64),
+    torch.float16: np.dtype(np.float16),
+    torch.uint8: np.dtype(np.uint8),
+    torch.int8: np.dtype(np.int8),
+    torch.int16: np.dtype(np.int16),
+    torch.int32: np.dtype(np.int32),
+    torch.int64: np.dtype(np.int64),
+    torch.bool: np.dtype(np.bool_),
+}
+
+# Keep chunked NumPy backing buffers below glibc's default 128 KiB mmap
+# threshold so allocations reuse the fast per-thread brk arena without
+# triggering per-call mmap/munmap syscalls and kernel page zeroing.
+_CHUNK_TARGET_BYTES = 65536
+
+
+def _iter_chunk_ranges(
+    lengths: list[int], chunk_elems: int
+) -> Iterator[tuple[int, int, int]]:
+    """Yield ``(start, end, total_elems)`` ranges whose sum stays within ``chunk_elems``."""
+    n = len(lengths)
+    i = 0
+    while i < n:
+        start = i
+        acc = 0
+        while i < n:
+            row_len = lengths[i]
+            if acc > 0 and acc + row_len > chunk_elems:
+                break
+            acc += row_len
+            i += 1
+        yield start, i, acc
+
+
+def _dense_tail_to_token_rows(
+    values: Optional[torch.Tensor | list[float]],
+    prompt_lengths: list[int],
+    response_lengths: list[int],
+) -> Optional[TokenRows]:
+    """Convert dense response-tail tensors or per-sequence scalars into full-sequence rows."""
+    if values is None:
+        return None
+    n = min(len(prompt_lengths), len(response_lengths))
+    if n == 0:
+        return []
+    prompt_lengths = prompt_lengths[:n]
+    response_lengths = response_lengths[:n]
+
+    if isinstance(values, list):
+        np_dtype = _TORCH_TO_NUMPY_DTYPE[torch.float32]
+        chunk_elems = max(1, _CHUNK_TARGET_BYTES // np_dtype.itemsize)
+        rows: TokenRows = []
+        for start, end, chunk_tokens in _iter_chunk_ranges(
+            [p + r for p, r in zip(prompt_lengths, response_lengths)], chunk_elems
+        ):
+            if chunk_tokens == 0:
+                rows.extend(
+                    torch.empty(0, dtype=torch.float32) for _ in range(start, end)
+                )
+                continue
+            buf = np.empty(chunk_tokens, dtype=np_dtype)
+            off = 0
+            for k in range(start, end):
+                p = prompt_lengths[k]
+                r = response_lengths[k]
+                tl = p + r
+                if p > 0:
+                    buf[off : off + p] = 0.0
+                if r > 0:
+                    buf[off + p : off + tl] = float(values[k])
+                off += tl
+            t_buf = torch.from_numpy(buf)
+            rows.extend(
+                t_buf.split(
+                    [prompt_lengths[k] + response_lengths[k] for k in range(start, end)]
+                )
+            )
+        return rows
+
+    cpu_values = values.detach().cpu()
+    dtype = cpu_values.dtype
+    np_dtype = _TORCH_TO_NUMPY_DTYPE.get(dtype)
+
+    if cpu_values.ndim == 1:
+        vals = cpu_values.tolist()
+        if np_dtype is not None:
+            chunk_elems = max(1, _CHUNK_TARGET_BYTES // np_dtype.itemsize)
+            rows = []
+            for start, end, chunk_tokens in _iter_chunk_ranges(
+                [p + r for p, r in zip(prompt_lengths, response_lengths)], chunk_elems
+            ):
+                if chunk_tokens == 0:
+                    rows.extend(
+                        cpu_values.new_empty(0, dtype=dtype) for _ in range(start, end)
+                    )
+                    continue
+                buf = np.empty(chunk_tokens, dtype=np_dtype)
+                off = 0
+                for k in range(start, end):
+                    p = prompt_lengths[k]
+                    r = response_lengths[k]
+                    tl = p + r
+                    if p > 0:
+                        buf[off : off + p] = 0
+                    if r > 0:
+                        buf[off + p : off + tl] = vals[k]
+                    off += tl
+                t_buf = torch.from_numpy(buf)
+                off = 0
+                for k in range(start, end):
+                    tl = prompt_lengths[k] + response_lengths[k]
+                    rows.append(t_buf.narrow(0, off, tl))
+                    off += tl
+            return rows
+        new_empty = cpu_values.new_empty
+        rows = []
+        for val, p, r in zip(vals, prompt_lengths, response_lengths):
+            tl = p + r
+            row = new_empty(tl, dtype=dtype)
+            if p > 0:
+                row[:p].zero_()
+            if r > 0:
+                row[p:] = val
+            rows.append(row)
+        return rows
+
+    max_cols = cpu_values.shape[1]
+    if cpu_values.ndim == 2 and np_dtype is not None:
+        src_np = cpu_values.numpy()
+        chunk_elems = max(1, _CHUNK_TARGET_BYTES // np_dtype.itemsize)
+        rows = []
+        for start, end, chunk_tokens in _iter_chunk_ranges(
+            [p + r for p, r in zip(prompt_lengths, response_lengths)], chunk_elems
+        ):
+            if chunk_tokens == 0:
+                rows.extend(
+                    cpu_values.new_empty(0, dtype=dtype) for _ in range(start, end)
+                )
+                continue
+            buf = np.empty(chunk_tokens, dtype=np_dtype)
+            off = 0
+            for k in range(start, end):
+                p = prompt_lengths[k]
+                r = response_lengths[k]
+                tl = p + r
+                if p > 0:
+                    buf[off : off + p] = 0
+                copy_len = r if r <= max_cols else max_cols
+                if copy_len > 0:
+                    buf[off + p : off + p + copy_len] = src_np[k, :copy_len]
+                pad_len = tl - p - copy_len
+                if pad_len > 0:
+                    buf[off + p + copy_len : off + tl] = 0
+                off += tl
+            t_buf = torch.from_numpy(buf)
+            rows.extend(
+                t_buf.split(
+                    [prompt_lengths[k] + response_lengths[k] for k in range(start, end)]
+                )
+            )
+        return rows
+
+    new_empty = cpu_values.new_empty
+    rows = []
+    for i, (p, r) in enumerate(zip(prompt_lengths, response_lengths)):
+        tl = p + r
+        row = new_empty(tl, dtype=dtype)
+        if p > 0:
+            row[:p].zero_()
+        copy_len = r if r <= max_cols else max_cols
+        if copy_len > 0:
+            row.narrow(0, p, copy_len).copy_(cpu_values[i, :copy_len])
+        pad_len = tl - p - copy_len
+        if pad_len > 0:
+            row[p + copy_len :].zero_()
+        rows.append(row)
+    return rows
+
 
 def _collective_device(
     dp_group: Optional[torch.distributed.ProcessGroup],
@@ -60,52 +241,6 @@ def _collective_device(
     ):
         return "cpu"
     return fallback_device
-
-
-def _dense_tail_to_token_rows(
-    values: Optional[torch.Tensor | list[float]],
-    prompt_lengths: list[int],
-    response_lengths: list[int],
-) -> Optional[TokenRows]:
-    """Convert dense response-tail tensors or per-sequence scalars into full-sequence rows."""
-    if values is None:
-        return None
-    if isinstance(values, list):
-        return [
-            torch.cat(
-                (
-                    torch.zeros(prompt_len, dtype=torch.float32),
-                    torch.full((resp_len,), float(val), dtype=torch.float32),
-                )
-            )
-            for val, prompt_len, resp_len in zip(
-                values, prompt_lengths, response_lengths
-            )
-        ]
-    cpu_values = values.detach().cpu()
-    if cpu_values.ndim == 1:
-        return [
-            torch.cat(
-                (
-                    torch.zeros(prompt_len, dtype=cpu_values.dtype),
-                    torch.full(
-                        (resp_len,), cpu_values[i].item(), dtype=cpu_values.dtype
-                    ),
-                )
-            )
-            for i, (prompt_len, resp_len) in enumerate(
-                zip(prompt_lengths, response_lengths)
-            )
-        ]
-    rows: TokenRows = []
-    for i, (prompt_len, resp_len) in enumerate(zip(prompt_lengths, response_lengths)):
-        resp_slice = cpu_values[i, :resp_len].clone()
-        if resp_slice.numel() < resp_len:
-            resp_slice = torch.cat(
-                (resp_slice, resp_slice.new_zeros(resp_len - resp_slice.numel()))
-            )
-        rows.append(torch.cat((resp_slice.new_zeros(prompt_len), resp_slice)))
-    return rows
 
 
 def normalize_rollout_result_to_dynamic(
@@ -134,10 +269,20 @@ def normalize_rollout_result_to_dynamic(
 
     prompt_lengths = list(result.prompt_lengths)
     response_lengths = list(result.response_lengths)
-    input_ids = [
-        list(prompt) + list(response)
-        for prompt, response in zip(result.prompt_ids, result.response_ids)
-    ]
+    input_ids: list[list[int]] = []
+    for prompt, response in zip(result.prompt_ids, result.response_ids):
+        if type(prompt) is list and type(response) is list:
+            input_ids.append(prompt + response)
+        else:
+            p_list = (
+                prompt.tolist() if isinstance(prompt, torch.Tensor) else list(prompt)
+            )
+            r_list = (
+                response.tolist()
+                if isinstance(response, torch.Tensor)
+                else list(response)
+            )
+            input_ids.append(p_list + r_list)
 
     response_mask: Optional[list[list[bool]]] = None
     if result.response_mask is not None:
@@ -145,27 +290,48 @@ def normalize_rollout_result_to_dynamic(
         for prompt_len, resp_len, mask_row in zip(
             prompt_lengths, response_lengths, result.response_mask
         ):
-            resp_flags = [bool(val) for val in mask_row[:resp_len]]
-            if len(resp_flags) < resp_len:
-                resp_flags.extend([False] * (resp_len - len(resp_flags)))
-            response_mask.append([False] * prompt_len + resp_flags)
+            if isinstance(mask_row, torch.Tensor):
+                sl_t = mask_row[:resp_len]
+                resp_flags = (
+                    sl_t if sl_t.dtype == torch.bool else sl_t.bool()
+                ).tolist()
+                if len(resp_flags) < resp_len:
+                    resp_flags.extend([False] * (resp_len - len(resp_flags)))
+                response_mask.append([False] * prompt_len + resp_flags)
+            else:
+                sliced_m = mask_row[:resp_len]
+                n_mask = len(sliced_m)
+                row_mask = [False] * (prompt_len + resp_len)
+                if n_mask > 0:
+                    row_mask[prompt_len : prompt_len + n_mask] = map(bool, sliced_m)
+                response_mask.append(row_mask)
 
     rollout_logprobs: Optional[list[list[float]]] = None
     if result.rollout_logprobs is not None:
         rollout_logprobs = []
         for resp_len, lp_row in zip(response_lengths, result.rollout_logprobs):
-            sliced = [float(val) for val in lp_row[:resp_len]]
-            if len(sliced) < resp_len:
-                sliced.extend([0.0] * (resp_len - len(sliced)))
-            rollout_logprobs.append(sliced)
+            if isinstance(lp_row, torch.Tensor):
+                sl_lp = lp_row[:resp_len]
+                sliced_lp = (
+                    sl_lp if sl_lp.is_floating_point() else sl_lp.float()
+                ).tolist()
+            else:
+                sliced_lp = list(map(float, lp_row[:resp_len]))
+            if len(sliced_lp) < resp_len:
+                sliced_lp.extend([0.0] * (resp_len - len(sliced_lp)))
+            rollout_logprobs.append(sliced_lp)
 
     rewards: Optional[torch.Tensor | list[float]] = None
     if result.rewards is not None:
-        rewards = (
-            result.rewards.detach().cpu().clone()
-            if torch.is_tensor(result.rewards)
-            else list(result.rewards)
-        )
+        if torch.is_tensor(result.rewards):
+            detached = result.rewards.detach()
+            rewards = (
+                detached.clone()
+                if detached.device.type == "cpu"
+                else detached.cpu().clone()
+            )
+        else:
+            rewards = list(result.rewards)
 
     multi_modal_inputs: Optional[list[Optional[dict[str, Any]]]] = None
     if result.multi_modal_inputs is not None and any(
