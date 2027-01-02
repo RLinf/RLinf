@@ -23,14 +23,14 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
      - 新旧 policy 之间的近似 KL 散度。
      - 超过 ``0.05``–``0.1`` 说明单步更新过大，应调小学习率或裁剪阈值。
    * - ``train/actor/clip_fraction``
-     - 概率比触发裁剪的样本比例。
-     - 持续高于 ``0.3`` 说明每轮 policy 变化过快。
+     - 在有效样本中，裁剪后的 PPO 损失严格大于原损失的比例。
+     - 假设裁剪下限为 0.8，上限为 1.2。概率比为 1.3 时，只计入优势为正的样本。概率比为 0.7 时，只计入优势为负的样本。
    * - ``train/actor/dual_clip_fraction``
      - 触发 dual-clip 边界常数 ``clip_ratio_c`` 的样本比例（同步 PPO / GRPO 与 Async PPO 均会上报；禁用时为 ``0.0``）。
      - 持续偏高说明单步 policy 偏移过大。
    * - ``train/actor/clipped_ratio``
-     - 裁剪后概率比的均值。
-     - 正常训练应保持在 ``1.0`` 附近。
+     - 将每个有效样本的概率比限制在裁剪区间内，再求均值。
+     - 裁剪上限为 1.2 时，无论优势正负，概率比为 1.3 的样本都按 1.2 计算均值。
    * - ``train/actor/conditional_kl_mean``
      - 开启 ``algorithm.kl_clip_target`` 后，rollout 与当前 policy 之间有效动作块的平均条件 KL。
      - 持续远高于 ``kl_clip_target`` 说明更新步幅偏大，可调小 actor 学习率或减少更新轮数。
@@ -41,8 +41,8 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
      - 有效动作块中仅因 KL 收紧 clip 范围而额外触发 PPO 裁剪的比例。
      - 通常不超过 ``clip_fraction`` 与 ``kl_clip_tightened_fraction``。
    * - ``train/actor/grad_norm``
-     - 裁剪前 actor 梯度范数。
-     - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。
+     - 梯度裁剪前的 actor 梯度范数。
+     - 范数突增时，检查奖励尺度。梯度范数非零但训练停滞时，比较优化器更新前后存储的权重。更新幅度过小，权重舍入到 BF16 后可能仍是原值。
    * - ``train/actor/kl_stop/first_kl``
      - 开启 ``algorithm.kl_stop.enabled`` 后，本轮第一次 optimizer step 后在 probe batch 上的平均条件 KL。
      - 第一步就超过 ``algorithm.kl_stop.target_kl`` 说明单步更新过大，应调小 actor 学习率或放宽 ``target_kl``。
