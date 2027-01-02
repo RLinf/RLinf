@@ -9948,3 +9948,78 @@ def test_ur_rejects_invalid_camera_capture_settings(settings):
 
     with pytest.raises(ValueError, match="camera_"):
         UR5eConfig(node_rank=0, **settings)
+
+
+def test_rot6d_to_quat_xyzw_shepperd_branches_and_edge_cases():
+    """Vectorized Shepperd extraction matches scipy across all 4 branches, ranks, and empty inputs."""
+    from rlinf.utils.rot6d import rot6d_to_quat_xyzw, rot6d_to_quat_xyzw_safe
+
+    # Identity + 180-deg rotations around X, Y, Z exercise all 4 Shepperd branches.
+    edge_r6 = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    q_edge = rot6d_to_quat_xyzw(edge_r6)
+    q_ref = R.from_matrix(rot6d_to_matrix(edge_r6)).as_quat()
+    for q_got, q_exp in zip(q_edge, q_ref, strict=True):
+        err = min(
+            float(np.max(np.abs(q_got - q_exp))),
+            float(np.max(np.abs(q_got + q_exp))),
+        )
+        assert err < 1e-5
+
+    # Random batch across 1D, 2D, single, and empty shapes.
+    rand_mats = _random_rotations(2048).as_matrix()
+    rand_r6 = matrix_to_rot6d(rand_mats).reshape(32, 64, 6)
+    q_batch = rot6d_to_quat_xyzw(rand_r6)
+    assert q_batch.shape == (32, 64, 4) and q_batch.dtype == np.float32
+    q_batch_ref = R.from_matrix(rot6d_to_matrix(rand_r6).reshape(-1, 3, 3)).as_quat()
+    q_batch_ref = q_batch_ref.reshape(32, 64, 4)
+    diff_pos = np.max(np.abs(q_batch - q_batch_ref), axis=-1)
+    diff_neg = np.max(np.abs(q_batch + q_batch_ref), axis=-1)
+    assert float(np.max(np.minimum(diff_pos, diff_neg))) < 1e-5
+
+    # Single vector, empty batch, and safe fallback on degenerate input.
+    q_single = rot6d_to_quat_xyzw(edge_r6[1])
+    assert q_single.shape == (4,)
+    assert rot6d_to_quat_xyzw(np.empty((0, 6), dtype=np.float32)).shape == (0, 4)
+    assert rot6d_to_matrix(np.empty((0, 6), dtype=np.float32)).shape == (0, 3, 3)
+
+    fallback = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    degenerate = np.array([1.0, 0.0, 0.0, 2.0, 0.0, 0.0], dtype=np.float32)
+    assert np.array_equal(rot6d_to_quat_xyzw_safe(degenerate, fallback), fallback)
+
+
+def test_se3_body_delta_broadcasting_and_empty_batches():
+    """Closed-form rigid-body SE(3) delta matches general 4x4 inv @ T across broadcast shapes."""
+    from rlinf.utils.rot6d import pose_to_SE3, se3_body_compose, se3_body_delta
+
+    rng = np.random.default_rng(7)
+    xyz_s = rng.normal(size=(16, 3)).astype(np.float32)
+    r6_s = matrix_to_rot6d(_random_rotations(16).as_matrix())
+    T_s = pose_to_SE3(xyz_s, r6_s)  # (16, 4, 4)
+
+    xyz_a = rng.normal(size=(16, 20, 3)).astype(np.float32)
+    r6_a = matrix_to_rot6d(_random_rotations(320).as_matrix().reshape(16, 20, 3, 3))
+    T_a = pose_to_SE3(xyz_a, r6_a)  # (16, 20, 4, 4)
+
+    delta = se3_body_delta(T_s[:, None, :, :], T_a)
+    ref = np.linalg.inv(T_s[:, None, :, :]) @ T_a
+    assert np.allclose(delta, ref, atol=1e-6)
+    rec = se3_body_compose(T_s[:, None, :, :], delta)
+    assert np.allclose(rec, T_a, atol=1e-6)
+
+    # Single-state broadcast against a chunk (4, 4) vs (20, 4, 4).
+    delta_1d = se3_body_delta(T_s[0], T_a[0])
+    assert np.allclose(delta_1d, np.linalg.inv(T_s[0]) @ T_a[0], atol=1e-6)
+
+    # Empty batch preserves shape without error.
+    empty_s = pose_to_SE3(
+        np.empty((0, 3), dtype=np.float32), np.empty((0, 6), dtype=np.float32)
+    )
+    assert se3_body_delta(empty_s, empty_s).shape == (0, 4, 4)
