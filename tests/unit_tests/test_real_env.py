@@ -1592,6 +1592,38 @@ def test_streaming_device_lifecycle_without_hardware():
     assert not device.streaming
 
 
+def test_streaming_restarts_after_a_loop_exception():
+    from rlinf.envs.real.wrappers.teleop.streaming import TeleopStreamer
+
+    ticks = []
+    should_fail = True
+
+    class Flaky(TeleopStreamer):
+        def stream_once(self, env):
+            nonlocal should_fail
+            if should_fail:
+                should_fail = False
+                raise RuntimeError("transient read error")
+            ticks.append(1)
+
+    device = Flaky(period=0.001, enabled=True)
+    device.before_reset(None, {})
+    device.reset(None)
+    device.after_reset(None)
+    deadline = time.monotonic() + 2.0
+    while device.streaming and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not device.streaming
+
+    device.before_step(None)
+    deadline = time.monotonic() + 1.0
+    while not ticks and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert ticks, "streamer did not restart after the loop exception"
+    device.close()
+    assert not device.streaming
+
+
 # Keyboard sessions
 
 
