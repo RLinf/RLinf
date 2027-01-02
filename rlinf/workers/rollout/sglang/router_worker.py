@@ -443,16 +443,18 @@ class SGLangRouterWorker(Worker):
         (already removed / never registered through this worker).
         """
         client = self._require_http_client()
-        worker_id = self._registered.pop(server_url, None)
+        worker_id = self._registered.get(server_url)
         if worker_id is None:
             return {}
         self.log_info(
             f"Unregistering worker {server_url!r} (id={worker_id}) from router."
         )
         resp = client.request("DELETE", f"/workers/{worker_id}", timeout_s=timeout)
+        if resp.status != 404:
+            resp.raise_for_status(f"{self._router_url}/workers/{worker_id}")
+        self._registered.pop(server_url, None)
         if resp.status == 404:
             return {}
-        resp.raise_for_status(f"{self._router_url}/workers/{worker_id}")
         return resp.json() if resp.body else {}
 
     # ------------------------------------------------------------------
