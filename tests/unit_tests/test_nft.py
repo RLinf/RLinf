@@ -378,15 +378,30 @@ def test_nft_objective_rejects_unsupported_settings(settings, message):
 
 
 @pytest.mark.parametrize(
-    ("case_name", "rollout_match", "fsdp_overrides", "expect_applied"),
+    ("case_name", "rollout_match", "model_type", "fsdp_overrides", "expect_applied"),
     [
-        ("openpi_fsdp_rollout_true", True, {}, True),
-        ("openpi_fsdp_rollout_false", False, {}, True),
-        ("openpi_fsdp_no_rollout_section", None, {}, True),
-        ("openpi_fsdp_padded_strategy_skipped", False, {"strategy": " fsdp "}, False),
+        ("openpi_fsdp_rollout_true", True, "openpi", {}, True),
+        ("openpi_fsdp_rollout_false", False, "openpi", {}, True),
+        ("openpi_fsdp_no_rollout_section", None, "openpi", {}, True),
+        (
+            "openpi_fsdp_padded_strategy_applied",
+            False,
+            "openpi",
+            {"strategy": " fsdp "},
+            True,
+        ),
+        (
+            "openpi_fsdp_uppercase_strategy_applied",
+            False,
+            "openpi",
+            {"strategy": "FSDP"},
+            True,
+        ),
+        ("unsupported_model_skipped", True, "mlp_policy", {}, False),
         (
             "root_cast_enabled_skipped",
             False,
+            "openpi",
             {
                 "mixed_precision": {
                     "param_dtype": "bf16",
@@ -404,18 +419,21 @@ def test_nft_objective_rejects_unsupported_settings(settings, message):
         (
             "amp_autocast_enabled_skipped",
             False,
+            "openpi",
             {"amp_autocast": {"enabled": True}},
             False,
         ),
         (
             "fsdp2_skipped",
             False,
+            "openpi",
             {"strategy": "fsdp2"},
             False,
         ),
         (
             "no_mixed_precision_skipped",
             False,
+            "openpi",
             {
                 "mixed_precision": {
                     "param_dtype": None,
@@ -433,7 +451,7 @@ def test_nft_objective_rejects_unsupported_settings(settings, message):
     ],
 )
 def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
-    monkeypatch, case_name, rollout_match, fsdp_overrides, expect_applied
+    monkeypatch, case_name, rollout_match, model_type, fsdp_overrides, expect_applied
 ):
     import torch.nn as nn
 
@@ -489,7 +507,7 @@ def test_nft_recompute_v_old_cached_ref_model_mixed_precision(
     cfg_dict = {
         "actor": {
             "micro_batch_size": 2,
-            "model": {"model_type": "openpi", "is_lora": False},
+            "model": {"model_type": model_type, "is_lora": False},
             "fsdp_config": fsdp_cfg,
         },
     }

@@ -34,10 +34,13 @@ ModelBuilder = Callable[[DictConfig, Optional[object]], object]
 ModelEnvCfgValidator = Callable[[DictConfig, str, DictConfig], None]
 ModelKLCfgValidator = Callable[[DictConfig, bool], None]
 ModelKLControllerBuilder = Callable[..., Any]
+ModelRolloutPrecisionValidator = Callable[[DictConfig], None]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
 _MODEL_ENV_CFG_VALIDATORS: dict[str, ModelEnvCfgValidator] = {}
 _MODEL_KL_CFG_VALIDATORS: dict[str, ModelKLCfgValidator] = {}
 _MODEL_KL_CONTROLLER_BUILDERS: dict[str, ModelKLControllerBuilder] = {}
+_MODEL_ROLLOUT_PRECISION_MODELS: set[str] = set()
+_MODEL_ROLLOUT_PRECISION_VALIDATORS: dict[str, ModelRolloutPrecisionValidator] = {}
 
 _LOCAL_FILE_SUFFIXES = (
     ".pt",
@@ -120,6 +123,8 @@ def register_model(
     validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
     validate_kl_cfg: Optional[ModelKLCfgValidator] = None,
     build_kl_controller: Optional[ModelKLControllerBuilder] = None,
+    supports_rollout_precision_match: bool = False,
+    validate_rollout_precision_cfg: Optional[ModelRolloutPrecisionValidator] = None,
 ):
     """Register a model builder and optional config/runtime hooks for ``cfg.model_type``.
 
@@ -137,6 +142,10 @@ def register_model(
         raise TypeError("validate_kl_cfg must be callable.")
     if build_kl_controller is not None and not callable(build_kl_controller):
         raise TypeError("build_kl_controller must be callable.")
+    if validate_rollout_precision_cfg is not None and not callable(
+        validate_rollout_precision_cfg
+    ):
+        raise TypeError("validate_rollout_precision_cfg must be callable.")
     if not force and model_type in _MODEL_REGISTRY:
         raise ValueError(
             f"Model type `{model_type}` is already registered. "
@@ -155,6 +164,14 @@ def register_model(
         _MODEL_KL_CONTROLLER_BUILDERS[model_type] = build_kl_controller
     elif force:
         _MODEL_KL_CONTROLLER_BUILDERS.pop(model_type, None)
+    if supports_rollout_precision_match or validate_rollout_precision_cfg is not None:
+        _MODEL_ROLLOUT_PRECISION_MODELS.add(model_type)
+    elif force:
+        _MODEL_ROLLOUT_PRECISION_MODELS.discard(model_type)
+    if validate_rollout_precision_cfg is not None:
+        _MODEL_ROLLOUT_PRECISION_VALIDATORS[model_type] = validate_rollout_precision_cfg
+    elif force:
+        _MODEL_ROLLOUT_PRECISION_VALIDATORS.pop(model_type, None)
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
     if category == "embodied":
@@ -212,6 +229,34 @@ def validate_model_kl_cfg(
             f"algorithm.kl_stop currently only supports {supported}, "
             f"got model_type={key!r}."
         )
+
+
+def supports_rollout_precision_match(
+    model_type: SupportedModel | str | None,
+) -> bool:
+    """Return whether ``model_type`` supports mirroring FSDP1 mixed precision."""
+    if model_type is None:
+        return False
+    key = (
+        model_type.value if isinstance(model_type, SupportedModel) else str(model_type)
+    )
+    return key in _MODEL_ROLLOUT_PRECISION_MODELS
+
+
+def validate_model_rollout_precision_cfg(
+    cfg: DictConfig, model_type: SupportedModel | str | None
+) -> None:
+    """Validate model support and extra dtype fields for ``rollout.match_actor_precision``."""
+    key = model_type.value if isinstance(model_type, SupportedModel) else model_type
+    if key not in _MODEL_ROLLOUT_PRECISION_MODELS:
+        supported = ", ".join(sorted(_MODEL_ROLLOUT_PRECISION_MODELS))
+        raise ValueError(
+            f"rollout.match_actor_precision=True currently only supports {supported}, "
+            f"got model_type={key!r}."
+        )
+    validator = _MODEL_ROLLOUT_PRECISION_VALIDATORS.get(key)
+    if validator is not None:
+        validator(cfg)
 
 
 def build_model_kl_controller(
@@ -283,6 +328,11 @@ def _register_builtin_models():
         from rlinf.models.embodiment.openpi.kl import build_openpi_kl_controller
 
         return build_openpi_kl_controller(cfg, model, score_fn=score_fn, group=group)
+
+    def _validate_openpi_rollout_precision_cfg(cfg: DictConfig) -> None:
+        from rlinf.models.embodiment.openpi import validate_rollout_precision_cfg
+
+        validate_rollout_precision_cfg(cfg)
 
     def _build_psi0(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.psi0 import get_model
@@ -445,6 +495,8 @@ def _register_builtin_models():
         validate_env_cfg=_validate_openpi_env_cfg,
         validate_kl_cfg=_validate_openpi_kl_cfg,
         build_kl_controller=_build_openpi_kl_controller,
+        supports_rollout_precision_match=True,
+        validate_rollout_precision_cfg=_validate_openpi_rollout_precision_cfg,
     )
     register_model(
         SupportedModel.PSI0.value,

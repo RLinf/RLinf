@@ -28,6 +28,7 @@ from rlinf.algorithms.diffusion.nft import (
     update_nft_ema,
 )
 from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
+from rlinf.models import supports_rollout_precision_match
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -44,6 +45,9 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
     """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
+    model_type = OmegaConf.select(actor_cfg, "model.model_type", default=None)
+    if not supports_rollout_precision_match(model_type):
+        return False
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
     if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
         return False

@@ -32,6 +32,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
+from rlinf.hybrid_engines.fsdp.mixed_precision import normalize_fsdp_strategy
 from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
     Checkpoint,
@@ -87,7 +88,7 @@ class FSDPStrategyBase(ABC):
         assert hasattr(cfg, "fsdp_config"), (
             "fsdp_config is required for creating corresponding FSDP strategy"
         )
-        strategy = str(cfg.fsdp_config.get("strategy", "fsdp2")).lower()
+        strategy = normalize_fsdp_strategy(cfg.fsdp_config)
         match strategy:
             case FSDPVersion.FSDP:
                 from .fsdp import FSDPStrategy
