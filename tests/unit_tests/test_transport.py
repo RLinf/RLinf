@@ -9328,3 +9328,102 @@ def test_send_accel_list_keeps_slab_alive_until_async_ccl_sync():
             sync_after=True,
         )
     assert intermediate_syncs == [dev]
+
+
+def test_shm_buffer_pool_tlsf_fragmentation_boundaries_and_coalescing():
+    """TLSF allocator preserves alignment, coalescing, and full reclamation across size classes."""
+    import random
+
+    from rlinf.scheduler.transport.shm import SHMTensorRef
+
+    with SHMBufferPool.create(size_bytes=16 * 1024 * 1024) as pool:
+        sizes = (64, 128, 512, 1024, 4032, 4096, 4160, 8192, 16384, 65536, 262144)
+        active: list[tuple[int, int]] = []  # (offset, aligned_size)
+        rng = random.Random(2026)
+        for step in range(4000):
+            if active and (len(active) > 256 or rng.random() < 0.45):
+                idx = rng.randrange(len(active))
+                off, sz = active.pop(idx)
+                pool.release(
+                    SHMTensorRef(
+                        pool_name=pool.name,
+                        offset=off,
+                        nbytes=sz,
+                        dtype="u8",
+                        shape=(sz,),
+                    )
+                )
+            else:
+                sz = sizes[step % len(sizes)]
+                ref = pool.alloc_slot(sz)
+                aligned = SHMBufferPool.align_up(sz)
+                assert ref.offset % SHMBufferPool.ALIGNMENT == 0
+                assert 0 <= ref.offset
+                assert ref.offset + aligned <= pool.size
+                active.append((ref.offset, aligned))
+
+        # Verify no active allocations overlap.
+        active_sorted = sorted(active)
+        for (off_a, sz_a), (off_b, _) in zip(
+            active_sorted, active_sorted[1:], strict=False
+        ):
+            assert off_a + sz_a <= off_b
+
+        # Release everything and verify full coalescing into one contiguous 16 MiB slot.
+        for off, sz in active:
+            pool.release(
+                SHMTensorRef(
+                    pool_name=pool.name,
+                    offset=off,
+                    nbytes=sz,
+                    dtype="u8",
+                    shape=(sz,),
+                )
+            )
+        assert len(pool._allocated) == 0
+        full_buf = torch.arange(16 * 1024 * 1024 // 4, dtype=torch.float32)
+        full_ref = pool.put_tensor(full_buf)
+        assert full_ref.offset == 0
+        assert torch.equal(pool.get_tensor(full_ref, copy=True), full_buf)
+        pool.release(full_ref)
+
+    # Non-64B-aligned pool tail (< ALIGNMENT) must never be returned for a 64B request.
+    with SHMBufferPool.create(size_bytes=100) as tiny:
+        r1 = tiny.alloc_slot(64)
+        assert r1.offset == 0
+        with pytest.raises(MemoryError):
+            tiny.alloc_slot(64)
+        tiny.release(r1)
+        r2 = tiny.alloc_slot(64)
+        assert r2.offset == 0
+        tiny.release(r2)
+
+
+def test_staging_ring_buffer_active_leases_and_zero_size_fastpath():
+    """active_leases stays accurate under out-of-order release and zero-size leases reuse storage."""
+    ring = StagingRingBuffer(capacity_bytes=256)
+    empty_a = ring.try_acquire(0)
+    empty_b = ring.try_acquire(0)
+    assert empty_a is not None and empty_b is not None
+    assert empty_a.nbytes == 0 and empty_b.nbytes == 0
+    assert empty_a.tensor is empty_b.tensor
+    assert ring.active_leases == 0
+    empty_a.release()
+    empty_b.release()
+
+    leases = [ring.try_acquire(32) for _ in range(6)]
+    assert all(lease is not None for lease in leases)
+    assert ring.active_leases == 6
+
+    # Out-of-order releases keep active_leases exact and idempotent.
+    for idx in (3, 1, 5, 0, 4, 2):
+        leases[idx].release()
+        leases[idx].release()
+        expected = 5 - (3, 1, 5, 0, 4, 2).index(idx)
+        assert ring.active_leases == expected
+
+    full = ring.try_acquire(256)
+    assert full is not None
+    assert ring.active_leases == 1
+    full.release()
+    assert ring.active_leases == 0
