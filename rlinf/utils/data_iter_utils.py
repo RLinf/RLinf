@@ -594,7 +594,7 @@ def get_iterator_dynamic(
     else:
         # Handle list of tensors
         if not batch:
-            return itertools.chain([])
+            return itertools.chain([]), [], 0
 
         # Check if attention_mask exists and calculate sequence lengths
         attention_mask = batch[1]
@@ -642,28 +642,15 @@ def get_iterator_dynamic(
                     if torch.is_tensor(item):
                         curr_batch.append(torch.stack([item[idx] for idx in partition]))
                     elif isinstance(item, list):
-                        if isinstance(item[0], torch.Tensor):
-                            curr_batch.append([item[idx] for idx in partition])
-                        else:
-                            curr_batch.append([item[idx] for idx in partition])
+                        curr_batch.append([item[idx] for idx in partition])
                     elif item is None:
                         curr_batch.append(None)
                     else:
                         raise ValueError(f"Unsupported item type: {type(item)}")
                 microbatches.append(curr_batch)
-                if (
-                    sum(curr_batch["prompt_lengths"])
-                    + sum(curr_batch["response_lengths"])
-                    > max_tokens_per_mbs
-                ):
+                token_count = sum(seq_len_list[idx] for idx in partition)
+                if token_count > max_tokens_per_mbs:
                     valid_max_token = 0
-                    # print(
-                    #     "[Warning] get_iterator_dynamic: "
-                    #     f"max len > max_tokens_per_mbs in iterator batch! "
-                    #     f"prompt_lengths: {curr_batch['prompt_lengths'].tolist()}, "
-                    #     f"response_lengths: {curr_batch['response_lengths'].tolist()}, "
-                    #     f"max_tokens_per_mbs: {max_tokens_per_mbs}"
-                    # )
                     break
             valid_max_token = torch.tensor([valid_max_token], device=collective_device)
             dist.all_reduce(valid_max_token, op=dist.ReduceOp.MIN, group=dp_group)
