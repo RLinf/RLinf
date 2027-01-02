@@ -55,6 +55,7 @@ class RealWorldEnv(gym.Env):
     _realworld_setup_done: ClassVar[bool] = False
     _stop_requested: bool = False
     _closed: bool = False
+    _pending_reset: tuple[Observation, EnvInfos] | None = None
 
     def __init__(
         self,
@@ -84,12 +85,19 @@ class RealWorldEnv(gym.Env):
         self.ignore_terminations = cfg.ignore_terminations
         self.num_group = num_envs // cfg.group_size
         self.group_size = cfg.group_size
-        self.main_image_key = cfg.main_image_key
+        self.main_image_key = cfg.get("main_image_key")
         self.manual_episode_control_only = bool(
             self.override_cfg.get("manual_episode_control_only", False)
         )
 
-        self._ensure_realworld_setup()
+        from rlinf.envs.real.registry import needs_realworld_setup
+
+        init_params = self.cfg.get("init_params")
+        task_id = init_params.get("id") if init_params is not None else None
+        if not self.override_cfg.get("is_dummy", False) and needs_realworld_setup(
+            task_id
+        ):
+            self._ensure_realworld_setup()
         self._init_env()
 
         self._is_start = True
@@ -97,6 +105,7 @@ class RealWorldEnv(gym.Env):
         self._stop_requested = False
         self._init_metrics()
         self._elapsed_steps = np.zeros(self.num_envs, dtype=np.int32)
+        self._pending_reset: tuple[Observation, EnvInfos] | None = None
         self._init_reset_state_ids()
 
     def _create_env(self, env_idx: int) -> gym.Env:
@@ -330,6 +339,7 @@ class RealWorldEnv(gym.Env):
         self._check_stop_requested()
 
         extracted_obs = self._wrap_obs(raw_obs)
+        self._pending_reset = None
         if env_idx is not None:
             self._reset_metrics(env_idx)
         else:
@@ -344,17 +354,22 @@ class RealWorldEnv(gym.Env):
         full_states = np.concatenate([state[k] for k in sorted(state)], axis=-1)
         obs["states"] = full_states
 
-        frames = raw_obs["frames"]
-        if self.main_image_key not in frames:
-            raise KeyError(
-                f"main_image_key {self.main_image_key!r} not in {list(frames)}"
-            )
-        obs["main_images"] = frames[self.main_image_key]
-        raw_images = OrderedDict(sorted(frames.items()))
-        raw_images.pop(self.main_image_key)
+        if (
+            self.main_image_key is not None
+            or "frames" in raw_obs
+            or "frames" in self.observation_space.spaces
+        ):
+            frames = raw_obs["frames"]
+            if self.main_image_key not in frames:
+                raise KeyError(
+                    f"main_image_key {self.main_image_key!r} not in {list(frames)}"
+                )
+            obs["main_images"] = frames[self.main_image_key]
+            raw_images = OrderedDict(sorted(frames.items()))
+            raw_images.pop(self.main_image_key)
 
-        if raw_images:
-            obs["extra_view_images"] = np.stack(list(raw_images.values()), axis=1)
+            if raw_images:
+                obs["extra_view_images"] = np.stack(list(raw_images.values()), axis=1)
 
         raw_depths = raw_obs.get("depths")
         if raw_depths:
@@ -379,6 +394,10 @@ class RealWorldEnv(gym.Env):
         auto_reset: bool = True,
     ) -> StepResult:
         self._check_stop_requested()
+        if self._pending_reset is not None:
+            raise RuntimeError(
+                "Reset the environment before stepping after a hard stop."
+            )
         if isinstance(actions, torch.Tensor):
             actions = actions.detach().cpu().numpy()
 
@@ -390,7 +409,9 @@ class RealWorldEnv(gym.Env):
         else:
             timeout_truncations = self.elapsed_steps >= self.cfg.max_episode_steps
         if not self.manual_episode_control_only:
-            truncations = timeout_truncations
+            truncations = np.logical_or(
+                timeout_truncations, infos.get("requires_reset", False)
+            )
         if "fault_truncated" in infos:
             truncations = np.logical_or(
                 truncations, np.asarray(infos["fault_truncated"], dtype=bool)
@@ -434,6 +455,9 @@ class RealWorldEnv(gym.Env):
         self._check_stop_requested()
         if dones.any() and _auto_reset:
             obs, infos = self._handle_auto_reset(dones, obs, infos)
+        elif np.any(infos.get("requires_reset", False)):
+            # A stopped robot cannot execute the remainder of this worker's rollout.
+            self._pending_reset = (obs, infos.copy())
         return (
             obs,
             to_tensor(step_reward),
@@ -468,14 +492,27 @@ class RealWorldEnv(gym.Env):
         raw_chunk_intervene_flag = []
         raw_chunk_rlt_switch_flags = []
         executed_steps = None
+        ran_steps = 0
         self._check_stop_requested()
-        self._notify_action_chunk_begin()
+        if self._pending_reset is None:
+            self._notify_action_chunk_begin()
         for i in range(chunk_size):
             self._check_stop_requested()
-            actions = chunk_actions[:, i]
-            extracted_obs, step_reward, terminations, truncations, infos = self.step(
-                actions, auto_reset=False
-            )
+            if self._pending_reset is None:
+                extracted_obs, step_reward, terminations, truncations, infos = (
+                    self.step(chunk_actions[:, i], auto_reset=False)
+                )
+                ran_steps += 1
+            else:
+                extracted_obs, terminal_info = self._pending_reset
+                step_reward = torch.zeros(self.num_envs, dtype=torch.float32)
+                terminations = truncations = torch.zeros(
+                    self.num_envs, dtype=torch.bool
+                )
+                infos = terminal_info.copy()
+                for key in ("intervene_action", "intervene_flag", "rlt_switch_flags"):
+                    if key in infos:
+                        infos[key] = torch.zeros_like(infos[key])
             obs_list.append(extracted_obs)
             infos_list.append(infos)
             if "intervene_action" in infos:
@@ -545,6 +582,9 @@ class RealWorldEnv(gym.Env):
         raw_chunk_dones = torch.logical_or(
             raw_chunk_terminations, raw_chunk_truncations
         )
+        has_requires_reset = "requires_reset" in infos_last
+        if has_requires_reset and executed_steps is None:
+            executed_steps = ran_steps
         valid_action_mask: torch.Tensor | None = None
         valid_action_counts: torch.Tensor | None = None
         if executed_steps is not None:
@@ -562,8 +602,10 @@ class RealWorldEnv(gym.Env):
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
-            if valid_action_mask is not None:
-                infos_list[-1]["valid_action_mask"] = valid_action_mask
+        if valid_action_mask is not None and (
+            has_requires_reset or (past_dones.any() and self.auto_reset)
+        ):
+            infos_list[-1]["valid_action_mask"] = valid_action_mask
 
         if valid_action_counts is not None:
             done_step_mask = torch.arange(
