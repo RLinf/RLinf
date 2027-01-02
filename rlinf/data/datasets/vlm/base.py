@@ -48,9 +48,6 @@ class VLMBaseDataset(Dataset):
         super().__init__()
         self.cfg = config
         self.eval_dataset = eval_dataset
-        raw_paths = [data_paths] if isinstance(data_paths, str) else list(data_paths)
-        # Expand directories into file lists recursively (json/jsonl/parquet)
-        self.data_paths = self._expand_data_paths(raw_paths)
         self.tokenizer = tokenizer
         # Delay processor creation; only needed when use_chat_template is True
         self._processor = None
@@ -65,9 +62,14 @@ class VLMBaseDataset(Dataset):
         self.max_prompt_length = int(config.data.max_prompt_length)
         self.eos_id = int(self.tokenizer.eos_token_id)
 
-        # Loading mode
-        self.lazy_loading = bool(getattr(config.data, "lazy_loading", False))
+        self._load_data_files(data_paths, config.data.get("lazy_loading", False))
 
+    def _load_data_files(
+        self, data_paths: Union[list[str], str], lazy_loading: bool
+    ) -> None:
+        raw_paths = [data_paths] if isinstance(data_paths, str) else list(data_paths)
+        self.data_paths = self._expand_data_paths(raw_paths)
+        self.lazy_loading = bool(lazy_loading)
         self._records = []
         self._indices = []  # (path, fmt, row_index_or_offset)
 
@@ -78,6 +80,13 @@ class VLMBaseDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self._indices) if self.lazy_loading else len(self._records)
+
+    def matches_answer(self, prediction: str, reference: str) -> bool:
+        """Compare the extracted QA answer with the reference."""
+        from rlinf.workers.sft.utils import vlm_extract_answer, vlm_normalize_text
+
+        answer = vlm_extract_answer(prediction, self.cfg.actor.model.model_type)
+        return vlm_normalize_text(answer) == vlm_normalize_text(reference)
 
     def __getitem__(self, idx: int) -> DatasetItem:
         if self.lazy_loading:
@@ -279,28 +288,29 @@ class VLMBaseDataset(Dataset):
 
     def _eager_load_all(self) -> None:
         merged: list[dict[str, Any]] = []
+        indices: list[tuple[str, str, int]] = []
         for path in tqdm(self.data_paths, desc="Loading dataset files", unit="file"):
             fmt = os.path.splitext(path)[1].lower()
+            loaded: list[dict[str, Any]] = []
             if fmt == ".jsonl":
                 with open(path, "r", encoding="utf-8") as f:
-                    merged.extend(json.loads(l) for l in f)
+                    loaded = [json.loads(line) for line in f if line.strip()]
             elif fmt == ".json":
                 with open(path, "r", encoding="utf-8") as f:
                     content = json.load(f)
-                    if isinstance(content, list):
-                        merged.extend(content)
-                    else:
-                        merged.append(content)
+                    loaded = content if isinstance(content, list) else [content]
             elif fmt == ".parquet":
                 try:
-                    merged.extend(pd.read_parquet(path).to_dict(orient="records"))
+                    loaded = pd.read_parquet(path).to_dict(orient="records")
                 except Exception as e:
                     raise RuntimeError(f"Failed to load parquet eagerly: {path}: {e}")
             else:
                 logger.warning(f"Unsupported format {fmt} for path {path}, skipping.")
+            start = len(merged)
+            merged.extend(loaded)
+            indices.extend((path, "eager", start + i) for i in range(len(loaded)))
         self._records = merged
-        # Build indices for consistency
-        self._indices = [("", "eager", i) for i in range(len(self._records))]
+        self._indices = indices
 
     def _build_parquet_rg_bounds(self, pf, path: str) -> list[tuple[int, int, int]]:
         """Build and cache row-group boundaries for a parquet file."""
@@ -324,7 +334,8 @@ class VLMBaseDataset(Dataset):
                 with open(path, "rb") as fb:
                     pos = 0
                     for line in fb:
-                        offsets.append(pos)
+                        if line.strip():
+                            offsets.append(pos)
                         pos += len(line)
                 self._indices.extend((path, "jsonl", off) for off in offsets)
             elif fmt == ".json":
