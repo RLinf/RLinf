@@ -2,7 +2,7 @@ PhyAI Rollout Backend
 =====================
 
 `PhyAI <https://github.com/mingti-org/phyai>`_ is an inference framework for
-embodied models such as VLAs. RLinf integrates PhyAI in two ways:
+embodied models such as VLAs. RLinf integrates PhyAI in three ways:
 
 - **PPO training**: runs a PhyAI engine inside each rollout worker for action
   sampling, while RLinf manages the LIBERO environments, FSDP actor,
@@ -10,14 +10,19 @@ embodied models such as VLAs. RLinf integrates PhyAI in two ways:
 - **Standalone HTTP evaluation**: serves the PI0.5 model as a separate process
   behind the PhyAI Gateway, while RLinf runs LIBERO and queries it over HTTP
   (see :ref:`phyai-http-evaluation-en`).
+- **Wan world-model environment**: runs the Wan world model inside each
+  environment worker, so OpenVLA-OFT trains with GRPO on rollouts that PhyAI
+  generates (see :ref:`phyai-wan-world-model-en`).
 
 Prerequisites
 -------------
 
-You need a Linux machine with NVIDIA GPUs and Python 3.12. The backend
-supports PI0.5 on LIBERO with synchronous PPO, and each rollout
+You need a Linux machine with NVIDIA GPUs and Python 3.12. The PI0.5 backend
+supports LIBERO with synchronous PPO, and each rollout
 worker uses exactly one GPU. The training path is verified on two
-NVIDIA H800 80 GB GPUs with the RLinf PI0.5 LIBERO SFT checkpoint.
+NVIDIA H800 80 GB GPUs with the RLinf PI0.5 LIBERO SFT checkpoint. The Wan
+world-model environment has its own installation and verification notes in
+:ref:`phyai-wan-world-model-en`.
 
 .. _phyai-installation-en:
 
@@ -144,6 +149,91 @@ near 1 with a small ``actor/importance_sampling_clip_fraction`` means PhyAI and
 the actor still agree closely; a weight drifting away from 1 means their scores
 are diverging. :doc:`Training Metrics <../../reference/metrics>` defines the
 remaining metrics.
+
+.. _phyai-wan-world-model-en:
+
+Run the Wan World Model with PhyAI
+----------------------------------
+
+Use PhyAI to run Wan on NVIDIA GPUs for LIBERO-Spatial training.
+DiffSynth and PhyAI use the same Wan checkpoint and reward model.
+
+Install the Wan Environment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+From the RLinf repository root, install RLinf, OpenVLA-OFT, the Wan world
+model, and PhyAI into one virtual environment, then activate it:
+
+.. code-block:: bash
+
+   pip install rlinf-cli
+   rlinf install \
+     --python 3.12 \
+     --install-rlinf \
+     embodied \
+     --model openvla-oft \
+     --env wan \
+     --engine phyai
+   source .venv/bin/activate
+
+The installer selects the latest PhyAI nightly for Wan and logs its version.
+The PI0.5 LIBERO recipe stays on ``0.2.0rc1``.
+
+Configure and Run
+~~~~~~~~~~~~~~~~~
+
+Download the OpenVLA-OFT checkpoint and the Wan weights as described in
+:doc:`Wan RL <../../examples/embodied/wan>`, then set ``actor.model.model_path``
+and ``env.train.wan_wm_hf_ckpt_path`` in
+``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml``.
+Both recipes use ``backend: wan``. The default engine is ``diffsynth``.
+The PhyAI recipe uses these settings:
+
+.. code-block:: yaml
+
+   env:
+     train:
+       backend: wan
+       engine: phyai
+       enable_offload: False
+       use_cuda_graph: True
+       vae_max_batch_size: 8
+
+This configuration keeps Wan on the GPU between rollouts. It uses CUDA Graphs
+for denoising and video decoding and decodes up to eight videos at a time.
+
+Launch training from the repository root:
+
+.. code-block:: bash
+
+   rlinf train wan_libero_spatial_grpo_openvlaoft_phyai
+
+Compare PhyAI with DiffSynth
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following H800 80 GB measurements used ``RLinf/RLinf-Wan-LIBERO-Spatial``.
+Results can vary across nightly builds.
+
+With the same initial frames and actions, the two engines agreed on success
+for 2,044 of 2,048 frames (99.8%) across eight 256-step rollouts. The mean
+absolute pixel difference was 0.0069 on the ``[-1, 1]`` scale. The correlation
+between reward probabilities was 0.992.
+
+One environment step generates eight frames per environment and scores them.
+The table shows latency and peak GPU memory on one H800.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Environments
+     - DiffSynth
+     - PhyAI
+   * - 8
+     - 986 ms, 31.8 GiB
+     - 628 ms, 16.4 GiB
+   * - 16
+     - 1,939 ms, 41.8 GiB
+     - 1,244 ms, 16.5 GiB
 
 .. _phyai-http-evaluation-en:
 

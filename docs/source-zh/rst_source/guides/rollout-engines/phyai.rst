@@ -1,15 +1,16 @@
 PhyAI 具身推理后端
 ==================
 
-`PhyAI <https://github.com/mingti-org/phyai>`_ 是面向 VLA 等具身模型的推理框架。在 RLinf 中，PhyAI 支持两种用法：
+`PhyAI <https://github.com/mingti-org/phyai>`_ 是面向 VLA 等具身模型的推理框架。在 RLinf 中，PhyAI 支持三种用法：
 
 - **PPO 训练加速**：在每个 rollout worker 内直接运行 PhyAI 推理引擎负责动作采样，LIBERO 环境、FSDP actor、观测变换和权重同步仍由 RLinf 管理。
 - **独立 HTTP 服务评测**：将 PI0.5 模型部署为独立的推理服务，RLinf 只运行 LIBERO 环境并通过 HTTP 请求获取动作（见 :ref:`phyai-http-evaluation-zh`）。
+- **Wan 世界模型环境**：在每个环境 worker 内运行 Wan 世界模型，OpenVLA-OFT 在 PhyAI 生成的 rollout 上用 GRPO 训练（见 :ref:`phyai-wan-world-model-zh`）。
 
 准备工作
 --------
 
-需要一台配备 NVIDIA GPU 的 Linux 机器和 Python 3.12。该后端支持在 LIBERO 上用同步 PPO 训练 PI0.5，每个 rollout worker 使用一张 GPU。训练流程已使用 RLinf PI0.5 LIBERO SFT checkpoint，在两张 NVIDIA H800 80 GB GPU 上完成快速验证。
+需要一台配备 NVIDIA GPU 的 Linux 机器和 Python 3.12。PI0.5 后端支持在 LIBERO 上用同步 PPO 训练，每个 rollout worker 使用一张 GPU。训练流程已使用 RLinf PI0.5 LIBERO SFT checkpoint，在两张 NVIDIA H800 80 GB GPU 上完成快速验证。Wan 世界模型环境的安装与验证说明见 :ref:`phyai-wan-world-model-zh`。
 
 .. _phyai-installation-zh:
 
@@ -96,6 +97,77 @@ PPO 以产生数据的 policy 为基准衡量每次更新。如果这个基准�
 ------------
 
 启动脚本将日志写入 ``logs/<timestamp>-<config-name>/``。``env/success_once`` 反映任务成功率。``actor/importance_sampling_weight`` 接近 1、``actor/importance_sampling_clip_fraction`` 较小，说明 PhyAI 与 actor 的结果仍然一致；如果权重逐渐偏离 1，说明二者的差异在扩大。其余指标的定义见 :doc:`训练指标 <../../reference/metrics>`。
+
+.. _phyai-wan-world-model-zh:
+
+用 PhyAI 运行 Wan 世界模型
+--------------------------
+
+在 NVIDIA GPU 上，可以用 PhyAI 运行 Wan，训练 OpenVLA-OFT 完成 LIBERO-Spatial 任务。DiffSynth 和 PhyAI 使用相同的 Wan checkpoint 和奖励模型。
+
+安装 Wan 环境
+~~~~~~~~~~~~~
+
+在 RLinf 仓库根目录下，将 RLinf、OpenVLA-OFT、Wan 世界模型和 PhyAI 安装到同一个虚拟环境，然后激活该环境：
+
+.. code-block:: bash
+
+   pip install rlinf-cli
+   rlinf install \
+     --python 3.12 \
+     --install-rlinf \
+     embodied \
+     --model openvla-oft \
+     --env wan \
+     --engine phyai
+   source .venv/bin/activate
+
+安装程序为 Wan 选择最新的 PhyAI nightly，并在日志中记录版本号。PI0.5 的 LIBERO 配置仍使用 ``0.2.0rc1``。
+
+配置并运行
+~~~~~~~~~~
+
+按 :doc:`Wan RL <../../examples/embodied/wan>` 下载 OpenVLA-OFT checkpoint 和 Wan 权重，然后在 ``examples/embodiment/config/wan_libero_spatial_grpo_openvlaoft_phyai.yaml`` 中设置 ``actor.model.model_path`` 和 ``env.train.wan_wm_hf_ckpt_path``。两种引擎都使用 ``backend: wan``，默认引擎为 ``diffsynth``。PhyAI 示例使用以下配置。
+
+.. code-block:: yaml
+
+   env:
+     train:
+       backend: wan
+       engine: phyai
+       enable_offload: False
+       use_cuda_graph: True
+       vae_max_batch_size: 8
+
+在该配置下，Wan 在两轮 rollout 之间常驻 GPU。引擎使用 CUDA Graph 执行去噪和视频解码，每次最多解码 8 个视频。
+
+在仓库根目录启动训练：
+
+.. code-block:: bash
+
+   rlinf train wan_libero_spatial_grpo_openvlaoft_phyai
+
+对比 PhyAI 和 DiffSynth
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+以下结果在 NVIDIA H800 80 GB GPU 上使用 ``RLinf/RLinf-Wan-LIBERO-Spatial`` 测得。不同 nightly 版本的结果可能有差异。
+
+两种引擎使用相同的初始帧和动作，各执行 8 次 256 步的 rollout。共 2,048 帧，其中 2,044 帧的成功判定一致（99.8%）。在 ``[-1, 1]`` 像素范围内，生成帧的平均绝对误差为 0.0069，奖励概率的相关系数为 0.992。
+
+每个环境步为各环境生成 8 帧并计算奖励。下表列出单张 H800 上的耗时和峰值显存。
+
+.. list-table::
+   :header-rows: 1
+
+   * - 环境数
+     - DiffSynth
+     - PhyAI
+   * - 8
+     - 986 ms，31.8 GiB
+     - 628 ms，16.4 GiB
+   * - 16
+     - 1,939 ms，41.8 GiB
+     - 1,244 ms，16.5 GiB
 
 .. _phyai-http-evaluation-zh:
 

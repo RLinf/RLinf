@@ -3620,7 +3620,7 @@ def _import_wan_npu_patches(monkeypatch, *, mindiesd: bool) -> ModuleType:
 
 
 def _patch_like_wan_backend(npu_patches: ModuleType) -> None:
-    """Run the patch sequence ``WanBackend._build_pipeline`` runs."""
+    """Run the patch sequence used by ``DiffSynthEngine._build_pipeline``."""
     from rlinf.utils.patcher import Patcher
 
     Patcher.clear()

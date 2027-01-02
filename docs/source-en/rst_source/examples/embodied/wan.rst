@@ -297,6 +297,11 @@ Select a LIBERO suite tab for NVIDIA CUDA, or switch to **Huawei Ascend CANN** f
    - ``reward_model.type``: reward model type — ``ResnetRewModel`` or ``TaskEmbedResnetRewModel``.
    - ``terminate_at_max_episode_steps``: how an episode that reaches ``max_episode_steps`` ends. Default ``False`` reports a truncation, so with ``auto_reset: True`` RLinf bootstraps the value of the final observation onto the last reward. Set ``True`` when ``max_episode_steps`` is the task's own horizon (for example, an episode-level success reward given once at the end), so the episode terminates without value bootstrapping under ``algorithm.bootstrap_type: standard``. Keep ``False`` when the limit cuts a longer task short, such as short rollouts started from KIR keyframes. ``True`` requires ``auto_reset: True``.
 
+.. dropdown:: Faster world-model rollouts with PhyAI (optional, NVIDIA CUDA)
+
+   To run Wan with PhyAI on LIBERO-Spatial, see :ref:`phyai-wan-world-model-en`
+   for setup and H800 measurements.
+
 Visualization and Results
 -------------------------
 
@@ -309,11 +314,9 @@ with ``reset_gripper_open = True``.
 
 .. note::
 
-    Wan training and inference are built on
-    `Diffsynth-Studio <https://github.com/RLinf/diffsynth-studio>`_. In the results below we
-    use a **frozen** world model to serve the RL training of the VLA policy, without
-    co-evolution between the world model and the VLA. You can implement co-evolution manually
-    for further gains.
+    For the results below, we ran Wan with
+    `DiffSynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ and
+    froze its weights while training the VLA policy.
 
 .. list-table:: **Evaluation results on LIBERO suites with the Wan simulator**
     :header-rows: 1

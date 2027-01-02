@@ -345,6 +345,8 @@ jobs:
               - 'tests/e2e_tests/embodied/*robotwin*'
               - 'tests/e2e_tests/evaluations/*robotwin*'
             embodied_world_model: &embodied_world_model
+              - 'requirements/agentic/phyai_nightly_*.txt'
+              - 'examples/embodiment/config/wan_*.yaml'
               - 'rlinf/envs/sim/world_model/**'
               - 'rlinf/models/worldmodel/**'
               - 'rlinf/data/datasets/world_model.py'

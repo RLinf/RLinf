@@ -14,37 +14,30 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import numpy as np
 import torch
-from diffsynth.models.reward_model import ResnetRewModel, TaskEmbedResnetRewModel
-from diffsynth.pipelines.wan_video_new import ModelConfig, WanVideoPipeline
-from PIL import Image
+from omegaconf import DictConfig
 
 from rlinf.envs.sim.world_model.registry import register_backend
-from rlinf.utils.patcher import Patcher
 
-from . import FrameQueue, autocast
-from .npu_patches import apply_npu_patches
+from . import FrameQueue
+
+if TYPE_CHECKING:
+    from ..env import WorldModelEnv
 
 __all__ = ["WanBackend"]
 
 
 @register_backend("wan")
 class WanBackend:
-    """In-process backend holding diffsynth's action-conditioned ``WanVideoPipeline``.
-
-    A session holds the trajectory's reference frame, its last generated frames and the
-    actions that produced them.
-    """
+    """Manage Wan trajectories and rewards for either video generation engine."""
 
     supports_kir = True
 
-    def __init__(self, cfg, device: torch.device):
-        self.cfg = cfg
+    def __init__(self, cfg: DictConfig, device: torch.device) -> None:
         self.device = device
-        self.num_inference_steps = cfg.num_inference_steps
         self.num_frames = cfg.num_frames
         self.condition_frame_length = cfg.condition_frame_length
         self.chunk = cfg.chunk
@@ -56,10 +49,29 @@ class WanBackend:
                 f"{self.condition_frame_length} + {self.chunk}"
             )
         self._sessions: dict[int, dict[str, Any]] = {}
-        self._pipe = self._build_pipeline()
+        self._offloaded = False
+        engine = cfg.get("engine", "diffsynth")
+        if engine == "diffsynth":
+            from .wan_diffsynth import DiffSynthEngine
+
+            self._engine = DiffSynthEngine(cfg, device)
+        elif engine == "phyai":
+            from .wan_phyai import PhyAIEngine
+
+            self._engine = PhyAIEngine(cfg, device)
+        else:
+            raise ValueError(
+                f"Expected Wan engine 'diffsynth' or 'phyai', got {engine!r}"
+            )
 
     @staticmethod
-    def load_reward_model(cfg):
+    def load_reward_model(cfg: DictConfig) -> torch.nn.Module:
+        """Use the same Wan reward checkpoint with both engines."""
+        from diffsynth.models.reward_model import (
+            ResnetRewModel,
+            TaskEmbedResnetRewModel,
+        )
+
         if cfg.reward_model.type == "ResnetRewModel":
             return ResnetRewModel(cfg.reward_model.from_pretrained)
         if cfg.reward_model.type == "TaskEmbedResnetRewModel":
@@ -69,7 +81,7 @@ class WanBackend:
             )
         raise ValueError(f"Unknown reward model type: {cfg.reward_model.type}")
 
-    def reward_instructions(self, env) -> Optional[list[str]]:
+    def reward_instructions(self, env: WorldModelEnv) -> Optional[list[str]]:
         if env.cfg.reward_model.type != "TaskEmbedResnetRewModel":
             return None
         # One instruction per scored frame, so each description repeats over its chunk
@@ -78,31 +90,6 @@ class WanBackend:
             instructions.extend([env.task_descriptions[env_idx]] * self.chunk)
         return instructions
 
-    def _build_pipeline(self) -> WanVideoPipeline:
-        Patcher.clear()
-        apply_npu_patches(Patcher)
-        Patcher.apply()
-        # diffsynth takes the device as a string, torch.device stringifies to one.
-        pipe = WanVideoPipeline.from_pretrained(
-            torch_dtype=torch.bfloat16,
-            device=str(self.device),
-            model_configs=[
-                ModelConfig(path=self.cfg.model_path, offload_device="cpu"),
-                ModelConfig(path=self.cfg.VAE_path, offload_device="cpu"),
-            ],
-        )
-        pipe.dit.to(self.device)
-        pipe.vae.to(self.device)
-        return pipe
-
-    @staticmethod
-    def _to_pil(frame: torch.Tensor) -> Image.Image:
-        """``[C, 1, H, W]`` in ``[-1, 1]`` or ``[0, 1]`` to the pipeline's uint8 image."""
-        img = np.transpose(frame[:, 0].cpu().numpy(), (1, 2, 0))
-        if img.max() <= 1.2:
-            img = ((img + 1.0) / 2.0 * 255.0).clip(0, 255)
-        return Image.fromarray(img.astype(np.uint8))
-
     def open_session(
         self,
         env_ids: Sequence[int],
@@ -110,10 +97,11 @@ class WanBackend:
         init_actions: torch.Tensor,
         seeds: Sequence[int],
     ) -> None:
+        self.onload()
         for row, (env_id, seed) in enumerate(zip(env_ids, seeds)):
             self._sessions[int(env_id)] = {
                 "seed": int(seed),
-                "frames": [self._to_pil(f) for f in init_frames[row]],
+                "frames": self._engine.prepare_frames(init_frames[row]),
                 "actions": init_actions[row].clone(),
             }
 
@@ -130,7 +118,7 @@ class WanBackend:
         seeds = {self._sessions[int(i)]["seed"] for i in env_ids}
         if len(seeds) > 1:
             raise NotImplementedError(
-                f"WanVideoPipeline draws one noise tensor per batch, so the batch needs a single "
+                f"Wan draws one noise tensor per batch, so the batch needs a single "
                 f"seed; got {sorted(seeds)}"
             )
         return seeds.pop()
@@ -154,26 +142,6 @@ class WanBackend:
             )
         return actions
 
-    def _pipe_kwargs(
-        self, env_ids: Sequence[int], actions: torch.Tensor
-    ) -> dict[str, Any]:
-        windows = [self._sessions[int(i)]["frames"] for i in env_ids]
-
-        return {
-            "seed": self._batch_seed(env_ids),
-            "tiled": False,
-            "input_image": [frames[0] for frames in windows],
-            "input_image4": [frames[-4:] for frames in windows],
-            "action": self._window_actions(env_ids, actions),
-            "height": 256,
-            "width": 256,
-            "num_frames": self.num_frames,
-            "num_inference_steps": self.num_inference_steps,
-            "cfg_scale": 1.0,
-            "progress_bar_cmd": lambda x: x,
-            "batch_size": len(windows),
-        }
-
     def generate(
         self,
         env_ids: Sequence[int],
@@ -185,40 +153,36 @@ class WanBackend:
                 f"env_ids and actions must describe the same batch rows; got "
                 f"{batch_size}, {actions.shape[0]}"
             )
+        seed = self._batch_seed(env_ids)
+        self.onload()
         actions = (
             torch.from_numpy(actions).to(self.device)
             if isinstance(actions, np.ndarray)
             else actions.to(self.device)
         )
-        with autocast(self.device, torch.bfloat16):
-            output = self._pipe(**self._pipe_kwargs(env_ids, actions))
-
-        videos = []
-        for env_idx, env_id in enumerate(env_ids):
-            # Keep the pipeline's own frames as-is; a [-1, 1] round trip costs a gray level.
-            window = self._sessions[int(env_id)]["frames"]
-            window[1:] = output[env_idx][-(self.condition_frame_length - 1) :]
-
-            frames = []
-            # The pipeline regenerates the conditioned frames; only the new ones leave here.
-            for img in output[env_idx][self.condition_frame_length :]:
-                # Keep frame tensors in fp32 to avoid silent fp64 promotion
-                # that can significantly increase GPU memory usage.
-                arr = np.asarray(img, dtype=np.float32) / 255.0
-                arr = arr * 2.0 - 1.0
-                frames.append(arr)
-
-            video = np.stack(frames, axis=0)  # [T, H, W, 3]
-            video = video.transpose(0, 3, 1, 2)  # [T, 3, H, W]
-            video = torch.from_numpy(video)
-            videos.append(video.transpose(0, 1))  # [3, T, H, W]
-
-        return torch.stack(videos, dim=0)
+        windows = [self._sessions[int(i)]["frames"] for i in env_ids]
+        return self._engine.generate(
+            windows, self._window_actions(env_ids, actions), seed
+        )
 
     def offload(self) -> None:
-        self._pipe.vae = self._pipe.vae.to("cpu")
-        self._pipe.dit = self._pipe.dit.to("cpu")
+        """Move the engine and any on-device trajectory state to the CPU."""
+        if self._offloaded:
+            return
+        self._engine.offload()
+        self._move_sessions(torch.device("cpu"))
+        self._offloaded = True
 
     def onload(self) -> None:
-        self._pipe.dit = self._pipe.dit.to(self.device)
-        self._pipe.vae = self._pipe.vae.to(self.device)
+        """Restore the engine and its trajectory state."""
+        if not self._offloaded:
+            return
+        self._engine.onload()
+        self._move_sessions(self.device)
+        self._offloaded = False
+
+    def _move_sessions(self, device: torch.device) -> None:
+        for session in self._sessions.values():
+            if isinstance(session["frames"], torch.Tensor):
+                session["frames"] = session["frames"].to(device, non_blocking=True)
+                session["actions"] = session["actions"].to(device, non_blocking=True)

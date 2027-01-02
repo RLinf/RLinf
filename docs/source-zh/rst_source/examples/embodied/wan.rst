@@ -294,6 +294,10 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
    - ``reward_model.type``：奖励模型类型，可选 ``ResnetRewModel`` 或 ``TaskEmbedResnetRewModel``。
    - ``terminate_at_max_episode_steps``：episode 达到 ``max_episode_steps`` 时的结束方式。默认 ``False`` 记为截断（truncation），开启 ``auto_reset: True`` 后 RLinf 会将末尾观测的 value 自举到最后一步奖励上。如果 ``max_episode_steps`` 就是任务本身的时限（例如只在结束时给一次 episode 级成功奖励），设为 ``True`` 以按终止（termination）结束，在默认的 ``algorithm.bootstrap_type: standard`` 下不做 value 自举。如果时限只是截断了更长的任务（例如从 KIR 关键帧起步的短 rollout），保持 ``False``。设为 ``True`` 需要同时开启 ``auto_reset: True``。
 
+.. dropdown:: 使用 PhyAI 加速世界模型 rollout（可选，NVIDIA CUDA）
+
+   在 NVIDIA GPU 上训练 LIBERO-Spatial 时，可以用 PhyAI 运行 Wan。安装步骤和 H800 实测结果见 :ref:`phyai-wan-world-model-zh`。
+
 可视化与结果
 ----------------------------------------
 
@@ -303,7 +307,7 @@ NVIDIA CUDA 按任务套件选择对应标签页；昇腾 NPU 请切换到 **华
 
 .. note::
 
-    Wan 的训练与推理构建在 `Diffsynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ 之上。在下面的评测结果中，我们仅使用 **冻结** 的世界模型服务于 VLA 模型的强化学习训练，未使用世界模型与 VLA 的协同进化。用户可手动实现协同进化以获得进一步性能提升。
+    以下实验使用 `DiffSynth-Studio <https://github.com/RLinf/diffsynth-studio>`_ 运行 Wan。训练 VLA 策略时，Wan 的权重保持不变。
 
 .. list-table:: **使用 Wan 模拟器的 LIBERO 任务组评测结果**
     :header-rows: 1
