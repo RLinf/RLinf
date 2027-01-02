@@ -843,6 +843,7 @@ class EnvWorker(Worker):
             extracted_obs = obs_list[-1] if obs_list else None
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
+        infos = infos or {}
         if isinstance(infos, dict):
             infos.pop("valid_action_mask", None)
         chunk_dones = torch.logical_or(chunk_terminations, chunk_truncations)
