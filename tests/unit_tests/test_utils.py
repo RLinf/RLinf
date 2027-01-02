@@ -3108,6 +3108,130 @@ def test_multiturn_gae_rejects_duplicate_prompt_lengths_in_one_episode():
         )
 
 
+def test_dense_gae_parallel_and_masked_paths_match_sequential_reference():
+    from rlinf.algorithms.advantages import compute_gae_advantages_and_returns
+
+    def _ref_gae(rewards, gamma, gae_lambda, values, dones, valid_action_mask=None):
+        seq_len = rewards.shape[0]
+        returns = torch.zeros_like(rewards)
+        if seq_len == 0:
+            return torch.zeros_like(rewards), returns
+        gae = torch.zeros_like(rewards[0])
+        critic_free = values is None
+        if critic_free:
+            gamma = 1.0
+            gae_lambda = 1.0
+        next_value = values[seq_len] if not critic_free else None
+        for step in reversed(range(seq_len)):
+            nd = ~dones[step + 1]
+            if critic_free:
+                delta = rewards[step]
+            else:
+                delta = rewards[step] + gamma * next_value * nd - values[step]
+            new_gae = delta + gamma * gae_lambda * nd * gae
+            if valid_action_mask is not None:
+                sv = valid_action_mask[step]
+                gae = torch.where(sv, new_gae, gae)
+                if not critic_free:
+                    next_value = torch.where(sv, values[step], next_value)
+                returns[step] = torch.where(
+                    sv,
+                    new_gae if critic_free else new_gae + values[step],
+                    torch.zeros_like(new_gae),
+                )
+            else:
+                gae = new_gae
+                if not critic_free:
+                    next_value = values[step]
+                returns[step] = gae if critic_free else gae + values[step]
+        advantages = returns if critic_free else returns - values[:-1]
+        if valid_action_mask is not None:
+            if not critic_free:
+                advantages = torch.where(
+                    valid_action_mask, advantages, torch.zeros_like(advantages)
+                )
+        return advantages, returns
+
+    # Exercise T=0, T=1, small T (masked loop), and large T (parallel dense + masked pointer jumping).
+    for seq_len, bsz in [(0, 4), (1, 4), (40, 200), (64, 4)]:
+        gen = torch.Generator().manual_seed(100 * seq_len + bsz)
+        rewards = torch.randn(seq_len, bsz, generator=gen)
+        values = torch.randn(seq_len + 1, bsz, generator=gen)
+        dones = torch.rand(seq_len + 1, bsz, generator=gen) < 0.08
+        mask = torch.rand(seq_len, bsz, generator=gen) > 0.25
+        if seq_len > 0:
+            mask[:, 0] = False
+            mask[:, -1] = True
+        for gamma, gae_lambda in [(0.99, 0.95), (1.0, 1.0), (0.0, 0.95)]:
+            for v_in in (values, None):
+                for m_in in (None, mask):
+                    adv_got, ret_got = compute_gae_advantages_and_returns(
+                        rewards=rewards,
+                        gamma=gamma,
+                        gae_lambda=gae_lambda,
+                        values=v_in,
+                        dones=dones,
+                        valid_action_mask=m_in,
+                        normalize_advantages=False,
+                        normalize_returns=False,
+                    )
+                    adv_ref, ret_ref = _ref_gae(
+                        rewards, gamma, gae_lambda, v_in, dones, m_in
+                    )
+                    torch.testing.assert_close(
+                        adv_got, adv_ref, atol=1e-5, rtol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        ret_got, ret_ref, atol=1e-5, rtol=1e-5
+                    )
+
+    # Float64 decay precision must match exact double-precision arithmetic.
+    gen64 = torch.Generator().manual_seed(77)
+    r64 = torch.randn(64, 4, generator=gen64, dtype=torch.float64)
+    v64 = torch.randn(65, 4, generator=gen64, dtype=torch.float64)
+    d64 = torch.rand(65, 4, generator=gen64) < 0.1
+    adv64, ret64 = compute_gae_advantages_and_returns(
+        rewards=r64,
+        gamma=0.99,
+        gae_lambda=0.95,
+        values=v64,
+        dones=d64,
+        normalize_advantages=False,
+    )
+    adv64_ref, ret64_ref = _ref_gae(r64, 0.99, 0.95, v64, d64)
+    # _ref_gae with float64 still rounds `gamma * gae_lambda * bool` unless decay is promoted;
+    # verify against exact Python float64 recurrence directly.
+    for col in range(4):
+        gae_v = 0.0
+        nv = v64[64, col].item()
+        for step in range(63, -1, -1):
+            nd_f = 0.0 if d64[step + 1, col].item() else 1.0
+            delta_f = r64[step, col].item() + 0.99 * nv * nd_f - v64[step, col].item()
+            gae_v = delta_f + (0.99 * 0.95) * nd_f * gae_v
+            nv = v64[step, col].item()
+            assert abs(adv64[step, col].item() - gae_v) < 1e-13
+            assert abs(ret64[step, col].item() - (gae_v + v64[step, col].item())) < 1e-13
+
+    # Autograd compatibility for dense parallel path.
+    r_grad = torch.randn(32, 4, requires_grad=True)
+    v_grad = torch.randn(33, 4, requires_grad=True)
+    d_grad = torch.rand(33, 4) < 0.1
+    adv_g, _ = compute_gae_advantages_and_returns(
+        rewards=r_grad,
+        gamma=0.99,
+        gae_lambda=0.95,
+        values=v_grad,
+        dones=d_grad,
+        normalize_advantages=False,
+    )
+    adv_r, _ = _ref_gae(r_grad, 0.99, 0.95, v_grad, d_grad)
+    torch.testing.assert_close(adv_g, adv_r, atol=1e-5, rtol=1e-5)
+    g_got = torch.autograd.grad(adv_g.sum(), (r_grad, v_grad))
+    g_ref = torch.autograd.grad(adv_r.sum(), (r_grad, v_grad))
+    torch.testing.assert_close(g_got[0], g_ref[0], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(g_got[1], g_ref[1], atol=1e-5, rtol=1e-5)
+
+
 # Multi-agent Megatron actor and critic losses on a single CPU rank.
 
 

@@ -119,6 +119,165 @@ def _compute_gae_token_rows(
     return turn_advantages, turn_returns
 
 
+def _gae_dense_parallel(
+    deltas: torch.Tensor,
+    not_dones: torch.Tensor,
+    decay: float,
+) -> torch.Tensor:
+    """Solve ``gae[t] = deltas[t] + decay * not_dones[t] * gae[t + 1]`` in O(log T) steps."""
+    seq_len = deltas.shape[0]
+    if seq_len <= 1 or decay == 0.0:
+        return deltas
+    rev_deltas = deltas.flip(0)
+    decay_val = deltas.new_tensor(decay) if deltas.dtype == torch.float64 else decay
+    rev_a = not_dones.flip(0).to(dtype=deltas.dtype) * decay_val
+    if deltas.requires_grad:
+        stride = 1
+        while stride < seq_len:
+            rev_deltas = torch.cat(
+                (
+                    rev_deltas[:stride],
+                    rev_deltas[stride:] + rev_a[stride:] * rev_deltas[:-stride],
+                ),
+                dim=0,
+            )
+            if stride * 2 < seq_len:
+                rev_a = torch.cat(
+                    (rev_a[:stride], rev_a[stride:] * rev_a[:-stride]),
+                    dim=0,
+                )
+            stride <<= 1
+        return rev_deltas.flip(0)
+
+    y_cur = rev_deltas
+    y_buf = torch.empty_like(rev_deltas)
+    a_cur = rev_a
+    a_buf = torch.empty_like(rev_a)
+    stride = 1
+    while stride < seq_len:
+        torch.addcmul(
+            y_cur[stride:], a_cur[stride:], y_cur[:-stride], out=y_buf[stride:]
+        )
+        y_buf[:stride].copy_(y_cur[:stride])
+        y_cur, y_buf = y_buf, y_cur
+        if stride * 2 < seq_len:
+            torch.mul(a_cur[stride:], a_cur[:-stride], out=a_buf[stride:])
+            a_buf[:stride].copy_(a_cur[:stride])
+            a_cur, a_buf = a_buf, a_cur
+        stride <<= 1
+    return y_cur.flip(0)
+
+
+def _gae_masked_loop(
+    rewards: torch.Tensor,
+    values: Optional[torch.Tensor],
+    not_dones: torch.Tensor,
+    valid_action_mask: torch.Tensor,
+    gamma: float,
+    decay: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute masked GAE using precomputed ``not_dones`` and reusable scratch buffers."""
+    seq_len = rewards.shape[0]
+    critic_free = values is None
+    advantages = torch.zeros_like(rewards)
+    gae = torch.zeros_like(rewards[0])
+    zero = torch.zeros_like(gae)
+    new_gae_buf = torch.empty_like(gae)
+    gamma_val = rewards.new_tensor(gamma) if rewards.dtype == torch.float64 else gamma
+    decay_val = rewards.new_tensor(decay) if rewards.dtype == torch.float64 else decay
+    if critic_free:
+        for step in range(seq_len - 1, -1, -1):
+            nd = not_dones[step]
+            step_valid = valid_action_mask[step]
+            torch.addcmul(rewards[step], gae, nd, value=decay_val, out=new_gae_buf)
+            gae = torch.where(step_valid, new_gae_buf, gae)
+            torch.where(step_valid, new_gae_buf, zero, out=advantages[step])
+        return advantages, advantages
+
+    next_value = values[seq_len].clone()
+    delta_buf = torch.empty_like(gae)
+    for step in range(seq_len - 1, -1, -1):
+        nd = not_dones[step]
+        step_valid = valid_action_mask[step]
+        torch.addcmul(rewards[step], next_value, nd, value=gamma_val, out=delta_buf)
+        delta_buf.sub_(values[step])
+        torch.addcmul(delta_buf, gae, nd, value=decay_val, out=new_gae_buf)
+        gae = torch.where(step_valid, new_gae_buf, gae)
+        next_value = torch.where(step_valid, values[step], next_value)
+        torch.where(step_valid, new_gae_buf, zero, out=advantages[step])
+
+    returns = torch.where(
+        valid_action_mask, advantages + values[:-1], torch.zeros_like(advantages)
+    )
+    return advantages, returns
+
+
+def _gae_masked_parallel(
+    rewards: torch.Tensor,
+    values: Optional[torch.Tensor],
+    not_dones: torch.Tensor,
+    valid_action_mask: torch.Tensor,
+    gamma: float,
+    decay: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute masked GAE via O(log T) pointer jumping across valid action positions."""
+    seq_len = rewards.shape[0]
+    critic_free = values is None
+    rev_mask = valid_action_mask.flip(0)
+    pos = torch.arange(seq_len, device=rewards.device, dtype=torch.long).unsqueeze(1)
+    # u[r] is the nearest reversed index <= r with valid_action_mask True, or -1.
+    u = torch.cummax(torch.where(rev_mask, pos, -1), dim=0).values
+    prev_u = torch.cat(
+        (
+            torch.full((1, u.shape[1]), -1, device=rewards.device, dtype=torch.long),
+            u[:-1],
+        ),
+        dim=0,
+    )
+    has_prev = prev_u >= 0
+    safe_prev = prev_u.clamp_min(0)
+
+    rev_not_dones = not_dones.flip(0)
+    gamma_val = rewards.new_tensor(gamma) if rewards.dtype == torch.float64 else gamma
+    decay_val = rewards.new_tensor(decay) if rewards.dtype == torch.float64 else decay
+
+    if critic_free:
+        y_cur = rewards.flip(0)
+    else:
+        rev_values = values[:-1].flip(0)
+        next_val = torch.where(
+            has_prev, rev_values.gather(0, safe_prev), values[seq_len : seq_len + 1]
+        )
+        y_cur = (
+            rewards.flip(0)
+            .addcmul(next_val, rev_not_dones, value=gamma_val)
+            .sub_(rev_values)
+        )
+
+    a_cur = torch.where(
+        has_prev,
+        rev_not_dones.to(dtype=rewards.dtype) * decay_val,
+        torch.zeros_like(y_cur),
+    )
+    p_idx = safe_prev
+    hp = has_prev
+    steps = (seq_len - 1).bit_length() if seq_len > 1 else 0
+    for step_idx in range(steps):
+        y_cur = y_cur.addcmul(a_cur, y_cur.gather(0, p_idx))
+        if step_idx < steps - 1:
+            hp = hp & hp.gather(0, p_idx)
+            a_cur.mul_(a_cur.gather(0, p_idx))
+            p_idx = p_idx.gather(0, p_idx)
+
+    gae = y_cur.flip(0)
+    if critic_free:
+        returns = torch.where(valid_action_mask, gae, torch.zeros_like(gae))
+        return returns, returns
+    returns = torch.where(valid_action_mask, gae + values[:-1], torch.zeros_like(gae))
+    advantages = torch.where(valid_action_mask, gae, torch.zeros_like(gae))
+    return advantages, returns
+
+
 @register_advantage("gae", dynamic=True, supports_dense=True, requires_critic=True)
 def compute_gae_advantages_and_returns(
     rewards: torch.Tensor,
@@ -174,54 +333,52 @@ def compute_gae_advantages_and_returns(
         )
 
     T = rewards.shape[0]
-    advantages = torch.zeros_like(rewards)
-    returns = torch.zeros_like(rewards)
-    gae = torch.zeros_like(rewards[0]) if T > 0 else 0
-
     critic_free = values is None
     if critic_free:
         gae_lambda = 1
         gamma = 1
+    decay = gamma * gae_lambda
 
     if valid_action_mask is not None:
         valid_action_mask = valid_action_mask.to(
             device=rewards.device, dtype=torch.bool
         )
 
-    next_value = values[T] if (not critic_free and T > 0) else None
-    for step in reversed(range(T)):
-        next_not_done = ~dones[step + 1]
-
-        if critic_free:
-            delta = rewards[step]
-        else:
-            delta = rewards[step] + gamma * next_value * next_not_done - values[step]
-
-        new_gae = delta + gamma * gae_lambda * next_not_done * gae
-        if valid_action_mask is not None:
-            step_valid = valid_action_mask[step]
-            gae = torch.where(step_valid, new_gae, gae)
-            if not critic_free:
-                next_value = torch.where(step_valid, values[step], next_value)
-            returns[step] = torch.where(
-                step_valid,
-                new_gae if critic_free else new_gae + values[step],
-                torch.zeros_like(new_gae),
-            )
-        else:
-            gae = new_gae
-            if not critic_free:
-                next_value = values[step]
-            returns[step] = gae if critic_free else gae + values[step]
-
-    if critic_free:
-        advantages = returns
-    elif valid_action_mask is not None:
-        advantages = torch.where(
-            valid_action_mask, returns - values[:-1], torch.zeros_like(returns)
-        )
+    if T == 0:
+        advantages = torch.zeros_like(rewards)
+        returns = torch.zeros_like(rewards)
     else:
-        advantages = returns - values[:-1]
+        not_dones = ~dones[1:]
+        if valid_action_mask is not None:
+            if T > 32 and (rewards.numel() // T) <= 128:
+                advantages, returns = _gae_masked_parallel(
+                    rewards,
+                    values,
+                    not_dones,
+                    valid_action_mask,
+                    gamma,
+                    decay,
+                )
+            else:
+                advantages, returns = _gae_masked_loop(
+                    rewards,
+                    values,
+                    not_dones,
+                    valid_action_mask,
+                    gamma,
+                    decay,
+                )
+        elif critic_free:
+            advantages = _gae_dense_parallel(rewards, not_dones, 1.0)
+            returns = advantages
+        else:
+            gamma_val = (
+                rewards.new_tensor(gamma) if rewards.dtype == torch.float64 else gamma
+            )
+            deltas = rewards.addcmul(values[1:], not_dones, value=gamma_val)
+            deltas.sub_(values[:-1])
+            advantages = _gae_dense_parallel(deltas, not_dones, decay)
+            returns = advantages + values[:-1]
 
     norm_mask = loss_mask
     if valid_action_mask is not None:
@@ -237,10 +394,12 @@ def compute_gae_advantages_and_returns(
     if normalize_returns:
         returns = safe_normalize(returns, loss_mask=norm_mask)
     if valid_action_mask is not None:
-        advantages = torch.where(
-            valid_action_mask, advantages, torch.zeros_like(advantages)
-        )
-        returns = torch.where(valid_action_mask, returns, torch.zeros_like(returns))
+        if normalize_advantages:
+            advantages = torch.where(
+                valid_action_mask, advantages, torch.zeros_like(advantages)
+            )
+        if normalize_returns:
+            returns = torch.where(valid_action_mask, returns, torch.zeros_like(returns))
 
     return advantages, returns
 
