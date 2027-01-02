@@ -203,7 +203,12 @@ class SHMBufferPool:
         self._size = shm.size
         self._is_owner = is_owner
         self._unlinked = False
-        self._free_blocks: list[tuple[int, int]] = [(0, shm.size)] if is_owner else []
+        self._free_by_start: dict[int, int] = {}
+        self._free_ends: dict[int, int] = {}
+        self._bucket_mask: int = 0
+        self._buckets: dict[int, set[int]] = {}
+        if is_owner:
+            self._insert_free_locked(0, shm.size)
         self._allocated: dict[int, int] = {}
         self._lock = threading.Lock()
 
@@ -270,22 +275,75 @@ class SHMBufferPool:
             raise RuntimeError(f"SHMBufferPool {self._name!r} is already closed.")
         return self._shm, self._shm.buf
 
+    @staticmethod
+    def _size_to_bucket(size: int) -> int:
+        """Map a block length to its two-level segregated-fit bucket index.
+
+        Sizes below 4096 bytes map directly by 64-byte unit (bucket 0 holds
+        sub-alignment tails < 64 bytes); sizes >= 4096 bytes map into 32
+        power-of-two subdivisions starting at bucket 64.
+        """
+        if size < 4096:
+            return size >> 6
+        msb = size.bit_length() - 1
+        return 64 + ((msb - 12) << 5) + ((size >> (msb - 5)) - 32)
+
+    @staticmethod
+    def _min_bucket_for_alloc(aligned_size: int) -> int:
+        """Return the smallest bucket index guaranteed to hold blocks >= ``aligned_size``."""
+        if aligned_size < 4096:
+            return aligned_size >> 6
+        msb = aligned_size.bit_length() - 1
+        shift = msb - 5
+        q = aligned_size >> shift
+        sl = (q - 32) + (1 if (q << shift) < aligned_size else 0)
+        fl = msb - 12
+        if sl == 32:
+            fl += 1
+            sl = 0
+        return 64 + (fl << 5) + sl
+
+    def _insert_free_locked(self, start: int, length: int) -> None:
+        self._free_by_start[start] = length
+        self._free_ends[start + length] = start
+        key = (length >> 6) if length < 4096 else self._size_to_bucket(length)
+        self._bucket_mask |= 1 << key
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            self._buckets[key] = {start}
+        else:
+            bucket.add(start)
+
+    def _remove_free_locked(self, start: int, length: int) -> None:
+        del self._free_by_start[start]
+        del self._free_ends[start + length]
+        key = (length >> 6) if length < 4096 else self._size_to_bucket(length)
+        bucket = self._buckets[key]
+        bucket.remove(start)
+        if not bucket:
+            del self._buckets[key]
+            self._bucket_mask &= ~(1 << key)
+
     def _alloc(self, aligned_size: int) -> int:
-        for idx, (start, length) in enumerate(self._free_blocks):
-            if length >= aligned_size:
-                if length == aligned_size:
-                    self._free_blocks.pop(idx)
-                else:
-                    self._free_blocks[idx] = (
-                        start + aligned_size,
-                        length - aligned_size,
-                    )
-                self._allocated[start] = aligned_size
-                return start
-        raise MemoryError(
-            f"SHMBufferPool {self._name!r} (size={self._size}) has no contiguous "
-            f"free block of {aligned_size} bytes."
-        )
+        min_key = self._min_bucket_for_alloc(aligned_size)
+        mask = self._bucket_mask >> min_key
+        if not mask:
+            raise MemoryError(
+                f"SHMBufferPool {self._name!r} (size={self._size}) has no contiguous "
+                f"free block of {aligned_size} bytes."
+            )
+        chosen_key = min_key + (mask & -mask).bit_length() - 1
+        bucket = self._buckets[chosen_key]
+        start = bucket.pop()
+        if not bucket:
+            del self._buckets[chosen_key]
+            self._bucket_mask &= ~(1 << chosen_key)
+        length = self._free_by_start.pop(start)
+        del self._free_ends[start + length]
+        if length > aligned_size:
+            self._insert_free_locked(start + aligned_size, length - aligned_size)
+        self._allocated[start] = aligned_size
+        return start
 
     def alloc_slot(self, nbytes: int) -> SHMTensorRef:
         """Reserve an aligned ``nbytes`` slot in this owner pool for repeated writes."""
@@ -600,16 +658,19 @@ class SHMBufferPool:
                 f"Offset {offset} is not an active allocation in "
                 f"SHMBufferPool {self._name!r}."
             )
-        self._free_blocks.append((offset, aligned_size))
-        self._free_blocks.sort(key=lambda blk: blk[0])
-        merged: list[tuple[int, int]] = []
-        for start, length in self._free_blocks:
-            if merged and merged[-1][0] + merged[-1][1] == start:
-                prev_start, prev_len = merged[-1]
-                merged[-1] = (prev_start, prev_len + length)
-            else:
-                merged.append((start, length))
-        self._free_blocks = merged
+        start = offset
+        length = aligned_size
+        left_start = self._free_ends.get(start)
+        if left_start is not None:
+            left_len = self._free_by_start[left_start]
+            self._remove_free_locked(left_start, left_len)
+            start = left_start
+            length += left_len
+        right_len = self._free_by_start.get(start + length)
+        if right_len is not None:
+            self._remove_free_locked(start + length, right_len)
+            length += right_len
+        self._insert_free_locked(start, length)
 
     @staticmethod
     def unlink_name(name: str) -> None:

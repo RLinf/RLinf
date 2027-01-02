@@ -169,6 +169,11 @@ class StagingRingBuffer:
         self._lock = threading.Lock()
         self._head = 0
         self._slots: deque[_RingSlot] = deque()
+        self._active_count = 0
+        self._empty_tensor: torch.Tensor | None = (
+            self._tensor_storage[:0] if self._tensor_storage is not None else None
+        )
+        self._empty_mv = memoryview(b"")
 
     @staticmethod
     def _tensor_memoryview(tensor: torch.Tensor, nbytes: int) -> memoryview:
@@ -207,7 +212,7 @@ class StagingRingBuffer:
     def active_leases(self) -> int:
         """Return the number of currently unreleased leases."""
         with self._lock:
-            return sum(1 for s in self._slots if s.active)
+            return self._active_count
 
     def try_acquire(self, size: int) -> RingBufferLease | None:
         """Reserve a contiguous slice of ``size`` bytes without blocking.
@@ -225,13 +230,7 @@ class StagingRingBuffer:
         if size < 0:
             raise ValueError(f"Expected size >= 0, got {size}.")
         if size == 0:
-            torch_mod = _loaded_torch() if self._tensor_storage is not None else None
-            empty = (
-                torch_mod.empty(0, dtype=torch_mod.uint8)
-                if torch_mod is not None
-                else None
-            )
-            return RingBufferLease(None, None, empty, memoryview(b""))
+            return RingBufferLease(None, None, self._empty_tensor, self._empty_mv)
         if size > self.capacity_bytes:
             return None
 
@@ -264,6 +263,7 @@ class StagingRingBuffer:
                         return None
             slot = _RingSlot(start=start, end=end, active=True)
             self._slots.append(slot)
+            self._active_count += 1
 
         tensor_slice = (
             self._tensor_storage[start:end]
@@ -279,7 +279,12 @@ class StagingRingBuffer:
 
     def _release_slot(self, slot: _RingSlot) -> None:
         with self._lock:
+            if not slot.active:
+                return
             slot.active = False
+            self._active_count -= 1
+            if self._slots[0] is slot:
+                self._slots.popleft()
             while self._slots and not self._slots[0].active:
                 self._slots.popleft()
             if not self._slots:
