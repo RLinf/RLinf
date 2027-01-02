@@ -29,6 +29,9 @@ Run it after changing a part, a connection, or how a robot is composed::
     python -m toolkits.realworld_check.check_robot_parts DualFranka \\
         --arg left_robot_ip=10.0.0.1 --arg right_robot_ip=10.0.0.2
 
+For a robot registered by an external module, set ``RLINF_EXT_MODULE`` to
+the module's import path before running the check.
+
 Values are parsed as Python literals when they look like one, so
 ``--arg node_rank=1`` passes an int and ``--arg robot_ip=10.0.0.1`` a string.
 
@@ -236,7 +239,9 @@ def check(robot_type: str, kwargs: dict[str, Any], remote: bool = False) -> int:
     # Importing the robots is what registers them.
     import rlinf.robotics.robots  # noqa: F401
     from rlinf.robotics.discovery import RobotDiscovery, build_robot
+    from rlinf.scheduler.cluster.utils import load_user_extension_module
 
+    load_user_extension_module()
     kwargs = _as_build_arguments(robot_type, kwargs, RobotDiscovery)
     robot = build_robot(robot_type, **kwargs)
 
