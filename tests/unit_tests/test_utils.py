@@ -2945,6 +2945,136 @@ class TestRewardsAllEqual:
         assert not rewards_all_equal([1.0, None])
         assert not rewards_all_equal([None, None])
 
+    def test_nan_inf_and_tolerance_semantics(self):
+        from rlinf.utils.down_sampling import rewards_all_equal
+
+        assert rewards_all_equal([1.0])
+        assert not rewards_all_equal([float("nan")])
+        assert not rewards_all_equal([float("nan"), float("nan")])
+        assert rewards_all_equal([float("inf"), float("inf")])
+        assert not rewards_all_equal([float("inf"), float("-inf")])
+        assert rewards_all_equal(torch.tensor([1.0, 1.0 + 1e-9]))
+        assert not rewards_all_equal(torch.tensor([1.0, 1.0 + 1e-4]))
+        assert not rewards_all_equal(torch.tensor([float("nan"), 1.0]))
+
+
+def test_down_sample_batch_zero_penalty_flags_and_quota_boundaries():
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.utils.down_sampling import down_sample_batch
+
+    def _make_result(rewards, response_texts=None, group_size=8):
+        n = len(rewards)
+        return RolloutResult(
+            num_sequence=n,
+            group_size=group_size,
+            prompt_lengths=[2] * n,
+            prompt_ids=[[1, 2]] * n,
+            response_lengths=[3] * n,
+            response_ids=[[3, 4, 5] for i in range(n)],
+            is_end=[True] * n,
+            rewards=rewards,
+            response_texts=response_texts
+            if response_texts is not None
+            else [f"resp-{i}" for i in range(n)],
+        )
+
+    # Both penalty flags False previously crashed with TypeError on scalar penalty=0.
+    rr_zero_pen = _make_result(
+        rewards=[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+        response_texts=None,
+        group_size=8,
+    )
+    out_zero_pen = down_sample_batch(
+        rr_zero_pen,
+        {
+            "reject_equal_reward": False,
+            "down_sample_to_n": 4,
+            "roc_error_ratio": False,
+            "roc_answer_format": False,
+        },
+    )
+    assert len(out_zero_pen.response_ids) == 4
+    assert out_zero_pen.group_size == 4
+    assert out_zero_pen.rewards.tolist() == [0.0, 0.0, 1.0, 2.0]
+
+    # Odd down_sample_to_n with equal zero/non-zero split (2.5 / 2.5) keeps exact count
+    # without losing proportional split, and clamps extreme/negative min quotas safely.
+    for down_n, min_z, min_nz in [
+        (5, 0, 0),
+        (4, 10, -3),
+        (4, -2, 10),
+        (4, 3, 3),
+        (3, 2, 2),
+    ]:
+        rr_quota = _make_result(
+            rewards=[0.0] * 6 + [1.0] * 6,
+            group_size=12,
+        )
+        out_quota = down_sample_batch(
+            rr_quota,
+            {
+                "reject_equal_reward": True,
+                "down_sample_to_n": down_n,
+                "min_zero_reward_trace_num": min_z,
+                "min_non_zero_reward_trace_num": min_nz,
+                "roc_error_ratio": False,
+                "roc_answer_format": False,
+            },
+        )
+        assert len(out_quota.rewards) == down_n
+        assert out_quota.group_size == down_n
+
+    # Penalty-weighted selection prefers lower-penalty non-zero trajectories.
+    texts = [
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|><tool_response>ok</tool_response>",
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|><tool_response>error: bad</tool_response>",
+        "<|im_start|>assistant\nno answer<|im_end|><tool_response>error: bad</tool_response>",
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|><tool_response>ok</tool_response>",
+        "<|im_start|>assistant\nno answer<|im_end|><tool_response>error: bad</tool_response>",
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|><tool_response>ok</tool_response>",
+        "<|im_start|>assistant\nno answer<|im_end|><tool_response>error: bad</tool_response>",
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|><tool_response>ok</tool_response>",
+    ]
+    texts[1] = (
+        "<|im_start|>assistant\n<answer>ok</answer><|im_end|>"
+        "<tool_response>error: bad</tool_response>"
+    )
+    rr_pen = _make_result(
+        rewards=[0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0],
+        response_texts=texts,
+        group_size=8,
+    )
+    out_pen = down_sample_batch(
+        rr_pen,
+        {
+            "reject_equal_reward": True,
+            "down_sample_to_n": 4,
+            "min_zero_reward_trace_num": 2,
+            "min_non_zero_reward_trace_num": 2,
+            "roc_error_ratio": True,
+            "roc_answer_format": True,
+        },
+    )
+    # Non-zeros 4 and 6 (penalty 2.0) rank behind 5 and 7 (penalty 1.0); retained rows keep batch order.
+    assert out_pen.rewards.tolist() == [0.0, 0.0, 2.0, 4.0]
+    assert out_pen.response_texts == [texts[0], texts[1], texts[5], texts[7]]
+
+    # None rewards and empty batches are handled safely.
+    rr_none = _make_result(rewards=[1.0, 2.0], group_size=2)
+    rr_none.rewards = None
+    out_none = down_sample_batch(
+        rr_none, {"reject_equal_reward": True, "down_sample_to_n": 1}
+    )
+    assert len(out_none.response_ids) == 2
+
+    rr_empty = _make_result(rewards=[], group_size=4)
+    out_empty = down_sample_batch(
+        rr_empty,
+        {"reject_equal_reward": True, "down_sample_to_n": 2, "roc_error_ratio": True},
+    )
+    assert out_empty.response_ids == []
+    assert out_empty.rewards.numel() == 0
+
 
 def test_pinned_offload_context_restores_after_overlapping_exits():
     from rlinf.utils.pinned_offload import pinned_offload_context
