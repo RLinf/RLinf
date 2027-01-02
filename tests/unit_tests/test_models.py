@@ -11609,10 +11609,12 @@ def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
                 )
             )
 
+    from rlinf.hybrid_engines.fsdp.optimizer_warmup import OptimizerWarmup
+
     worker = object.__new__(FSDPVlaSftWorker)
     worker._cfg = cfg.actor
     worker._logger = MagicMock()
-    worker.store_requires_grad_param_name = []
+    worker.optimizer_warmup = OptimizerWarmup(0)
 
     model = Policy()
     optimizer = worker.build_optimizer(model)

@@ -16,12 +16,15 @@ import copy
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Lock
-from typing import Any, Union
+from typing import Any, TypedDict
 
 import torch
+from torch.distributed import checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
+    get_model_state_dict,
     get_state_dict,
     set_state_dict,
 )
@@ -40,7 +43,7 @@ from rlinf.hybrid_engines.fsdp.utils import FSDPVersion, to_local_if_dtensor
 from rlinf.scheduler import Cluster, Worker
 from rlinf.utils.checkpoint import CheckpointTask
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import get_rng_state, set_rng_state
+from rlinf.utils.utils import clear_memory, get_rng_state, set_rng_state
 
 try:
     from torch.distributed._shard.sharded_tensor import ShardedTensor
@@ -193,17 +196,39 @@ class FSDPCheckpointTask(CheckpointTask):
         gate.set_result(True)
 
 
-class Checkpoint(Stateful):
+def save_model_state_dict(state_dict: dict, weights_path: Path | str) -> None:
+    """Save a full model state dict to disk, moving NPU tensors to CPU first."""
+    if Worker.torch_device_type == "npu":
+        state_dict = {
+            key: value.cpu()
+            if isinstance(value, torch.Tensor) and value.device.type == "npu"
+            else value
+            for key, value in state_dict.items()
+        }
+        torch.save(state_dict, weights_path, _use_new_zipfile_serialization=True)
+    else:
+        torch.save(state_dict, weights_path)
+
+
+class OptimizerProgress(TypedDict):
+    """Update count and configured warmup length for the saved optimizer."""
+
+    optimizer_steps: int
+    critic_warmup_steps: int
+
+
+class _TrainingState(Stateful):
     """Training state; DCP state dictionaries must be built on every rank."""
 
     def __init__(
         self,
-        model: Union[FSDP, FSDPModule],
-        optimizers: Union[Optimizer, Iterable[Optimizer]],
-        lr_schedulers: Union[LRScheduler, Iterable[LRScheduler]],
+        model: FSDP | FSDPModule,
+        optimizers: Optimizer | Iterable[Optimizer],
+        lr_schedulers: LRScheduler | Iterable[LRScheduler],
         opts: StateDictOptions,
         fsdp_version: FSDPVersion,
         checkpoint_format: str = "dcp",
+        optimizer_progress: OptimizerProgress | None = None,
     ):
         if checkpoint_format not in ("dcp", "local_shard"):
             raise ValueError(f"Expected dcp or local_shard, got {checkpoint_format!r}.")
@@ -223,7 +248,8 @@ class Checkpoint(Stateful):
         self.opts = opts
         self.fsdp_version = fsdp_version
         self.checkpoint_format = checkpoint_format
-        self.legacy_rng_state = False
+        self.optimizer_progress = optimizer_progress
+        self._load_metadata: dict | None = None
 
     def _get_local_optim_state_dicts(self):
         if isinstance(self.optimizers, Optimizer):
@@ -284,11 +310,25 @@ class Checkpoint(Stateful):
                 optimizers=self.optimizers,
                 options=self.opts,
             )
+            if self._load_metadata is not None:
+                # Older checkpoints or mismatched warmup groups may omit
+                # optional param-group role tags in DCP metadata.
+                for idx, group in enumerate(optim_sd.get("param_groups", ())):
+                    if (
+                        "role" in group
+                        and f"fsdp_checkpoint.optimizers.param_groups.{idx}.role"
+                        not in self._load_metadata
+                    ):
+                        group.pop("role")
 
             lr_sched_sd = [lr.state_dict() for lr in self.lr_schedulers]
 
             rng_state = get_rng_state()
-            if not self.legacy_rng_state:
+            legacy_rng = (
+                self._load_metadata is not None
+                and "fsdp_checkpoint.rng" not in self._load_metadata
+            )
+            if not legacy_rng:
                 all_rng_states = [rng_state]
                 if torch.distributed.is_initialized():
                     all_rng_states = [None] * torch.distributed.get_world_size()
@@ -305,6 +345,8 @@ class Checkpoint(Stateful):
                 "fsdp_version": self.fsdp_version.value,
                 "rng": rng_state,
             }
+        if self.optimizer_progress is not None:
+            out["optimizer_progress"] = self.optimizer_progress
         return out
 
     def load_state_dict(self, state):
@@ -378,3 +420,167 @@ class Checkpoint(Stateful):
 
         if rng_state is not None:
             set_rng_state(rng_state)
+
+
+class Checkpoint:
+    """Save and load training state for one checkpoint path on all ranks."""
+
+    def __init__(
+        self,
+        path: str,
+        fsdp_version: FSDPVersion,
+        *,
+        checkpoint_format: str = "dcp",
+    ) -> None:
+        self._path = Path(path)
+        self._format = checkpoint_format
+        self._fsdp_version = fsdp_version
+        # Reuse the same source when inspecting progress before loading.
+        self._source: dict | tuple[dcp.FileSystemReader, dict] | None = None
+
+    def _open(self) -> dict | tuple[dcp.FileSystemReader, dict]:
+        if self._source is not None:
+            return self._source
+
+        path = self._path
+        rank = torch.distributed.get_rank()
+        if self._format == "local_shard":
+            shard = path / "local_shard_checkpoint" / f"checkpoint_rank_{rank}.pt"
+            if rank == 0:
+                get_logger().info(f"Loading local shard checkpoint from {shard.parent}")
+            self._source = torch.load(shard, weights_only=False)
+        else:
+            dcp_dir = path / "dcp_checkpoint"
+            if dcp_dir.is_dir():
+                path = dcp_dir
+            if rank == 0:
+                get_logger().info(f"Loading DCP checkpoint from {path}")
+            reader = dcp.FileSystemReader(path)
+            self._source = (reader, reader.read_metadata().state_dict_metadata)
+        return self._source
+
+    def read_optimizer_progress(self) -> OptimizerProgress | None:
+        """Read the saved optimizer progress before constructing parameter groups."""
+        source = self._open()
+        if isinstance(source, dict):
+            return source.get("optimizer_progress")
+        reader, metadata = source
+        if "fsdp_checkpoint.optimizer_progress.optimizer_steps" not in metadata:
+            return None
+
+        progress = OptimizerProgress(optimizer_steps=0, critic_warmup_steps=0)
+        dcp.load(
+            {"fsdp_checkpoint": {"optimizer_progress": progress}},
+            storage_reader=reader,
+        )
+        return progress
+
+    def load(
+        self,
+        model: FSDP | FSDPModule,
+        optimizers: Optimizer | Iterable[Optimizer],
+        lr_schedulers: LRScheduler | Iterable[LRScheduler],
+    ) -> None:
+        """Restore into the supplied model, optimizers, and schedulers on every rank."""
+        source = self._open()
+        self._source = None
+        training_state = _TrainingState(
+            model=model,
+            optimizers=optimizers,
+            lr_schedulers=lr_schedulers,
+            opts=StateDictOptions(full_state_dict=False, cpu_offload=True),
+            fsdp_version=self._fsdp_version,
+            checkpoint_format=self._format,
+        )
+        if isinstance(source, dict):
+            training_state.load_state_dict(source)
+        else:
+            reader, metadata = source
+            training_state._load_metadata = metadata
+            dcp.load(
+                {"fsdp_checkpoint": training_state},
+                storage_reader=reader,
+            )
+
+        torch.distributed.barrier()
+
+    def save(
+        self,
+        model: FSDP | FSDPModule,
+        optimizers: Optimizer | Iterable[Optimizer],
+        lr_schedulers: LRScheduler | Iterable[LRScheduler],
+        *,
+        save_full_model_weights: bool = True,
+        optimizer_progress: OptimizerProgress | None = None,
+        async_task: FSDPCheckpointTask | None = None,
+    ) -> None:
+        """Export full weights if requested, then save the training state shards.
+
+        All ranks must call this function with initialized optimizer state.
+        When ``async_task`` is provided, DCP shards are staged to CPU and written
+        in the background after any synchronous full-weight export completes.
+        """
+        if async_task is not None and self._format != "dcp":
+            raise ValueError(f"Async FSDP saves require dcp, got {self._format!r}.")
+        self._source = None
+        clear_memory()
+        torch.distributed.barrier()
+        rank = torch.distributed.get_rank()
+
+        if save_full_model_weights:
+            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            model_state = get_model_state_dict(model=model, options=opts)
+            if rank == 0:
+                weights_dir = self._path / "model_state_dict"
+                weights_dir.mkdir(parents=True, exist_ok=True)
+                save_model_state_dict(model_state, weights_dir / "full_weights.pt")
+            del model_state
+            torch.distributed.barrier()
+
+        training_state = _TrainingState(
+            model,
+            optimizers,
+            lr_schedulers,
+            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
+            fsdp_version=self._fsdp_version,
+            checkpoint_format=self._format,
+            optimizer_progress=optimizer_progress,
+        )
+        if self._format == "local_shard":
+            shard_dir = self._path / "local_shard_checkpoint"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                training_state.state_dict(), shard_dir / f"checkpoint_rank_{rank}.pt"
+            )
+            torch.distributed.barrier()
+            return
+
+        dcp_dir = self._path / "dcp_checkpoint"
+        if async_task is None:
+            dcp.save({"fsdp_checkpoint": training_state}, checkpoint_id=dcp_dir)
+            torch.distributed.barrier()
+            return
+
+        async_task.start()
+        with async_task.stage_shards() as gate:
+            snapshot = stage_checkpoint_state(
+                training_state.state_dict(),
+                pin_memory=async_task.pin_memory,
+                streamed_adamw=isinstance(training_state.optimizers, StreamedAdamW),
+            )
+            writer = dcp.FileSystemWriter(
+                str(dcp_dir),
+                thread_count=async_task.thread_count,
+                per_thread_copy_ahead=0,
+            )
+
+            @torch.no_grad()
+            def write() -> None:
+                if gate is None or gate.result():
+                    dcp.save(
+                        {"fsdp_checkpoint": snapshot},
+                        storage_writer=writer,
+                        process_group=async_task.group,
+                    )
+
+            async_task.submit(write)

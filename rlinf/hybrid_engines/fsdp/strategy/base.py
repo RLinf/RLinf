@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from logging import Logger
-from typing import TYPE_CHECKING, ContextManager, Optional, Union
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -26,21 +25,11 @@ from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
     set_model_state_dict,
 )
-from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
-from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
-    Checkpoint,
-    FSDPCheckpointTask,
-    stage_checkpoint_state,
-)
 from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
-from rlinf.scheduler import Worker
-from rlinf.utils.utils import clear_memory
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
@@ -52,8 +41,8 @@ class FSDPStrategyBase(ABC):
         self,
         cfg: DictConfig,
         world_size: int,
-        dp_group: Optional[torch.distributed.ProcessGroup] = None,
-        logger: Optional[Logger] = None,
+        dp_group: torch.distributed.ProcessGroup | None = None,
+        logger: Logger | None = None,
     ):
         self.cfg = cfg
         self.logger = logger
@@ -65,7 +54,7 @@ class FSDPStrategyBase(ABC):
         cls,
         cfg: DictConfig,
         world_size: int,
-        dp_group: Optional[torch.distributed.ProcessGroup] = None,
+        dp_group: torch.distributed.ProcessGroup | None = None,
         logger=None,
     ) -> "FSDPStrategyBase":
         """
@@ -115,15 +104,15 @@ class FSDPStrategyBase(ABC):
     @abstractmethod
     def clip_grad_norm_(
         self,
-        model: Union[FSDP, FSDPModule],
-        norm_type: Union[float, int] = 2.0,
+        model: FSDP | FSDPModule,
+        norm_type: float | int = 2.0,
     ) -> float:
         """
         Clip the gradients of the model parameters to a maximum norm.
 
         Args:
-            model (Union[FSDP, FSDPModule]): The model whose gradients are to be clipped.
-            norm_type (Union[float,int]): The type of the used p-norm.
+            model: The model whose gradients are to be clipped.
+            norm_type: The type of the used p-norm.
 
         Returns:
             float: The total norm of the parameters before clipping.
@@ -135,7 +124,7 @@ class FSDPStrategyBase(ABC):
     @abstractmethod
     def wrap_model(
         self, model: nn.Module, device_mesh: DeviceMesh
-    ) -> Union[FSDP, FSDPModule]:
+    ) -> FSDP | FSDPModule:
         """
         Wrap the model with FSDP or FSDPModule based on the strategy.
 
@@ -143,7 +132,7 @@ class FSDPStrategyBase(ABC):
             model (nn.Module): The model to be wrapped.
 
         Returns:
-            Union[FSDP, FSDPModule]: The wrapped model.
+            The wrapped model.
         """
         raise NotImplementedError(
             "_wrap_model method must be implemented by subclasses."
@@ -159,251 +148,8 @@ class FSDPStrategyBase(ABC):
             "get_fsdp_version method must be implemented by subclasses."
         )
 
-    @classmethod
-    def save_npu_weight(cls, obj, path: str) -> None:
-        """
-        Save weights safely when tensors may live on NPU.
-
-        Converts all NPU tensors to CPU recursively before saving.
-        """
-
-        def to_cpu(item):
-            if isinstance(item, torch.Tensor) and item.is_npu:
-                return item.cpu()
-            return item
-
-        if isinstance(obj, dict):
-            obj = {k: to_cpu(v) for k, v in obj.items()}
-        elif isinstance(obj, (list, tuple)):
-            obj = type(obj)(to_cpu(v) for v in obj)
-        elif isinstance(obj, torch.Tensor):
-            obj = obj.cpu()
-        else:
-            raise ValueError("value type error")
-        torch.save(obj, path, _use_new_zipfile_serialization=True)
-
-    @staticmethod
-    def save_dcp(
-        state: Stateful,
-        path: str,
-        key: str,
-        async_task: FSDPCheckpointTask | None,
-    ) -> None:
-        """Capture shards on every rank before starting any background collective."""
-        from torch.distributed import checkpoint as dcp
-
-        if async_task is None:
-            dcp.save({key: state}, checkpoint_id=path)
-            torch.distributed.barrier()
-            return
-
-        async_task.start()
-        with async_task.stage_shards() as gate:
-            snapshot = stage_checkpoint_state(
-                state.state_dict(),
-                pin_memory=async_task.pin_memory,
-                streamed_adamw=isinstance(state, Checkpoint)
-                and isinstance(state.optimizers, StreamedAdamW),
-            )
-            writer = dcp.FileSystemWriter(
-                path, thread_count=async_task.thread_count, per_thread_copy_ahead=0
-            )
-
-            @torch.no_grad()
-            def write() -> None:
-                if gate is None or gate.result():
-                    dcp.save(
-                        {key: snapshot},
-                        storage_writer=writer,
-                        process_group=async_task.group,
-                    )
-
-            async_task.submit(write)
-
-    @classmethod
-    def save_checkpoint(
-        cls,
-        model: Union[FSDP, FSDPModule],
-        optimizers: Union[Optimizer, Iterable[Optimizer]],
-        lr_schedulers: Union[LRScheduler, Iterable[LRScheduler]],
-        save_path: str,
-        save_full_model_weights: bool = True,
-        checkpoint_format: str = "dcp",
-        *,
-        async_task: FSDPCheckpointTask | None = None,
-    ) -> None:
-        """
-        Export full weights if requested, then save the training state shards.
-
-        Assumes:
-            The strategy implements ``get_fsdp_version()`` and the optimizers have
-            initialized their state. All ranks must call this method in the
-            same order after process group initialization.
-
-        Args:
-            model (Union[FSDP, FSDPModule]): The FSDP-wrapped model to save.
-            optimizers (Union[Optimizer, Iterable[Optimizer]]): One or more
-                optimizers whose state is saved with the model.
-            lr_schedulers (Union[LRScheduler, Iterable[LRScheduler]]): The
-                learning rate schedulers associated with the optimizers.
-            save_path (str): The directory for this model's checkpoint.
-            save_full_model_weights (bool): Whether to gather the full model
-                weights and export them on rank zero.
-            checkpoint_format (str): Use "dcp" for a distributed checkpoint or
-                "local_shard" for one file per rank.
-            async_task: Optional queue for DCP writes after synchronous export.
-        """
-        if async_task is not None and checkpoint_format != "dcp":
-            raise ValueError(
-                f"Async FSDP saves require dcp, got {checkpoint_format!r}."
-            )
-        clear_memory()
-        torch.distributed.barrier()
-
-        if save_full_model_weights:
-            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-            sd_save_path = os.path.join(save_path, "model_state_dict")
-            full_weights = get_model_state_dict(model=model, options=opts)
-            if torch.distributed.get_rank() == 0:
-                os.makedirs(sd_save_path, exist_ok=True)
-                if Worker.torch_device_type == "npu":
-                    cls.save_npu_weight(
-                        full_weights, os.path.join(sd_save_path, "full_weights.pt")
-                    )
-                else:
-                    torch.save(
-                        full_weights, os.path.join(sd_save_path, "full_weights.pt")
-                    )
-            del full_weights
-            torch.distributed.barrier()
-
-        training_state = Checkpoint(
-            model,
-            optimizers,
-            lr_schedulers,
-            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
-            fsdp_version=cls.get_fsdp_version(),
-            checkpoint_format=checkpoint_format,
-        )
-        if checkpoint_format == "local_shard":
-            directory = os.path.join(save_path, "local_shard_checkpoint")
-            os.makedirs(directory, exist_ok=True)
-            rank = torch.distributed.get_rank()
-            torch.save(
-                training_state.state_dict(),
-                os.path.join(directory, f"checkpoint_rank_{rank}.pt"),
-            )
-            torch.distributed.barrier()
-        else:
-            cls.save_dcp(
-                training_state,
-                os.path.join(save_path, "dcp_checkpoint"),
-                "fsdp_checkpoint",
-                async_task,
-            )
-
-    @classmethod
-    def load_checkpoint(
-        cls,
-        model: Union[FSDP, FSDPModule],
-        optimizers: Union[Optimizer, Iterable[Optimizer]],
-        lr_schedulers: Union[LRScheduler, Iterable[LRScheduler]],
-        load_path: str,
-        checkpoint_format: str = "dcp",
-    ) -> None:
-        """
-        Load the training state checkpoint.
-
-        Assumes:
-        cls must have logger attribute and get_fsdp_version method,
-        and torch.distributed has been initialized. Most importantly,
-        optimizer should have all state(by calling `fake_optimizer_step`),
-        this is done in `init_worker`.
-
-        Args:
-            model (Union[FSDP, FSDPModule]): The model to load the checkpoint into.
-            optimizers (Union[Optimizer, Iterable[Optimizer]]): The optimizer to load the checkpoint into.
-            lr_schedulers (Union[LRScheduler, Iterable[LRScheduler]]): The learning rate scheduler to load the checkpoint into.
-            load_path (str): The path to load the checkpoint from.
-            checkpoint_format (str): "dcp" or "local_shard".
-        """
-        opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
-        training_state = Checkpoint(
-            model=model,
-            optimizers=optimizers,
-            lr_schedulers=lr_schedulers,
-            opts=opts,
-            fsdp_version=cls.get_fsdp_version(),
-            checkpoint_format=checkpoint_format,
-        )
-        try:
-            if checkpoint_format == "local_shard":
-                rank = torch.distributed.get_rank()
-                local_ckpt_file = os.path.join(
-                    load_path, "local_shard_checkpoint", f"checkpoint_rank_{rank}.pt"
-                )
-                if not os.path.isfile(local_ckpt_file):
-                    raise FileNotFoundError(
-                        f"Expected local shard checkpoint '{local_ckpt_file}' not found"
-                    )
-
-                if hasattr(cls, "logger") and cls.logger is not None:
-                    cls.logger.info(
-                        f"[Checkpoint] loading local shard checkpoint from {local_ckpt_file}"
-                    )
-
-                checkpoint = torch.load(local_ckpt_file, weights_only=False)
-
-                # version check
-                ckpt_fsdp_version = FSDPVersion(checkpoint["fsdp_version"])
-                if ckpt_fsdp_version != cls.get_fsdp_version():
-                    raise ValueError(
-                        f"FSDP version mismatch: {ckpt_fsdp_version} != {cls.get_fsdp_version()}"
-                    )
-
-                training_state.load_state_dict(checkpoint)
-            else:
-                import glob
-
-                from torch.distributed import checkpoint as dcp
-
-                dcp_dir = os.path.join(load_path, "dcp_checkpoint")
-                dcp_load_path = dcp_dir if os.path.isdir(dcp_dir) else load_path
-
-                distcp_files = glob.glob(os.path.join(dcp_load_path, "*.distcp"))
-                if len(distcp_files) == 0:
-                    raise FileNotFoundError(
-                        f"Could not find a valid DCP checkpoint under '{dcp_load_path}'. "
-                    )
-
-                if hasattr(cls, "logger") and cls.logger is not None:
-                    cls.logger.info(
-                        f"[Checkpoint] loading DCP checkpoint from {dcp_load_path}"
-                    )
-
-                storage_reader = dcp.FileSystemReader(dcp_load_path)
-                metadata = storage_reader.read_metadata()
-                # DCP loads into the state_dict's structure. Old checkpoints
-                # flattened one RNG dictionary instead of saving all ranks.
-                training_state.legacy_rng_state = (
-                    "fsdp_checkpoint.rng" not in metadata.state_dict_metadata
-                )
-                dcp.load(
-                    {"fsdp_checkpoint": training_state},
-                    storage_reader=storage_reader,
-                )
-        except BaseException as e:
-            import traceback
-
-            if hasattr(cls, "logger") and cls.logger is not None:
-                cls.logger.error(f"Failed to load checkpoint from {load_path}: {e}")
-            traceback.print_exc()
-            raise e
-
-        torch.distributed.barrier()
-
     def get_model_state_dict(
-        self, model: Union[FSDP, FSDPModule], cpu_offload: bool, full_state_dict: bool
+        self, model: FSDP | FSDPModule, cpu_offload: bool, full_state_dict: bool
     ) -> dict:
         """
         Get the full model state dict of FSDP2 from all ranks.
@@ -447,18 +193,18 @@ class FSDPStrategyBase(ABC):
 
     @abstractmethod
     def offload_param_and_grad(
-        self, model: Union[FSDP, FSDPModule], offload_grad: bool
+        self, model: FSDP | FSDPModule, offload_grad: bool
     ) -> None: ...
 
     @abstractmethod
     def onload_param_and_grad(
-        self, model: Union[FSDP, FSDPModule], device: torch.device, onload_grad: bool
+        self, model: FSDP | FSDPModule, device: torch.device, onload_grad: bool
     ) -> None: ...
 
     @abstractmethod
     def before_micro_batch(
-        self, model: Union[FSDP, FSDPModule], is_last_micro_batch: bool
-    ) -> ContextManager: ...
+        self, model: FSDP | FSDPModule, is_last_micro_batch: bool
+    ) -> AbstractContextManager: ...
 
     def setup_inference_sync_actor_ranks(self, inference: "FSDPInference") -> None:
         """

@@ -1438,8 +1438,9 @@ def test_kl_clip_actor_multi_epoch_flow():
     actor_worker.amp_context = nullcontext()
     actor_worker.grad_scaler = _NoopScaler()
     actor_worker.enable_sft_co_train = False
-    actor_worker.optimizer_steps = 0
-    actor_worker.critic_warmup_steps = 0
+    from rlinf.hybrid_engines.fsdp.optimizer_warmup import OptimizerWarmup
+
+    actor_worker.optimizer_warmup = OptimizerWarmup(0)
     actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
     actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
     actor_worker.cfg = OmegaConf.create(
