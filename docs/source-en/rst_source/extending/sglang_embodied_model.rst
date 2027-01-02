@@ -183,6 +183,8 @@ Create ``rlinf/models/embodiment/your_model/sglang_adapter.py`` and subclass ``S
      - Set ``supports_training = True`` and handle ``mode="train"`` for RL rollout; override ``validate_training`` for RL config checks.
    * - ``map_weight_name`` / ``create_weight_target``
      - Map actor parameter names and return an ``SGLangWeightTarget`` for live RL weight sync or ``runner.ckpt_path`` loading.
+   * - ``create_weight_target_from_config``
+     - Override this hook when the served weights depend on the rollout model configuration. By default it calls ``create_weight_target(load_weights, model_path)``.
 
 Step 4: Register the Adapter
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

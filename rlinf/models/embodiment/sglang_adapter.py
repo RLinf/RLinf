@@ -24,14 +24,20 @@ An adapter whose server cannot batch every env together also defines
 ``request_groups(env_obs)``; the worker then sends one request per group.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 import numpy as np
 import torch
 
 from rlinf.config import SupportedModel
 from rlinf.utils.obs_compression import infer_obs_batch_size
+
+if TYPE_CHECKING:
+    from rlinf.hybrid_engines.sglang.common.weight_target import SGLangWeightTarget
+
+    WeightLoader = Callable[[str, list[tuple[str, torch.Tensor]]], None]
 
 _SGLANG_ADAPTER_REGISTRY: dict[str, Callable[[], type]] = {}
 
@@ -89,6 +95,17 @@ class SGLangEmbodiedAdapter:
     def validate_training(cls, cfg) -> None:
         if not cls.supports_training:
             raise ValueError(f"{cls.__name__} supports evaluation only")
+
+    @classmethod
+    def create_weight_target_from_config(
+        cls,
+        load_weights: "WeightLoader",
+        model_path: str,
+        *,
+        model_config: Mapping[str, Any],
+    ) -> "SGLangWeightTarget":
+        """Allow actor-created weights absent from the serving checkpoint."""
+        return cls.create_weight_target(load_weights, model_path)
 
     @classmethod
     def create_weight_target(cls, load_weights, model_path: str):
@@ -236,6 +253,17 @@ def _register_builtin_sglang_adapters():
     register_sglang_adapter(
         SupportedModel.COSMOS3.value,
         _build_cosmos3_sglang_adapter,
+        force=True,
+    )
+
+    def _build_gr00t_sglang_adapter():
+        from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+        return GR00TSGLangAdapter
+
+    register_sglang_adapter(
+        SupportedModel.GR00T.value,
+        _build_gr00t_sglang_adapter,
         force=True,
     )
 

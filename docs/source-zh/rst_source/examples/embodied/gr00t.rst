@@ -162,6 +162,28 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
          - **流式 RL 参数**：可通过 ``actor.model.num_action_chunks``、``actor.model.denoising_steps``、``rl_head_config.noise_level`` 与 ``rl_head_config.noise_method``\ （`flow-sde <https://arxiv.org/abs/2505.05470>`__ 或 `flow-noise <https://arxiv.org/abs/2505.22094>`__）调整采样与噪声强度。保持 ``rl_head_config.disable_dropout: True``，避免动作头内的 dropout 干扰对数概率计算。
          - **适配新具身**：GR00T N1.5 通过 ``modality.json``、``DataConfig`` 与 ``embodiment_tag`` 解耦数据集和机器人配置。微调后会生成推理与 RL 必需的 ``experiment_cfg/metadata.json``，详见官方 `微调指南 <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/finetune_new_embodiment.md>`__ 与 `推理示例 <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/GR00T_inference.ipynb>`__。
 
+   .. tab-item:: GR00T N1.5 (SGLang)
+
+      按 :doc:`GR00T N1.5 评测指南 <../../evaluations/guides/gr00t_sglang>` 中两个标签页的安装步骤分别安装两个环境。LIBERO-Spatial checkpoint 只需下载一次，跳过评测命令。actor 和仿真器使用 ``.venv``，rollout 和会话服务使用 ``.venv-sglang``。两个环境需使用相同版本的 Ray 和同一套 NCCL 库。
+
+      先核对两个解释器实际加载的版本。双节点 H200 实验中，两个环境都使用 Ray 2.54.0 和 NCCL 2.29.7。
+
+      .. code-block:: bash
+
+         for env in .venv .venv-sglang; do
+           "$env/bin/python" -c 'import ray, torch; print(ray.__version__, torch.cuda.nccl.version())'
+         done
+
+      默认用 GPU 0–3 运行 actor，用 GPU 4–7 运行 rollout 和仿真器。在仓库根目录启动训练。
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t_sglang --venv .venv \
+           actor.model.model_path="$PWD/assets/gr00t-spatial" \
+           cluster.node_groups.0.env_configs.0.python_interpreter_path="$PWD/.venv-sglang/bin/python"
+
+      每轮 PPO 更新前，actor 会重新计算采样动作在旧策略下的对数概率。通过 ``train/actor/rollout_train_logprob_gap`` 查看 actor 和服务端计算的对数概率之间的平均绝对差。
+
    .. tab-item:: GR00T N1.6
       :sync: gr00t_n1d6
 
