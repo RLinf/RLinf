@@ -39,6 +39,7 @@ from rlinf.models.embodiment.gr00t.utils import (
     unsqueeze_dict_values,
 )
 from rlinf.models.embodiment.modules.explore_noise_net import ExploreNoiseNet
+from rlinf.models.embodiment.modules.kv_reuse import reuse_kv_projections
 from rlinf.models.embodiment.modules.value_head import ValueHead
 from rlinf.utils.logging import get_logger
 
@@ -626,30 +627,31 @@ class FlowMatchingActionHeadForRLActionPrediction(Gr00tN1d7ActionHead):
             denoise_inds = torch.full((num_steps,), -1, dtype=torch.long, device=device)
         denoise_inds = denoise_inds.unsqueeze(0).repeat(batch_size, 1)
 
-        for idx in range(num_steps):
-            # Stochastic noise is injected only on the sampled denoising index;
-            # all other steps follow the deterministic ("eval") transition.
-            step_mode = "train" if idx == denoise_inds[0][idx] else "eval"
-            x_t_mean, x_t_std = self.sample_mean_var_val(
-                vl_embs=vl_embs,
-                idx=idx,
-                x_t=x_t,
-                embodiment_id=embodiment_id,
-                state_features=state_features,
-                mode=step_mode,
-                denoise_steps=num_steps,
-                compute_values=compute_values,
-                backbone_output=backbone_output,
-            )
+        with reuse_kv_projections(self.model, num_calls=num_steps):
+            for idx in range(num_steps):
+                # Stochastic noise is injected only on the sampled denoising index;
+                # all other steps follow the deterministic ("eval") transition.
+                step_mode = "train" if idx == denoise_inds[0][idx] else "eval"
+                x_t_mean, x_t_std = self.sample_mean_var_val(
+                    vl_embs=vl_embs,
+                    idx=idx,
+                    x_t=x_t,
+                    embodiment_id=embodiment_id,
+                    state_features=state_features,
+                    mode=step_mode,
+                    denoise_steps=num_steps,
+                    compute_values=compute_values,
+                    backbone_output=backbone_output,
+                )
 
-            x_t = (
-                x_t_mean
-                + self.sample_noise(x_t.shape, device, dtype=x_t.dtype) * x_t_std
-            )
-            log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
+                x_t = (
+                    x_t_mean
+                    + self.sample_noise(x_t.shape, device, dtype=x_t.dtype) * x_t_std
+                )
+                log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
 
-            chains.append(x_t)
-            log_probs.append(log_prob)
+                chains.append(x_t)
+                log_probs.append(log_prob)
 
         x_0 = x_t
         chains = torch.stack(chains, dim=1)
