@@ -25,9 +25,13 @@ if TYPE_CHECKING:
 
 
 def _get_registered_tasks() -> dict[str, type[Any]]:
+    from .tasks.go2 import FLAT, ROUGH, STAIRS, Go2IsaacLabEnv
     from .tasks.stack_cube import IsaaclabStackCubeEnv
 
     return {
+        FLAT: Go2IsaacLabEnv,
+        ROUGH: Go2IsaacLabEnv,
+        STAIRS: Go2IsaacLabEnv,
         "Isaac-Stack-Cube-Franka-IK-Rel-Visuomotor-Rewarded-v0": IsaaclabStackCubeEnv,
     }
 
