@@ -9,3 +9,4 @@ per-task metrics, but are typically slower than distributed RLinf eval.
 |--------------|-----------|------------|
 | `openpi/` | OpenPI | LIBERO, MetaWorld, CALVIN |
 | `dexbotic/` | Dexbotic | LIBERO |
+| `dm1_flash/` | DM1-Flash with vLLM-Omni | [PiperX offline replay](../../docs/source-en/rst_source/evaluations/guides/dm1_flash.rst) |

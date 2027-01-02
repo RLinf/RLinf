@@ -924,6 +924,7 @@ jobs:
               - 'toolkits/rlt/**'
               - 'toolkits/lerobot/collect_maniskill_peg_preinsert.py'
               - 'toolkits/cosmos3/convert_checkpoint.py'
+              - 'toolkits/standalone_eval_scripts/dm1_flash/**'
               - 'toolkits/openwam/**'
               - 'toolkits/auto_mps_tuning/**'
               # test_data.py and test_envs.py load these scripts and configs.
