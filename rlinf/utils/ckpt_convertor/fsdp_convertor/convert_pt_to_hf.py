@@ -58,7 +58,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.config import SupportedModel
-from rlinf.models import get_model
+from rlinf.models import get_model, resolve_hf_auto_model_class
 from rlinf.scheduler.cluster import load_user_extension_module
 
 from .utils import (
@@ -338,13 +338,60 @@ def _save_hf_checkpoint(
             )
 
 
+def _load_model_for_conversion(model_cfg: DictConfig):
+    """Build the model skeleton for FSDP-to-HF conversion, falling back to HF AutoModel."""
+    model = get_model(model_cfg)
+    if model is not None:
+        return model
+
+    if model_cfg.get("is_lora", False):
+        raise ValueError(
+            "HF AutoModel fallback in convert_pt_to_hf does not support "
+            f"is_lora=True checkpoints (model_type={model_cfg.get('model_type')!r}, "
+            f"model_path={model_cfg.get('model_path')!r}); register a model builder "
+            "or convert a full-weight checkpoint."
+        )
+
+    from transformers import AutoConfig
+
+    raw_trust_remote_code = model_cfg.get("trust_remote_code", None)
+    trust_remote_code = (
+        True if raw_trust_remote_code is None else bool(raw_trust_remote_code)
+    )
+    hf_config = AutoConfig.from_pretrained(
+        model_cfg.model_path, trust_remote_code=trust_remote_code
+    )
+    auto_model_cls = resolve_hf_auto_model_class(
+        hf_config,
+        model_path=model_cfg.model_path,
+        trust_remote_code=trust_remote_code,
+    )
+    dtype = resolve_save_torch_dtype(model_cfg.get("precision", None))
+    if hasattr(auto_model_cls, "from_config"):
+        return auto_model_cls.from_config(
+            hf_config,
+            torch_dtype=dtype,
+            trust_remote_code=trust_remote_code,
+        )
+    prev_dtype = torch.get_default_dtype()
+    if dtype is not None:
+        torch.set_default_dtype(dtype)
+    try:
+        model = auto_model_cls(hf_config)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+    if dtype is not None:
+        model = model.to(dtype=dtype)
+    return model
+
+
 @hydra.main(
     version_base="1.1", config_path="config", config_name="fsdp_model_convertor"
 )
 def main(cfg) -> None:
     load_user_extension_module()
     model_cfg = _prepare_model_cfg(_resolve_model_cfg(cfg))
-    model = get_model(model_cfg)
+    model = _load_model_for_conversion(model_cfg)
 
     checkpoint = torch.load(cfg.convertor.ckpt_path, map_location="cpu")
     model_dict = _normalize_state_dict_keys(_extract_state_dict(checkpoint))

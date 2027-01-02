@@ -49,6 +49,8 @@ def vlm_extract_answer(text: str, model_type) -> str:
         SupportedModel.QWEN2_5_VL_SFT,
         SupportedModel.QWEN3_VL_SFT,
         SupportedModel.QWEN3_VL_MOE_SFT,
+        SupportedModel.QWEN3_5,
+        SupportedModel.QWEN3_8,
     ]:
         raise ValueError(f"not support such model type {model_type} for SFT right now.")
 
@@ -108,4 +110,5 @@ def vlm_extract_answer(text: str, model_type) -> str:
 
 
 def vlm_normalize_text(s: str) -> str:
-    return " ".join(str(s).strip().lower().split())
+    cleaned = str(s).strip().strip("`").strip().rstrip(".").rstrip("/")
+    return " ".join(cleaned.lower().split())

@@ -15,7 +15,7 @@
 import math
 import os
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -28,15 +28,6 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from transformers import AutoConfig, AutoModelForCausalLM
 
-# AutoModelForVision2Seq was renamed to AutoModelForImageTextToText in transformers >= 5.0
-try:
-    from transformers import AutoModelForVision2Seq
-except ImportError:
-    try:
-        from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
-    except ImportError:
-        AutoModelForVision2Seq = None
-
 from rlinf.config import (
     SupportedModel,
     torch_dtype_from_precision,
@@ -45,6 +36,10 @@ from rlinf.config import (
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
     FSDPModule,
+)
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
 )
 from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 from rlinf.hybrid_engines.fsdp.muon import build_muon
@@ -65,6 +60,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     get_lr_scheduler,
     gradient_reduction_group,
 )
+from rlinf.models import resolve_hf_auto_model_class
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
@@ -84,6 +80,8 @@ class FSDPModelManager:
     """
 
     _critic_param_group_idx: int | None = None
+    _activation_cpu_offload: bool = False
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def __init__(self, cfg: DictConfig, world_size: int, rank: int) -> None:
         """
@@ -149,6 +147,10 @@ class FSDPModelManager:
 
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
+        self._activation_cpu_offload = bool(
+            self._cfg.fsdp_config.get("activation_cpu_offload", False)
+        )
+        self._activation_offload_pool = None
 
         # Bucket capacity for weight sync (in bytes), default 512 MiB
         self.bucket_capacity = cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
@@ -159,6 +161,22 @@ class FSDPModelManager:
         self._checkpoint_task = FSDPCheckpointTask(
             pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
             thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
+        )
+
+    def clear_activation_offload_pool(self) -> None:
+        """Synchronize and release idle pinned host slabs from activation offload."""
+        if self._activation_offload_pool is not None:
+            self._activation_offload_pool.clear()
+
+    def activation_offload_context(self) -> ContextManager:
+        """Return activation CPU offload context when enabled during grad-enabled forward."""
+        if not (self._activation_cpu_offload and torch.is_grad_enabled()):
+            return nullcontext()
+        if self._activation_offload_pool is None:
+            self._activation_offload_pool = PinnedActivationPool()
+        return activation_cpu_offload_context(
+            enabled=True,
+            pinned_pool=self._activation_offload_pool,
         )
 
     def _create_amp_context(self) -> ContextManager:
@@ -211,9 +229,13 @@ class FSDPModelManager:
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
         device = torch.device(f"{Worker.torch_device_type}:{local_rank}")
 
+        raw_trust_remote_code = cfg.model.get("trust_remote_code", None)
+        trust_remote_code = (
+            True if raw_trust_remote_code is None else bool(raw_trust_remote_code)
+        )
         model_config = AutoConfig.from_pretrained(
             cfg.model.model_path,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
             attn_implementation=resolve_attn_implementation(),
         )
 
@@ -233,19 +255,16 @@ class FSDPModelManager:
                 load_in_8bit=True,
             )
         else:
-            if (
-                AutoModelForVision2Seq is not None
-                and type(model_config) in AutoModelForVision2Seq._model_mapping.keys()
-            ):
-                auto_model_class = AutoModelForVision2Seq
-            else:
-                auto_model_class = AutoModelForCausalLM
-
+            auto_model_class = resolve_hf_auto_model_class(
+                model_config,
+                model_path=cfg.model.model_path,
+                trust_remote_code=trust_remote_code,
+            )
             model = auto_model_class.from_pretrained(
                 cfg.model.model_path,
                 torch_dtype=self.torch_dtype,
                 config=model_config,
-                trust_remote_code=True,
+                trust_remote_code=trust_remote_code,
             )
 
         if torch.distributed.is_initialized():
@@ -483,6 +502,7 @@ class FSDPModelManager:
             load_path: the directory to load checkpoint.
         """
         self.wait_checkpoint()
+        self.clear_activation_offload_pool()
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
             self.is_weight_offloaded = False
@@ -524,6 +544,7 @@ class FSDPModelManager:
     ) -> bool:
         """Save training state and return whether any writes are pending."""
         self.wait_checkpoint()
+        self.clear_activation_offload_pool()
         config = self._cfg.fsdp_config
         async_task = (
             self._checkpoint_task
@@ -574,6 +595,7 @@ class FSDPModelManager:
         Args:
             offload_grad: whether to offload gradients.
         """
+        self.clear_activation_offload_pool()
         self._strategy.offload_param_and_grad(self.model, offload_grad)
         if self.ema is not None:
             self.ema.offload()
