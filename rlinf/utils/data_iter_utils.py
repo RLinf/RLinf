@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import copy
 import heapq
 import itertools
 import logging
@@ -21,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional, Union
 
 import numpy as np
 import torch
+from sortedcontainers import SortedList
 from torch import distributed as dist
 
 if TYPE_CHECKING:
@@ -290,109 +290,94 @@ def roundup_divisible(a, b):
     return ((a + b - 1) // b) * b
 
 
+class _RevList:
+    """Reverse-order comparator wrapper used only as a heap tie-breaker."""
+
+    __slots__ = ("val",)
+
+    def __init__(self, val: list[tuple[int, int]]) -> None:
+        self.val = val
+
+    def __lt__(self, other: "_RevList") -> bool:
+        return self.val > other.val
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _RevList):
+            return NotImplemented
+        return self.val == other.val
+
+
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
     # see: https://en.wikipedia.org/wiki/Largest_differencing_method
-    class Set:
-        def __init__(self) -> None:
-            self.sum = 0
-            self.items = []
-
-        def add(self, idx: int, val: int):
-            self.items.append((idx, val))
-            self.sum += val
-
-        def merge(self, other):
-            for idx, val in other.items:
-                self.items.append((idx, val))
-                self.sum += val
-
-        def __lt__(self, other):
-            if self.sum != other.sum:
-                return self.sum < other.sum
-            if len(self.items) != len(other.items):
-                return len(self.items) < len(other.items)
-            return self.items < other.items
-
-    class State:
-        def __init__(self, items: list[tuple[int, int]], k: int) -> None:
-            self.k = k
-            # sets should always be decreasing order
-            self.sets = [Set() for _ in range(k)]
-            assert len(items) in [1, k], f"{len(items)} not in [1, {k}]"
-            for i, (idx, seqlen) in enumerate(items):
-                self.sets[i].add(idx=idx, val=seqlen)
-            self.sets = sorted(self.sets, reverse=True)
-
-        def get_partitions(self):
-            partitions = []
-            for i in range(len(self.sets)):
-                cur_partition = []
-                for idx, _ in self.sets[i].items:
-                    cur_partition.append(idx)
-                partitions.append(cur_partition)
-            return partitions
-
-        def merge(self, other):
-            for i in range(self.k):
-                self.sets[i].merge(other.sets[self.k - 1 - i])
-            self.sets = sorted(self.sets, reverse=True)
-
-        @property
-        def spread(self) -> int:
-            return self.sets[0].sum - self.sets[-1].sum
-
-        def __lt__(self, other):
-            # least heap, let the state with largest spread to be popped first,
-            # if the spread is the same, let the state who has the largest set
-            # to be popped first.
-            if self.spread != other.spread:
-                return self.spread > other.spread
-            return self.sets[0] > other.sets[0]
-
-        def __repr__(self) -> str:
-            repr_str = "["
-            for i in range(self.k):
-                if i > 0:
-                    repr_str += ","
-                repr_str += "{"
-                for j, (_, seqlen) in enumerate(self.sets[i].items):
-                    if j > 0:
-                        repr_str += ","
-                    repr_str += str(seqlen)
-                repr_str += "}"
-            repr_str += "]"
-            return repr_str
-
-    sorted_seqlen_list = sorted([(seqlen, i) for i, seqlen in enumerate(seqlen_list)])
-    states_pq = []
+    n = len(seqlen_list)
     if equal_size:
-        assert len(seqlen_list) % k_partitions == 0, (
-            f"{len(seqlen_list)} % {k_partitions} != 0"
-        )
-        for offset in range(0, len(sorted_seqlen_list), k_partitions):
-            items = []
-            for i in range(k_partitions):
-                seqlen, idx = sorted_seqlen_list[offset + i]
-                items.append((idx, seqlen))
-            heapq.heappush(states_pq, State(items=items, k=k_partitions))
-    else:
-        for seqlen, idx in sorted_seqlen_list:
-            heapq.heappush(states_pq, State(items=[(idx, seqlen)], k=k_partitions))
+        assert n % k_partitions == 0, f"{n} % {k_partitions} != 0"
 
-    while len(states_pq) > 1:
-        state0 = heapq.heappop(states_pq)
-        state1 = heapq.heappop(states_pq)
-        # merge states
-        state0.merge(state1)
-        heapq.heappush(states_pq, state0)
-
-    final_state = states_pq[0]
-    partitions = final_state.get_partitions()
+    sorted_seqlen_list = sorted((seqlen, i) for i, seqlen in enumerate(seqlen_list))
+    states_pq: list[
+        tuple[int, int, int, _RevList, list[tuple[int, int, list[tuple[int, int]]]]]
+    ] = []
+    heappush = heapq.heappush
     if equal_size:
-        for i, partition in enumerate(partitions):
-            assert len(partition) * k_partitions == len(seqlen_list), (
-                f"{len(partition)} * {k_partitions} != {len(seqlen_list)}"
+        for offset in range(0, n, k_partitions):
+            sets = [
+                (seqlen, 1, [(idx, seqlen)])
+                for seqlen, idx in sorted_seqlen_list[offset : offset + k_partitions]
+            ]
+            sets.sort(reverse=True)
+            top = sets[0]
+            heappush(
+                states_pq,
+                (sets[-1][0] - top[0], -top[0], -top[1], _RevList(top[2]), sets),
             )
+    else:
+        single_part = k_partitions == 1
+        for seqlen, idx in sorted_seqlen_list:
+            sets = [(seqlen, 1, [(idx, seqlen)])]
+            heappush(
+                states_pq,
+                (
+                    0 if single_part else -seqlen,
+                    -seqlen,
+                    -1,
+                    _RevList([(idx, seqlen)]),
+                    sets,
+                ),
+            )
+
+    heappop = heapq.heappop
+    while len(states_pq) > 1:
+        _, _, _, _, state0 = heappop(states_pq)
+        _, _, _, _, state1 = heappop(states_pq)
+        la = len(state0)
+        lb = len(state1)
+        overlap = la + lb - k_partitions
+        if overlap <= 0:
+            merged = state0 + state1
+        else:
+            a_keep = la - overlap
+            merged = state0[:a_keep]
+            for t in range(overlap):
+                sa = state0[a_keep + t]
+                sb = state1[lb - 1 - t]
+                merged.append((sa[0] + sb[0], sa[1] + sb[1], sa[2] + sb[2]))
+            b_rem = lb - overlap
+            if b_rem > 0:
+                merged.extend(state1[:b_rem])
+        merged.sort(reverse=True)
+        top = merged[0]
+        min_sum = merged[-1][0] if len(merged) == k_partitions else 0
+        heappush(
+            states_pq, (min_sum - top[0], -top[0], -top[1], _RevList(top[2]), merged)
+        )
+
+    partitions = [[idx for idx, _ in partition[2]] for partition in states_pq[0][4]]
+    if len(partitions) < k_partitions:
+        partitions.extend([] for _ in range(k_partitions - len(partitions)))
+    if equal_size:
+        target = n // k_partitions
+        for i, partition in enumerate(partitions):
+            assert len(partition) == target, f"{len(partition)} * {k_partitions} != {n}"
     return partitions
 
 
@@ -437,51 +422,49 @@ def get_seqlen_balanced_partitions(
 
 
 def get_seqlen_BFD_partitions(seq_len_list, max_tokens_per_mbs):
-    import numpy as np
-
-    seq_lengths = np.array(seq_len_list)
-
+    seq_lengths = np.asarray(seq_len_list)
     n = len(seq_lengths)
+    if n == 0:
+        return []
 
-    if np.any(seq_lengths > max_tokens_per_mbs):
+    max_seq = int(seq_lengths.max())
+    if max_seq > max_tokens_per_mbs:
         raise ValueError(
-            f"Sequence length {np.max(seq_lengths)} exceeds the threshold {max_tokens_per_mbs}"
+            f"Sequence length {max_seq} exceeds the threshold {max_tokens_per_mbs}"
         )
 
-    indexed_lengths = [(seq_lengths[i], i) for i in range(n)]
-    indexed_lengths.sort(key=lambda x: x[0], reverse=True)
+    order = np.argsort(-seq_lengths, kind="stable").tolist()
+    seq_list = seq_lengths.tolist()
+    keep_zero = int(seq_lengths.min()) == 0
 
-    partitions = []
-    group_remaining_capacity = []
+    partitions: list[list[int]] = []
+    open_bins: SortedList[tuple[int, int]] = SortedList()
 
-    # Best Fit Decreasing
-    for seq_len, original_idx in indexed_lengths:
-        best_group_idx = -1
-        min_remaining_after_fit = float("inf")
-
-        for group_idx in range(len(partitions)):
-            remaining = group_remaining_capacity[group_idx]
-            if remaining >= seq_len:
-                remaining_after_fit = remaining - seq_len
-                if remaining_after_fit < min_remaining_after_fit:
-                    min_remaining_after_fit = remaining_after_fit
-                    best_group_idx = group_idx
-
-        if best_group_idx != -1:
+    # Best Fit Decreasing in O(N log M): key by (remaining_capacity, group_idx)
+    # so bisect_left((seq_len, -1)) selects the tightest fitting bin and breaks
+    # ties by earliest group index, matching the original linear scan exactly.
+    for original_idx in order:
+        seq_len = seq_list[original_idx]
+        pos = open_bins.bisect_left((seq_len, -1))
+        if pos < len(open_bins):
+            rem, best_group_idx = open_bins.pop(pos)
             partitions[best_group_idx].append(original_idx)
-            group_remaining_capacity[best_group_idx] -= seq_len
+            new_rem = rem - seq_len
+            if new_rem > 0 or keep_zero:
+                open_bins.add((new_rem, best_group_idx))
         else:
+            best_group_idx = len(partitions)
             partitions.append([original_idx])
-            group_remaining_capacity.append(max_tokens_per_mbs - seq_len)
+            new_rem = max_tokens_per_mbs - seq_len
+            if new_rem > 0 or keep_zero:
+                open_bins.add((new_rem, best_group_idx))
 
+    all_assigned_indices = set()
     for i, group in enumerate(partitions):
-        group_total = sum(seq_lengths[idx] for idx in group)
+        group_total = sum(seq_list[idx] for idx in group)
         assert group_total <= max_tokens_per_mbs, (
             f"Group {i} total length {group_total} exceeds the threshold {max_tokens_per_mbs}"
         )
-
-    all_assigned_indices = set()
-    for group in partitions:
         for idx in group:
             assert idx not in all_assigned_indices, (
                 f"Index {idx} is assigned repeatedly"
@@ -716,7 +699,7 @@ def get_reverse_idx(idx_map):
     Returns:
         List[int]: Inverse mapping list such that output[j] = i for each i.
     """
-    reverse_idx_map = copy.deepcopy(idx_map)
+    reverse_idx_map = [0] * len(idx_map)
 
     for i, idx in enumerate(idx_map):
         reverse_idx_map[idx] = i
