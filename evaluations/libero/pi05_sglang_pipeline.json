@@ -1,0 +1,8 @@
+{
+  "tokenizer_name": "google/paligemma-3b-pt-224",
+  "action_horizon": 10,
+  "output_action_dim": 7,
+  "materialize_dtype": "bf16",
+  "enable_action_cuda_graph": false,
+  "enable_global_prefix_cache": false
+}

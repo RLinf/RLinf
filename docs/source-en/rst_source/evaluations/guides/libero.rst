@@ -322,6 +322,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
 With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or reuses ``LIBERO_PATH``) and adds it to ``PYTHONPATH`` in ``.venv/bin/activate``. For SGLang serving, see :doc:`dreamzero_sglang` and :doc:`cosmos3_sglang`; to overlap inference latency with action-chunk execution, see :doc:`RTC <../../guides/rtc>`.
 
+For OpenPI π₀.₅ SGLang serving, see :doc:`openpi_sglang`.
+
 .. dropdown:: Example Configs
 
    Available under ``evaluations/libero/``:
@@ -393,6 +395,9 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_10_openpi_pi05_eval.yaml``
         - Long (``libero_10``)
         - π₀.₅
+      * - ``libero_10_openpi_pi05_eval_sglang.yaml``
+        - Long (``libero_10``)
+        - π₀.₅ (SGLang backend)
       * - ``libero_10_apxinf_pi05_eval.yaml``
         - Long (``libero_10``)
         - π₀.₅ (ApxInf backend)

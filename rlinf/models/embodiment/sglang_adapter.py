@@ -213,6 +213,15 @@ def register_sglang_adapter(
 
 
 def _register_builtin_sglang_adapters():
+    def _build_openpi_sglang_adapter():
+        from rlinf.models.embodiment.openpi.sglang_adapter import OpenpiSGLangAdapter
+
+        return OpenpiSGLangAdapter
+
+    register_sglang_adapter(
+        SupportedModel.OPENPI.value, _build_openpi_sglang_adapter, force=True
+    )
+
     def _build_dreamzero_sglang_adapter():
         from rlinf.models.embodiment.dreamzero.sglang_adapter import (
             DreamZeroSGLangAdapter,

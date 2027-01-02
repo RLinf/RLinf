@@ -322,6 +322,8 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
 
 使用 ``--env libero`` 时，``install.sh`` 会将 LIBERO 克隆到 ``.venv/libero``\ （若已设置 ``LIBERO_PATH`` 则复用已有目录）并写入 ``.venv/bin/activate`` 的 ``PYTHONPATH``。SGLang 后端见 :doc:`dreamzero_sglang` 与 :doc:`cosmos3_sglang`；如需与动作块执行重叠以隐藏推理延迟，见 :doc:`RTC <../../guides/rtc>`。
 
+OpenPI π₀.₅ 的 SGLang 评测步骤见 :doc:`openpi_sglang`\ 。
+
 .. dropdown:: 示例配置
 
    ``evaluations/libero/`` 已有示例配置：
@@ -393,6 +395,9 @@ LIBERO 是基于 robosuite（MuJoCo）的机器人操作仿真基准，涵盖 Sp
       * - ``libero_10_openpi_pi05_eval.yaml``
         - Long（``libero_10``）
         - π₀.₅
+      * - ``libero_10_openpi_pi05_eval_sglang.yaml``
+        - Long（``libero_10``）
+        - π₀.₅（SGLang 后端）
       * - ``libero_10_apxinf_pi05_eval.yaml``
         - Long（``libero_10``）
         - π₀.₅（ApxInf 后端）
